@@ -1925,6 +1925,14 @@ app.get('/api/trace', async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+
+app.get('/api/version', (req, res) => {
+  res.json({
+    version: '2.5.0-parent-bot-recovery',
+    updatedAt: new Date().toISOString(),
+    features: ['parent_password_recovery', 'strict_verification', 'fast_path']
+  });
+});
 // ============ END DEBUG / TRACE ============
 
 // Webhook Listener (POST /api/webhook)
