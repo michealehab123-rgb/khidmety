@@ -5,6 +5,10 @@ import { useAuth } from '../context/AuthContext';
 import { Home, PhoneCall, CheckCircle, XCircle, Clock, AlertCircle, Phone, MapPin, UserCheck, Calendar, Users, X, Printer, FileSpreadsheet, Undo2, Navigation, Search } from 'lucide-react';
 import { exportToExcelGeneric } from '../utils/excelExport';
 import { matchArabicText } from '../utils/arabicSearch';
+import PullToRefresh from '../components/PullToRefresh';
+import { addPendingVisitationTask } from '../services/offlineQueue';
+import { playSuccessSound, triggerHapticSuccess } from '../utils/feedback';
+import { useQueryClient } from '@tanstack/react-query';
 
 const STAGE_CLASS_MAP = {
     'ابتدائي': ['حضانة/ملائكة', 'أولى ابتدائى', 'ثانية ابتدائى', 'ثالثة ابتدائى', 'رابعة ابتدائى', 'خامسة ابتدائى', 'سادسة ابتدائي'],
@@ -58,12 +62,67 @@ const weeksList = generateWeeks(12);
 
 export default function Visitation({ isEmbedded = false, embeddedStage = '', embeddedClass = '' }) {
     const { user, servant, isGeneralAdmin, isServant, loading: authLoading, authorizedClasses } = useAuth();
+    const queryClient = useQueryClient();
+
+    const handlePullRefresh = async () => {
+        await queryClient.invalidateQueries({ queryKey: ['students'] });
+        await queryClient.invalidateQueries({ queryKey: ['servants'] });
+    };
     
     const roleNorm = servant?.role ? normalizeArabic(servant.role) : '';
-    const myStage = servant?.assignedStage || servant?.grade || '';
-    const myClass = servant?.assignedClass || servant?.assignment || '';
-    const myClasses = authorizedClasses || [];
+    
+    const allowedStages = useMemo(() => {
+        if (isGeneralAdmin) return Object.keys(STAGE_CLASS_MAP);
+        if (!servant) return [];
+        if (Array.isArray(servant.assignedStages) && servant.assignedStages.length > 0) {
+            const stages = servant.assignedStages.filter(st => Object.keys(STAGE_CLASS_MAP).includes(st));
+            if (stages.length > 0) return stages;
+        }
+        const rawStage = servant.assignedStage || servant.grade || '';
+        const stages = [];
+        if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) stages.push('ابتدائي');
+        if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) stages.push('اعدادي');
+        if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) stages.push('ثانوي');
+        
+        const allClasses = [
+            ...(Array.isArray(servant.managedClasses) ? servant.managedClasses : []),
+            ...(Array.isArray(servant.myClasses) ? servant.myClasses : []),
+            servant.assignedClass,
+            servant.assignment,
+            ...(authorizedClasses || [])
+        ].filter(Boolean);
+        
+        if (stages.length === 0 && allClasses.length > 0) {
+            Object.entries(STAGE_CLASS_MAP).forEach(([st, classes]) => {
+                if (classes.some(c => allClasses.includes(c))) stages.push(st);
+            });
+        }
+        return stages.length > 0 ? stages : Object.keys(STAGE_CLASS_MAP);
+    }, [isGeneralAdmin, servant, authorizedClasses]);
 
+    const myStage = allowedStages[0] || '';
+
+    const allAuthorizedClasses = useMemo(() => {
+        if (isGeneralAdmin) return Object.values(STAGE_CLASS_MAP).flat();
+        if (!servant) return [];
+        const currentRoleNorm = servant?.role ? normalizeArabic(servant.role) : '';
+        if (currentRoleNorm === 'امين مرحله') {
+            const managed = Array.isArray(servant.managedClasses) && servant.managedClasses.length > 0
+                ? servant.managedClasses
+                : [];
+            if (managed.length > 0) return managed;
+            return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+        }
+        const myClassesList = authorizedClasses && authorizedClasses.length > 0
+            ? authorizedClasses
+            : (servant.myClasses && servant.myClasses.length > 0
+                ? servant.myClasses
+                : (servant.assignedClass || servant.assignment ? [servant.assignedClass || servant.assignment] : []));
+        if (myClassesList.length > 0) return myClassesList;
+        return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+    }, [isGeneralAdmin, servant, allowedStages, authorizedClasses]);
+
+    const myClasses = allAuthorizedClasses;
     const classesKey = useMemo(() => myClasses.join(','), [myClasses]);
 
     const navigate = useNavigate();
@@ -400,53 +459,30 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         const storedStage = localStorage.getItem('selectedStageFilter');
         const storedClass = localStorage.getItem('selectedClassFilter');
 
-        if (prefilledStage && prefilledClass) {
-            setFilterStage(prefilledStage);
-            setReportStage(prefilledStage);
-            setFilterClass(prefilledClass);
-            setSelectedClass(prefilledClass);
-            isFilterInitialized.current = true;
-            window.history.replaceState({}, document.title);
-            return;
-        } else if (storedStage || storedClass) {
-            let stageToUse = storedStage || '';
-            let classToUse = storedClass || '';
+        const stageToUse = (prefilledStage && (prefilledStage === '' || allowedStages.includes(prefilledStage)))
+            ? prefilledStage
+            : ((storedStage && (storedStage === '' || allowedStages.includes(storedStage)))
+                ? storedStage
+                : (allowedStages.length > 1 ? '' : (allowedStages[0] || '')));
 
-            if (!isGeneralAdmin) {
-                stageToUse = myStage;
-                if (classToUse !== '' && !myClasses.includes(classToUse)) {
-                    classToUse = myClasses[0] || '';
-                }
-            }
+        const stageCls = stageToUse ? (STAGE_CLASS_MAP[stageToUse] || []) : allAuthorizedClasses;
+        const validClasses = allAuthorizedClasses.filter(c => !stageToUse || stageCls.includes(c));
 
-            if (stageToUse) {
-                setFilterStage(stageToUse);
-                setReportStage(stageToUse);
-            }
-            if (classToUse) {
-                setFilterClass(classToUse);
-                setSelectedClass(classToUse);
-            }
-            isFilterInitialized.current = true;
-            return;
+        let classToUse = '';
+        if (prefilledClass && (prefilledClass === '' || validClasses.includes(prefilledClass))) {
+            classToUse = prefilledClass;
+        } else if (storedClass && (storedClass === '' || validClasses.includes(storedClass))) {
+            classToUse = storedClass;
+        } else if (validClasses.length === 1 && !isGeneralAdmin) {
+            classToUse = validClasses[0];
         }
 
-        if (!isGeneralAdmin && servant) {
-            let resolvedStage = myStage;
-            let resolvedClass = myClasses.length > 1 ? '' : (myClasses[0] || '');
-            setFilterStage(resolvedStage);
-            setReportStage(resolvedStage);
-            setFilterClass(resolvedClass);
-            setSelectedClass(resolvedClass);
-        } else if (isGeneralAdmin) {
-            setFilterStage('ابتدائي');
-            setFilterClass('');
-            setReportStage('ابتدائي');
-            setSelectedClass('');
-        }
-
+        setFilterStage(stageToUse);
+        setReportStage(stageToUse);
+        setFilterClass(classToUse);
+        setSelectedClass(classToUse);
         isFilterInitialized.current = true;
-    }, [isServant, isGeneralAdmin, authLoading, user?.uid, servant?.id, servant?.role, servant?.assignedStage, servant?.grade, classesKey, location, myClasses]);
+    }, [isServant, isGeneralAdmin, authLoading, user?.uid, servant?.id, servant?.role, servant?.assignedStage, servant?.grade, classesKey, location, allAuthorizedClasses, allowedStages]);
 
     // Keep main filters and report filters in sync securely
     useEffect(() => {
@@ -473,14 +509,7 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         if (filterClass !== selectedClass) setFilterClass(selectedClass);
     }, [selectedClass]);
 
-    useEffect(() => {
-        if (!isGeneralAdmin && myClasses.length > 0) {
-            if (filterClass !== '' && !myClasses.includes(filterClass)) {
-                setFilterClass(myClasses[0]);
-                localStorage.setItem('selectedClassFilter', myClasses[0]);
-            }
-        }
-    }, [isGeneralAdmin, classesKey, filterClass]);
+
 
     const uniqueClasses = [...new Set(students.map(st => st.assignedClass).filter(Boolean))].sort();
 
@@ -533,14 +562,13 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         if (!authLoading && !isGeneralAdmin && isServant && servant) {
             const roleNorm = servant.role ? normalizeArabic(servant.role) : '';
             if (roleNorm === 'امين مرحله') {
-                const stage = servant.assignedStage || servant.grade || '';
-                const allowedClasses = STAGE_CLASS_MAP[stage] || [];
+                const allowedClasses = allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
                 if (selectedClass && !allowedClasses.includes(selectedClass)) {
                     if (reportStudents.length > 0) setReportStudents([]);
                     return;
                 }
-            } else if (roleNorm === 'امين فصل') {
-                if (selectedClass && !myClasses.includes(selectedClass)) {
+            } else {
+                if (selectedClass && !allAuthorizedClasses.includes(selectedClass)) {
                     if (reportStudents.length > 0) setReportStudents([]);
                     return;
                 }
@@ -618,11 +646,10 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
 
                 const roleNorm = servant?.role ? normalizeArabic(servant.role) : '';
                 if (roleNorm === 'امين مرحله') {
-                    const stage = servant?.assignedStage || servant?.grade || '';
-                    const allowedClasses = STAGE_CLASS_MAP[stage] || [];
+                    const allowedClasses = allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
                     return otherServantClasses.some(c => allowedClasses.includes(c));
-                } else if (roleNorm === 'امين فصل') {
-                    return otherServantClasses.some(c => myClasses.includes(c));
+                } else {
+                    return otherServantClasses.some(c => allAuthorizedClasses.includes(c));
                 }
                 return false;
             });
@@ -635,16 +662,17 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
             const visibleStudentsList = isGeneralAdmin 
                 ? list 
                 : list.filter(st => {
-                    const studentClass = st.assignedClass || '';
+                    const studentClass = normalizeArabic(st.assignedClass || '');
+                    const studentGrade = normalizeArabic(st.schoolGrade || '');
                     const roleNorm = servant?.role ? normalizeArabic(servant.role) : '';
-                    if (roleNorm === 'امين مرحله') {
-                        const stage = servant?.assignedStage || servant?.grade || '';
-                        const allowedClasses = STAGE_CLASS_MAP[stage] || [];
-                        return allowedClasses.includes(studentClass);
-                    } else if (roleNorm === 'امين فصل') {
-                        return myClasses.includes(studentClass);
+                    if (roleNorm.includes('مرحله')) {
+                        const allowedClasses = allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []).map(normalizeArabic);
+                        const normAllowedStages = allowedStages.map(normalizeArabic);
+                        return normAllowedStages.includes(studentGrade) || allowedClasses.includes(studentClass);
+                    } else {
+                        const normAuthClasses = allAuthorizedClasses.map(normalizeArabic);
+                        return normAuthClasses.includes(studentClass);
                     }
-                    return false;
                 });
 
             await runAutoMigrations(visibleStudentsList);
@@ -977,15 +1005,45 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
             };
         }
 
+        // Optimistic local state update
+        setStudents(prev => prev.map(s => {
+            if (s.id === partnerModal.studentId) {
+                const copy = { ...s };
+                Object.entries(updates).forEach(([k, v]) => {
+                    const parts = k.split('.');
+                    if (parts.length === 2) {
+                        copy[parts[0]] = { ...(copy[parts[0]] || {}), [parts[1]]: v };
+                    } else {
+                        copy[k] = v;
+                    }
+                });
+                return copy;
+            }
+            return s;
+        }));
+
+        playSuccessSound();
+        triggerHapticSuccess();
+
+        const studentIdToUpdate = partnerModal.studentId;
+        setPartnerModal({ show: false, studentId: null, isPhone: false, missedFriday: null });
+        setSelectedServants([]);
+
+        if (!navigator.onLine) {
+            addPendingVisitationTask({ studentId: studentIdToUpdate, updates });
+            return;
+        }
+
         try {
             const batch = writeBatch(db);
             batch.update(stRef, updates);
-            setPartnerModal({ show: false, studentId: null, isPhone: false, missedFriday: null });
-            setSelectedServants([]);
-            batch.commit().catch(err => console.error("Error committing visitation:", err));
+            batch.commit().catch(err => {
+                console.warn("Background commit failed, saving offline:", err);
+                addPendingVisitationTask({ studentId: studentIdToUpdate, updates });
+            });
         } catch (error) {
-            console.error("Error saving visitation:", error);
-            alert("حدث خطأ أثناء حفظ الافتقاد");
+            console.warn("Error saving visitation, saving offline:", error);
+            addPendingVisitationTask({ studentId: studentIdToUpdate, updates });
         }
     };
 
@@ -1023,16 +1081,45 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
             };
         }
 
+        // Optimistic local state update
+        setStudents(prev => prev.map(s => {
+            if (s.id === lateModal.studentId) {
+                const copy = { ...s };
+                Object.entries(updates).forEach(([k, v]) => {
+                    const parts = k.split('.');
+                    if (parts.length === 2) {
+                        copy[parts[0]] = { ...(copy[parts[0]] || {}), [parts[1]]: v };
+                    } else {
+                        copy[k] = v;
+                    }
+                });
+                return copy;
+            }
+            return s;
+        }));
+
+        playSuccessSound();
+        triggerHapticSuccess();
+
+        const studentIdToUpdate = lateModal.studentId;
+        setLateModal({ show: false, studentId: null, isPhone: false, periodKey: null });
+        setLateNote('');
+
+        if (!navigator.onLine) {
+            addPendingVisitationTask({ studentId: studentIdToUpdate, updates });
+            return;
+        }
+
         try {
             const batch = writeBatch(db);
             batch.update(stRef, updates);
-            setLateModal({ show: false, studentId: null, isPhone: false, periodKey: null });
-            setLateNote('');
-            alert("تم إدراج الافتقاد المتأخر بنجاح");
-            batch.commit().catch(err => console.error("Error committing late visitation:", err));
+            batch.commit().catch(err => {
+                console.warn("Background late visitation failed, saving offline:", err);
+                addPendingVisitationTask({ studentId: studentIdToUpdate, updates });
+            });
         } catch (error) {
-            console.error("Error saving late visitation:", error);
-            alert("حدث خطأ أثناء حفظ الافتقاد المتأخر");
+            console.warn("Error saving late visitation, saving offline:", error);
+            addPendingVisitationTask({ studentId: studentIdToUpdate, updates });
         }
     };
 
@@ -1227,7 +1314,8 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
     ];
 
     return (
-        <div className={isEmbedded ? "w-full" : "max-w-6xl mx-auto px-4 py-8 bg-slate-50 text-slate-900 dark:bg-[#0f172a] dark:text-slate-50 transition-colors duration-300 min-h-[75vh]"} dir="rtl">
+        <PullToRefresh onRefresh={handlePullRefresh}>
+            <div className={isEmbedded ? "w-full" : "max-w-6xl mx-auto px-4 py-8 bg-slate-50 text-slate-900 dark:bg-[#0f172a] dark:text-slate-50 transition-colors duration-300 min-h-[75vh]"} dir="rtl">
             {!isEmbedded && (
                 <header className="mb-8 print:hidden">
                     <h1 className="text-3xl font-black text-slate-800 dark:text-slate-100 mb-2">الافتقاد و المتابعه</h1>
@@ -1238,49 +1326,35 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
             <div className="mt-4 p-6 bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm print:hidden">
                 <p className="text-slate-500 dark:text-slate-400 font-bold text-sm mb-3">تصفية بناءً على المرحلة والفصل:</p>
                 <div className="flex flex-col sm:flex-row gap-3">
-                    {/* Stage selector / display */}
-                    {isGeneralAdmin ? (
-                        <select
-                            className="p-3 bg-white dark:bg-[#0f172a] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl outline-none focus:ring-2 focus:ring-blue-500 font-bold max-w-sm w-full transition-colors duration-300"
-                            value={filterStage}
-                            onChange={e => { setFilterStage(e.target.value); setFilterClass(''); }}
-                        >
-                            <option value="">كل المراحل</option>
-                            {Object.keys(STAGE_CLASS_MAP).map(s => (
-                                <option key={s} value={s}>{s}</option>
-                            ))}
-                        </select>
-                    ) : (
-                        <div className="p-3 bg-slate-50 dark:bg-[#0f172a]/60 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-700 dark:text-slate-200 max-w-sm w-full">
-                            المرحلة: {filterStage || 'غير محدد'}
-                        </div>
-                    )}
+                    {/* Stage selector */}
+                    <select
+                        className="p-3 bg-white dark:bg-[#0f172a] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl outline-none focus:ring-2 focus:ring-blue-500 font-bold max-w-sm w-full transition-colors duration-300 disabled:opacity-75 disabled:cursor-not-allowed cursor-pointer"
+                        value={filterStage}
+                        onChange={e => { setFilterStage(e.target.value); setFilterClass(''); }}
+                        disabled={!isGeneralAdmin && allowedStages.length <= 1}
+                    >
+                        {allowedStages.length > 1 && <option value="">كل المراحل</option>}
+                        {allowedStages.map(s => (
+                            <option key={s} value={s}>{s}</option>
+                        ))}
+                    </select>
 
                     {/* Class selector */}
-                    {isGeneralAdmin ? (
-                        <select
-                            className="p-3 bg-white dark:bg-[#0f172a] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl outline-none focus:ring-2 focus:ring-blue-500 font-bold max-w-sm w-full transition-colors duration-300 disabled:opacity-50"
-                            value={filterClass}
-                            onChange={e => setFilterClass(e.target.value)}
-                            disabled={!filterStage}
-                        >
-                            <option value="">{filterStage ? 'كل فصول المرحلة' : 'اختر المرحلة أولاً'}</option>
-                            {(STAGE_CLASS_MAP[filterStage] || []).map(cls => (
-                                <option key={cls} value={cls}>{cls}</option>
-                            ))}
-                        </select>
-                    ) : (
-                        <select
-                            className="p-3 bg-white dark:bg-[#0f172a] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl outline-none focus:ring-2 focus:ring-blue-500 font-bold max-w-sm w-full transition-colors duration-300"
-                            value={filterClass}
-                            onChange={e => setFilterClass(e.target.value)}
-                        >
-                            {myClasses.length > 1 && <option value="">كل الفصول</option>}
-                            {myClasses.map(cls => (
-                                <option key={cls} value={cls}>{cls}</option>
-                            ))}
-                        </select>
-                    )}
+                    <select
+                        className="p-3 bg-white dark:bg-[#0f172a] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl outline-none focus:ring-2 focus:ring-blue-500 font-bold max-w-sm w-full transition-colors duration-300 cursor-pointer disabled:opacity-75 disabled:cursor-not-allowed"
+                        value={filterClass}
+                        onChange={e => setFilterClass(e.target.value)}
+                        disabled={!isGeneralAdmin && ((filterStage ? (STAGE_CLASS_MAP[filterStage] || []).filter(cls => isGeneralAdmin || allAuthorizedClasses.includes(cls)) : allAuthorizedClasses).length <= 1)}
+                    >
+                        <option value="">{filterStage ? 'كل فصول المرحلة' : 'كل الفصول'}</option>
+                        {(
+                            filterStage
+                                ? (STAGE_CLASS_MAP[filterStage] || []).filter(cls => isGeneralAdmin || myClasses.includes(cls))
+                                : (isGeneralAdmin ? Object.values(STAGE_CLASS_MAP).flat() : myClasses)
+                        ).map(cls => (
+                            <option key={cls} value={cls}>{cls}</option>
+                        ))}
+                    </select>
                 </div>
             </div>
 
@@ -2318,6 +2392,7 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                     </div>
                 </div>
             )}
-        </div>
+            </div>
+        </PullToRefresh>
     );
 }

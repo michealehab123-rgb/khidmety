@@ -618,90 +618,77 @@ const getSafeClassId = (className) => {
 
 
 
-function filterStudentsForServant(list, servantData) {
-
-
-
-    if (!servantData) return [];
-
-
+function filterStudentsForServant(list, servantData, authorizedClasses = []) {
+    if (!servantData || !Array.isArray(list)) return [];
 
     const roleNorm = servantData.role ? normalizeArabic(servantData.role) : '';
+    if (
+        servantData.id === 'SWyYts3l9Tc79IyzCOIFud8aOXn1' ||
+        servantData.isGeneralAdmin === true ||
+        roleNorm === 'امين عام' ||
+        roleNorm === 'خادم عام' ||
+        roleNorm === 'عام' ||
+        roleNorm === 'admin'
+    ) {
+        return list;
+    }
 
+    const parseField = (field) => {
+        if (!field) return [];
+        if (Array.isArray(field)) return field;
+        if (typeof field === 'string') {
+            try {
+                const parsed = JSON.parse(field);
+                if (Array.isArray(parsed)) return parsed;
+            } catch {}
+            if (field.includes(',')) return field.split(',').map(s => s.trim());
+            return [field];
+        }
+        return [field];
+    };
 
-
-    if (roleNorm === 'امين مرحله') {
-
-
-
-        const managed = servantData.managedClasses || [];
-
-
-
+    if (roleNorm.includes('مرحله')) {
+        const managed = parseField(servantData.managedClasses);
         if (managed.length > 0) {
-
-
-
-            return list.filter(s => managed.includes(s.assignedClass));
-
-
-
+            const normManaged = managed.map(normalizeArabic);
+            return list.filter(s => normManaged.includes(normalizeArabic(s.assignedClass)));
         }
 
+        const stages = [];
+        if (Array.isArray(servantData.assignedStages) && servantData.assignedStages.length > 0) {
+            stages.push(...servantData.assignedStages);
+        } else {
+            const rawStage = servantData.assignedStage || servantData.grade || '';
+            if (rawStage) stages.push(rawStage);
+        }
 
-
-        const stage = servantData.assignedStage || servantData.grade || '';
-
-
-
-        return list.filter(s => s.schoolGrade === stage);
-
-
-
+        if (stages.length > 0) {
+            const normStages = stages.map(normalizeArabic);
+            return list.filter(s => normStages.includes(normalizeArabic(s.schoolGrade)));
+        }
     }
 
-
-
-    
-
-
-
-    const myClass = servantData.assignedClass || servantData.assignment || '';
-
-
-
-    const myClasses = servantData.myClasses && servantData.myClasses.length > 0
-
-
-
-        ? servantData.myClasses
-
-
-
-        : (myClass ? [myClass] : []);
-
-
-
-
-
-
+    const myClasses = [
+        ...parseField(servantData.myClasses),
+        ...parseField(servantData.managedClasses),
+        ...parseField(servantData.assignedClasses),
+        ...(servantData.assignedClass ? [servantData.assignedClass] : []),
+        ...(servantData.assignment ? [servantData.assignment] : []),
+        ...(Array.isArray(authorizedClasses) ? authorizedClasses : [])
+    ].filter(Boolean);
 
     if (myClasses.length > 0) {
-
-
-
-        return list.filter(s => myClasses.includes(s.assignedClass));
-
-
-
+        const normMyClasses = myClasses.map(normalizeArabic);
+        return list.filter(s => normMyClasses.includes(normalizeArabic(s.assignedClass)));
     }
 
+    const stage = servantData.assignedStage || servantData.grade || '';
+    if (stage) {
+        const normStage = normalizeArabic(stage);
+        return list.filter(s => normalizeArabic(s.schoolGrade || '') === normStage);
+    }
 
-
-    return [];
-
-
-
+    return list;
 }
 
 
@@ -3794,40 +3781,16 @@ export default function ServantDashboard() {
         window.addEventListener('online', handleStatusChange);
         window.addEventListener('offline', handleStatusChange);
 
-        // 🛠️ الخطوة الأولى: الفلترة من السيرفر (Server-side Filtering) للطلاب
-        let qStudents = null;
-        if (roleNorm === 'امين مرحله') {
-            const managed = servant.managedClasses || [];
-            if (managed.length > 0) {
-                qStudents = query(collection(db, 'students'), where('assignedClass', 'in', managed));
-            } else if (myStage) {
-                qStudents = query(collection(db, 'students'), where('schoolGrade', '==', myStage));
-            }
-        } else {
-            const myClass = servant.assignedClass || servant.assignment || '';
-            const myClasses = servant.myClasses && servant.myClasses.length > 0
-                ? servant.myClasses
-                : (myClass ? [myClass] : []);
-            if (myClasses.length > 0) {
-                qStudents = query(collection(db, 'students'), where('assignedClass', 'in', myClasses));
-            }
-        }
-
-        let unsub = () => {};
-        if (qStudents) {
-            unsub = onSnapshot(qStudents, (snapshot) => {
-                const list = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-                const visibleList = filterStudentsForServant(list, servant);
-                setStudents(visibleList);
-                setStudentsLoading(false);
-            }, (error) => {
-                console.error("Error fetching students:", error);
-                setStudentsLoading(false);
-            });
-        } else {
-            setStudents([]);
+        // 🛠️ جلب بيانات المخدومين لحظياً مع تصفية الصلاحيات بدقة وتطبيع الحروف
+        const unsub = onSnapshot(collection(db, 'students'), (snapshot) => {
+            const list = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            const visibleList = filterStudentsForServant(list, servant, authorizedClasses);
+            setStudents(visibleList);
             setStudentsLoading(false);
-        }
+        }, (error) => {
+            console.error("Error fetching students:", error);
+            setStudentsLoading(false);
+        });
 
         // 🛠️ الخطوة الثانية: تحويل الخدام لـ One-time fetch (getDocs)
         getDocs(collection(db, 'servants')).then((snapshot) => {
@@ -3848,7 +3811,7 @@ export default function ServantDashboard() {
             window.removeEventListener('offline', handleStatusChange);
             unsub();
         };
-    }, [servant?.id, loading]);
+    }, [servant, loading, authorizedClasses, myStage]);
 
 
 

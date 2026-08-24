@@ -1,14 +1,23 @@
 import { useState, useEffect, useMemo } from 'react';
-import { db, collection, query, where, onSnapshot, deleteDoc, addDoc, limit, doc, updateDoc, getDocs } from '../firebase';
+import { db, collection, query, where, onSnapshot, deleteDoc, addDoc, limit, doc, updateDoc, setDoc, getDocs } from '../firebase';
 import { useAuth } from '../context/AuthContext';
 import { 
-    Sparkles, Clock, Check, List, Trash2, MessageSquare, Info, AlertCircle, Plus, Send, X, Ban, Search, ShieldAlert, PhoneOff, Edit3, CheckCircle, History, FileText, CheckCircle2, Link as LinkIcon, AlertTriangle, Wrench, Building2, Laptop, RotateCcw 
+    Sparkles, Clock, Check, List, Trash2, MessageSquare, Info, AlertCircle, Plus, Send, X, Ban, Search, ShieldAlert, PhoneOff, Edit3, CheckCircle, History, FileText, CheckCircle2, Link as LinkIcon, AlertTriangle, Wrench, Building2, Laptop, RotateCcw,
+    Key, Users, Smartphone, Copy, ShieldCheck, ToggleLeft, ToggleRight, Eye, RefreshCw, Lock, HelpCircle
 } from 'lucide-react';
+
+const DEFAULT_PARENT_BOT_CONFIG = {
+    botPhoneNumber: '01282200234',
+    autoReplyEnabled: true,
+    strictVerification: true,
+    systemPromptTemplate: `سلام ونعمة يا فندم 🌸\n\nمرحباً بكم في بوابة ولي الأمر لتطبيق خدمتي (مدارس الأحد).\n\nبيانات تسجيل الدخول الخاصة بأبنائكم:\n👤 الأبناء: {أبنائك}\n\n🔑 كلمة السر الخاصة بك (اضغط عليها لنسخها مباشرة):\n\`{كلمة_السر}\`\n\n📱 رابط تسجيل الدخول:\n{رابط_الموقع}/parent/login\n\n⚠️ تنبيهات أمنية هامة:\n- يمكنك النقر مباشرة على الرقم المكتوب بالأعلى لنسخ كلمة السر.\n- كلمة السر هذه سرية وخاصة بولي الأمر فقط لمتابعة حضور ونقاط الأبناء.\n- يرجى عدم مشاركة كلمة السر مع أي شخص لضمان خصوصية حسابك.\n- يمكنك تغيير كلمة السر في أي وقت من داخل لوحة التحكم بعد تسجيل الدخول.\n\nنحن في خدمتكم دائماً ⛪`,
+    rejectionMessageTemplate: `سلام ونعمة يا فندم 🌸\n\nعذراً، هذا الرقم غير مسجل كولي أمر لأي مخدوم في كشوفات مدارس الأحد.\n\nإذا كنت ولي أمر وترغب في تفعيل حسابك، يرجى التواصل مع خادم الفصل لتسجيل وتحديث رقم هاتفك في الكشوفات أولاً.`
+};
 
 export default function AiDashboard() {
     const { servant } = useAuth();
 
-    // Active Sub-Tab: 'review' | 'kb' | 'history' | 'blocked'
+    // Active Sub-Tab: 'review' | 'kb' | 'history' | 'blocked' | 'parent_bot'
     const [subTab, setSubTab] = useState('review');
 
     // Review Sub-Section: 'unanswered' | 'answered' | 'service_issues' | 'tech_issues'
@@ -44,6 +53,17 @@ export default function AiDashboard() {
     // History Tab State
     const [historySearchQuery, setHistorySearchQuery] = useState('');
 
+    // ── Parent Bot Hub States ───────────────────────────────────────────────
+    const [botParentConfig, setBotParentConfig] = useState(DEFAULT_PARENT_BOT_CONFIG);
+    const [loadingBotConfig, setLoadingBotConfig] = useState(true);
+    const [isSavingBotConfig, setIsSavingBotConfig] = useState(false);
+    const [allStudents, setAllStudents] = useState([]);
+    const [loadingStudents, setLoadingStudents] = useState(true);
+    const [parentBotSearchQuery, setParentBotSearchQuery] = useState('');
+    const [testPhoneInput, setTestPhoneInput] = useState('');
+    const [testResult, setTestResult] = useState(null);
+    const [copiedParentText, setCopiedParentText] = useState(false);
+
     // Toast Notification
     const [toast, setToast] = useState({ show: false, message: '', type: 'success' });
     const showToast = (message, type = 'success') => {
@@ -52,6 +72,33 @@ export default function AiDashboard() {
             setToast(prev => ({ ...prev, show: false }));
         }, 4500);
     };
+
+    // 0. Sync Bot Parent Auth Config & Students
+    useEffect(() => {
+        const unsubConfig = onSnapshot(doc(db, 'settings', 'bot_parent_auth'), (snap) => {
+            if (snap.exists()) {
+                setBotParentConfig(prev => ({ ...prev, ...snap.data() }));
+            }
+            setLoadingBotConfig(false);
+        }, (err) => {
+            console.error("Error loading bot parent config:", err);
+            setLoadingBotConfig(false);
+        });
+
+        const unsubStudents = onSnapshot(collection(db, 'students'), (snap) => {
+            const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+            setAllStudents(list);
+            setLoadingStudents(false);
+        }, (err) => {
+            console.error("Error loading students for bot hub:", err);
+            setLoadingStudents(false);
+        });
+
+        return () => {
+            unsubConfig();
+            unsubStudents();
+        };
+    }, []);
 
     // 1. Sync Knowledge Base
     useEffect(() => {
@@ -602,6 +649,142 @@ export default function AiDashboard() {
         );
     }, [blockedNumbers, blockedSearchQuery]);
 
+    // ── Helper Functions for Parent Bot Hub ──────────────────────────────────
+    const cleanParentPhone = (rawPhone) => {
+        if (!rawPhone) return '';
+        let digits = String(rawPhone).replace(/\D/g, '');
+        if (digits.startsWith('20') && digits.length === 12) {
+            digits = '0' + digits.substring(2);
+        }
+        return digits;
+    };
+
+    const getValidParentPhonesForStudent = (data) => {
+        const explicitParentPhones = [];
+        if (data.parentPhone && String(data.parentPhone).trim()) {
+            const p = cleanParentPhone(data.parentPhone);
+            if (p) explicitParentPhones.push(p);
+        }
+        if (Array.isArray(data.parentsContacts)) {
+            data.parentsContacts.forEach(c => {
+                if (c && c.phone && String(c.phone).trim()) {
+                    const p = cleanParentPhone(c.phone);
+                    if (p) explicitParentPhones.push(p);
+                }
+            });
+        }
+
+        if (explicitParentPhones.length > 0) {
+            return explicitParentPhones;
+        }
+
+        const fallbackPhones = [];
+        if (data.phone && String(data.phone).trim()) {
+            const p = cleanParentPhone(data.phone);
+            if (p) fallbackPhones.push(p);
+        }
+        if (Array.isArray(data.phones)) {
+            data.phones.forEach(p => {
+                if (p && String(p).trim()) {
+                    const cp = cleanParentPhone(p);
+                    if (cp) fallbackPhones.push(cp);
+                }
+            });
+        }
+        return fallbackPhones;
+    };
+
+    const handleSaveBotParentConfig = async (e) => {
+        if (e) e.preventDefault();
+        setIsSavingBotConfig(true);
+        try {
+            await setDoc(doc(db, 'settings', 'bot_parent_auth'), botParentConfig, { merge: true });
+            // Also sync botPhone to general_info
+            await setDoc(doc(db, 'settings', 'general_info'), {
+                botPhone: botParentConfig.botPhoneNumber
+            }, { merge: true });
+            showToast('تم حفظ وتحديث إعدادات بوت أولياء الأمور بنجاح ✅', 'success');
+        } catch (err) {
+            console.error("Error saving bot parent config:", err);
+            showToast('حدث خطأ أثناء حفظ الإعدادات', 'error');
+        } finally {
+            setIsSavingBotConfig(false);
+        }
+    };
+
+    const handleResetDefaultConfig = () => {
+        setBotParentConfig(DEFAULT_PARENT_BOT_CONFIG);
+        showToast('تمت استعادة نصوص القوالب الافتراضية بنجاح 🔄', 'info');
+    };
+
+    const handleTestBotPhone = (e) => {
+        if (e) e.preventDefault();
+        const cleaned = cleanParentPhone(testPhoneInput);
+        if (!cleaned || cleaned.length < 9) {
+            setTestResult({
+                error: 'يرجى إدخال رقم هاتف صالح للاختبار (مثال: 01012345678)'
+            });
+            return;
+        }
+
+        const phoneVariations = [
+            cleaned,
+            cleaned.startsWith('0') ? cleaned.substring(1) : '0' + cleaned,
+            '2' + cleaned,
+            '+2' + cleaned
+        ];
+
+        const matchedStudents = [];
+        allStudents.forEach(st => {
+            const allowedPhones = getValidParentPhonesForStudent(st);
+            if (allowedPhones.some(p => phoneVariations.includes(p))) {
+                matchedStudents.push(st);
+            }
+        });
+
+        if (matchedStudents.length > 0) {
+            const childrenNames = matchedStudents.map(s => `${s.name} (${s.schoolGrade || s.assignedClass || 'غير محدد'})`).join('، ');
+            const password = matchedStudents.find(s => s.parentPassword)?.parentPassword || '58291';
+            const appUrl = window.location.origin;
+
+            let message = (botParentConfig.systemPromptTemplate || DEFAULT_PARENT_BOT_CONFIG.systemPromptTemplate)
+                .replace(/{أبنائك}/g, childrenNames)
+                .replace(/{اسم_الأبناء}/g, childrenNames)
+                .replace(/{كلمة_السر}/g, password)
+                .replace(/{رابط_الموقع}/g, appUrl);
+
+            setTestResult({
+                matched: true,
+                senderPhone: cleaned,
+                students: matchedStudents,
+                password,
+                message,
+                error: null
+            });
+        } else {
+            let rejectionMessage = botParentConfig.rejectionMessageTemplate || DEFAULT_PARENT_BOT_CONFIG.rejectionMessageTemplate;
+            setTestResult({
+                matched: false,
+                senderPhone: cleaned,
+                students: [],
+                message: rejectionMessage,
+                error: null
+            });
+        }
+    };
+
+    const filteredStudentsForParentBot = useMemo(() => {
+        if (!parentBotSearchQuery.trim()) return allStudents.slice(0, 15);
+        const q = parentBotSearchQuery.trim().toLowerCase();
+        return allStudents.filter(st => 
+            (st.name && st.name.toLowerCase().includes(q)) ||
+            (st.code && String(st.code).includes(q)) ||
+            (st.parentPhone && st.parentPhone.includes(q)) ||
+            (st.phone && st.phone.includes(q)) ||
+            (Array.isArray(st.parentsContacts) && st.parentsContacts.some(c => c?.phone?.includes(q) || c?.name?.toLowerCase().includes(q)))
+        );
+    }, [allStudents, parentBotSearchQuery]);
+
     return (
         <div className="min-h-screen p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-6" dir="rtl">
             {/* Toast Notification */}
@@ -699,6 +882,18 @@ export default function AiDashboard() {
                             {blockedNumbers.length}
                         </span>
                     )}
+                </button>
+
+                <button
+                    onClick={() => setSubTab('parent_bot')}
+                    className={`py-3 px-5 font-extrabold text-sm border-b-2 transition-all cursor-pointer bg-transparent border-none flex items-center gap-2 flex-shrink-0 ${
+                        subTab === 'parent_bot'
+                        ? 'border-blue-600 text-blue-600 dark:text-blue-400 font-black'
+                        : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-350'
+                    }`}
+                >
+                    <Key size={18} className={subTab === 'parent_bot' ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400'} />
+                    <span>🔑 بوابة ولي الأمر والرد الآلي</span>
                 </button>
             </div>
 
@@ -1613,6 +1808,433 @@ export default function AiDashboard() {
                             )}
                         </div>
                     </div>
+                </div>
+            )}
+
+            {/* Tab 5: Parent Portal Bot & Auto-Reply Hub */}
+            {subTab === 'parent_bot' && (
+                <div className="space-y-6 animate-in fade-in duration-300">
+                    
+                    {/* Top Overview & Instructions */}
+                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-4">
+                        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                            <div className="flex items-center gap-3">
+                                <div className="p-3 bg-blue-100 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 rounded-2xl">
+                                    <Key size={26} />
+                                </div>
+                                <div>
+                                    <h3 className="text-xl font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
+                                        نظام استعادة وتفعيل كلمات سر أولياء الأمور عبر البوت 🤖
+                                    </h3>
+                                    <p className="text-xs text-slate-500 dark:text-slate-400 font-bold mt-0.5">
+                                        ربط رسائل أولياء الأمور بالبوت الآلي، والتحقق الصارم من تطابق رقم الراسل مع كشوفات الخدمة قبل إرسال الباسورد.
+                                    </p>
+                                </div>
+                            </div>
+
+                            <div className="flex items-center gap-2">
+                                <div className="px-3.5 py-1.5 bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 rounded-xl text-xs font-black flex items-center gap-1.5">
+                                    <Users size={14} />
+                                    <span>المخدومين المسجلين: {allStudents.length}</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* Section 1: Bot Settings & Verification Controls */}
+                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-6">
+                        <div className="flex items-center justify-between border-b border-slate-150 dark:border-slate-800 pb-4">
+                            <h4 className="text-base font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
+                                <Smartphone className="text-blue-600 dark:text-blue-400" size={20} />
+                                <span>إعدادات رقم هاتف البوت والتحقق الأمني</span>
+                            </h4>
+                            <button
+                                type="button"
+                                onClick={handleSaveBotParentConfig}
+                                disabled={isSavingBotConfig}
+                                className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-black rounded-xl text-xs transition-all shadow-md shadow-blue-500/20 active:scale-95 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                            >
+                                {isSavingBotConfig ? <RefreshCw className="animate-spin" size={14} /> : <Check size={14} />}
+                                <span>حفظ التعديلات</span>
+                            </button>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+                            {/* Bot Phone Input */}
+                            <div className="space-y-2">
+                                <label className="block text-xs font-black text-slate-700 dark:text-slate-300">
+                                    رقم هاتف البوت المعتمد (WhatsApp):
+                                </label>
+                                <input
+                                    type="text"
+                                    dir="ltr"
+                                    placeholder="مثال: 01282200234"
+                                    value={botParentConfig.botPhoneNumber || ''}
+                                    onChange={(e) => setBotParentConfig(prev => ({ ...prev, botPhoneNumber: e.target.value }))}
+                                    className="w-full px-4 py-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-sm font-bold text-slate-900 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500/30 text-right"
+                                />
+                                <p className="text-[11px] text-slate-400 font-medium">
+                                    الرقم الذي سيتواصل معه ولي الأمر عند الضغط على "نسيت كلمة السر" في صفحة الدخول.
+                                </p>
+                            </div>
+
+                            {/* Auto-Reply Toggle Card */}
+                            <div className="p-4 bg-slate-50 dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 space-y-3 flex flex-col justify-between">
+                                <div>
+                                    <div className="flex items-center justify-between">
+                                        <span className="text-xs font-black text-slate-800 dark:text-slate-200">الرد الآلي على طلبات الباسورد</span>
+                                        <button
+                                            type="button"
+                                            onClick={() => setBotParentConfig(prev => ({ ...prev, autoReplyEnabled: !prev.autoReplyEnabled }))}
+                                            className="cursor-pointer"
+                                        >
+                                            {botParentConfig.autoReplyEnabled ? (
+                                                <ToggleRight className="text-blue-600 dark:text-blue-400" size={32} />
+                                            ) : (
+                                                <ToggleLeft className="text-slate-400" size={32} />
+                                            )}
+                                        </button>
+                                    </div>
+                                    <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium mt-1">
+                                        {botParentConfig.autoReplyEnabled ? 'الرد الآلي مفعل، سيقوم البوت بإرسال الباسورد فورياً' : 'الرد الآلي معطل مؤقتاً'}
+                                    </p>
+                                </div>
+                                <div className={`px-2.5 py-1 rounded-lg text-[11px] font-black w-fit ${
+                                    botParentConfig.autoReplyEnabled ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300' : 'bg-slate-200 dark:bg-slate-800 text-slate-500'
+                                }`}>
+                                    {botParentConfig.autoReplyEnabled ? 'نشط ومفعل ✅' : 'متوقف'}
+                                </div>
+                            </div>
+
+                            {/* Strict Verification Toggle Card */}
+                            <div className="p-4 bg-slate-50 dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 space-y-3 flex flex-col justify-between">
+                                <div>
+                                    <div className="flex items-center justify-between">
+                                        <span className="text-xs font-black text-slate-800 dark:text-slate-200">التحقق الصارم من رقم الراسل</span>
+                                        <button
+                                            type="button"
+                                            onClick={() => setBotParentConfig(prev => ({ ...prev, strictVerification: !prev.strictVerification }))}
+                                            className="cursor-pointer"
+                                        >
+                                            {botParentConfig.strictVerification ? (
+                                                <ToggleRight className="text-emerald-600 dark:text-emerald-400" size={32} />
+                                            ) : (
+                                                <ToggleLeft className="text-slate-400" size={32} />
+                                            )}
+                                        </button>
+                                    </div>
+                                    <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium mt-1">
+                                        {botParentConfig.strictVerification 
+                                            ? 'لن يتم تسليم الباسورد إلا إذا كان رقم الراسل مطابقاً لرقم ولي الأمر المسجل' 
+                                            : 'تنبيه: تم تعطيل التحقق الصارم'}
+                                    </p>
+                                </div>
+                                <div className={`px-2.5 py-1 rounded-lg text-[11px] font-black w-fit ${
+                                    botParentConfig.strictVerification ? 'bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300' : 'bg-amber-100 dark:bg-amber-950/60 text-amber-700'
+                                }`}>
+                                    {botParentConfig.strictVerification ? 'حماية مشددة 🛡️' : 'مرن'}
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* Section 2: System Message Templates Customization */}
+                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-6">
+                        <div className="flex items-center justify-between border-b border-slate-150 dark:border-slate-800 pb-4 flex-wrap gap-3">
+                            <div>
+                                <h4 className="text-base font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
+                                    <FileText className="text-indigo-600 dark:text-indigo-400" size={20} />
+                                    <span>تخصيص قوالب رسائل البوت النظامية</span>
+                                </h4>
+                                <p className="text-xs text-slate-400 font-bold mt-0.5">
+                                    المتغيرات المتاحة للاستبدال التلقائي: <code className="text-indigo-600 font-black">{'{أبنائك}'}</code> و <code className="text-indigo-600 font-black">{'{كلمة_السر}'}</code> و <code className="text-indigo-600 font-black">{'{رابط_الموقع}'}</code>
+                                </p>
+                            </div>
+                            <div className="flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={handleResetDefaultConfig}
+                                    className="px-3.5 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-bold rounded-xl text-xs transition-all flex items-center gap-1 cursor-pointer"
+                                >
+                                    <RotateCcw size={14} />
+                                    <span>الاستعادة للافتراضي</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={handleSaveBotParentConfig}
+                                    disabled={isSavingBotConfig}
+                                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-black rounded-xl text-xs transition-all shadow-md active:scale-95 flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                >
+                                    <Check size={14} />
+                                    <span>حفظ القوالب</span>
+                                </button>
+                            </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                            {/* Success Template */}
+                            <div className="space-y-2">
+                                <label className="block text-xs font-black text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
+                                    <CheckCircle2 size={16} />
+                                    <span>قالب رسالة إرسال الباسورد (عند تطابق رقم ولي الأمر):</span>
+                                </label>
+                                <textarea
+                                    rows="10"
+                                    value={botParentConfig.systemPromptTemplate || ''}
+                                    onChange={(e) => setBotParentConfig(prev => ({ ...prev, systemPromptTemplate: e.target.value }))}
+                                    className="w-full p-4 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl text-xs font-mono font-medium text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-emerald-500/30 leading-relaxed resize-y"
+                                />
+                            </div>
+
+                            {/* Rejection Template */}
+                            <div className="space-y-2">
+                                <label className="block text-xs font-black text-rose-700 dark:text-rose-400 flex items-center gap-1.5">
+                                    <ShieldAlert size={16} />
+                                    <span>قالب رسالة الرفض النظامية (إذا كان الرقم غير مسجل في كشوفات أولياء الأمور):</span>
+                                </label>
+                                <textarea
+                                    rows="10"
+                                    value={botParentConfig.rejectionMessageTemplate || ''}
+                                    onChange={(e) => setBotParentConfig(prev => ({ ...prev, rejectionMessageTemplate: e.target.value }))}
+                                    className="w-full p-4 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl text-xs font-mono font-medium text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-rose-500/30 leading-relaxed resize-y"
+                                />
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* Section 3: Live Bot Tester & Simulator */}
+                    <div className="bg-gradient-to-tr from-blue-50/60 to-indigo-50/60 dark:from-blue-955/20 dark:to-indigo-955/20 p-6 sm:p-8 rounded-3xl border border-blue-200/80 dark:border-blue-900/40 shadow-md space-y-6">
+                        <div className="flex items-center justify-between border-b border-blue-200/60 dark:border-blue-800/40 pb-4">
+                            <div>
+                                <h4 className="text-base font-black text-blue-950 dark:text-blue-100 flex items-center gap-2">
+                                    <Sparkles className="text-blue-600 dark:text-blue-400" size={20} />
+                                    <span>محاكي واختبار رد البوت المباشر 🧪</span>
+                                </h4>
+                                <p className="text-xs text-slate-500 dark:text-slate-400 font-bold mt-0.5">
+                                    جرب كتابة أي رقم هاتف لمعاينة النتيجة التي سيقوم البوت بتوليدها وإرسالها لولي الأمر فوراً.
+                                </p>
+                            </div>
+                        </div>
+
+                        <form onSubmit={handleTestBotPhone} className="flex flex-col sm:flex-row items-center gap-3">
+                            <input
+                                type="text"
+                                dir="ltr"
+                                placeholder="اكتب رقم الهاتف للاختبار (مثال: 01012345678)"
+                                value={testPhoneInput}
+                                onChange={(e) => setTestPhoneInput(e.target.value)}
+                                className="w-full sm:w-80 px-4 py-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl text-sm font-bold text-slate-900 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500/40 text-right shadow-sm"
+                            />
+                            <button
+                                type="submit"
+                                className="w-full sm:w-auto px-6 py-3 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white font-black rounded-2xl text-xs sm:text-sm shadow-md transition-all active:scale-95 cursor-pointer flex items-center justify-center gap-2"
+                            >
+                                <Sparkles size={16} />
+                                <span>فحص واختبار رد البوت</span>
+                            </button>
+                        </form>
+
+                        {/* Test Result Display */}
+                        {testResult && (
+                            <div className="animate-in fade-in duration-200 space-y-4">
+                                {testResult.error ? (
+                                    <div className="p-4 bg-rose-50 dark:bg-rose-955/30 border border-rose-200 dark:border-rose-900/40 rounded-2xl text-xs font-bold text-rose-700 dark:text-rose-300 flex items-center gap-2">
+                                        <AlertCircle size={18} className="shrink-0" />
+                                        <span>{testResult.error}</span>
+                                    </div>
+                                ) : testResult.matched ? (
+                                    <div className="p-5 bg-white dark:bg-[#1e293b] rounded-2xl border border-emerald-200 dark:border-emerald-800/80 shadow-lg space-y-4">
+                                        <div className="flex items-center justify-between flex-wrap gap-2">
+                                            <div className="flex items-center gap-2">
+                                                <div className="w-3 h-3 rounded-full bg-emerald-500 animate-ping"></div>
+                                                <span className="text-sm font-black text-emerald-700 dark:text-emerald-300">
+                                                    رقم مصرح ومسجل لولي أمر ({testResult.students.length} مخدومين) ✅
+                                                </span>
+                                            </div>
+                                            <div className="flex items-center gap-2">
+                                                <span className="text-xs font-bold text-slate-500">كلمة السر المعتمدة:</span>
+                                                <span className="px-3 py-1 bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 font-black rounded-lg text-sm tracking-wider" dir="ltr">
+                                                    {testResult.password}
+                                                </span>
+                                            </div>
+                                        </div>
+
+                                        {/* Linked Children List */}
+                                        <div className="flex items-center gap-2 flex-wrap">
+                                            <span className="text-xs font-black text-slate-650 dark:text-slate-350">الأبناء المرتبطين:</span>
+                                            {testResult.students.map(s => (
+                                                <span key={s.id} className="px-2.5 py-1 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 rounded-lg text-xs font-bold">
+                                                    👤 {s.name} ({s.schoolGrade || s.assignedClass || 'فصل الخدمة'})
+                                                </span>
+                                            ))}
+                                        </div>
+
+                                        {/* Exact Message Preview Box */}
+                                        <div className="p-4 bg-slate-50 dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-medium whitespace-pre-wrap text-slate-850 dark:text-slate-100 leading-relaxed font-mono">
+                                            {testResult.message}
+                                        </div>
+
+                                        {/* Action buttons */}
+                                        <div className="flex items-center justify-end gap-3 pt-2">
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    navigator.clipboard.writeText(testResult.message);
+                                                    setCopiedParentText(true);
+                                                    setTimeout(() => setCopiedParentText(false), 2000);
+                                                }}
+                                                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-bold rounded-xl text-xs transition-all flex items-center gap-1.5 cursor-pointer"
+                                            >
+                                                {copiedParentText ? <Check size={14} className="text-emerald-500" /> : <Copy size={14} />}
+                                                <span>{copiedParentText ? 'تم النسخ' : 'نسخ الرسالة'}</span>
+                                            </button>
+
+                                            {(() => {
+                                                let cleanP = testResult.senderPhone.replace(/\D/g, '');
+                                                if (cleanP.startsWith('01')) cleanP = '20' + cleanP.substring(1);
+                                                const url = `https://api.whatsapp.com/send?phone=${cleanP}&text=${encodeURIComponent(testResult.message)}`;
+                                                return (
+                                                    <a
+                                                        href={url}
+                                                        target="_blank"
+                                                        rel="noopener noreferrer"
+                                                        className="px-4 py-2 bg-[#25D366] hover:bg-[#20bd5a] text-white font-black rounded-xl text-xs shadow-md transition-all flex items-center gap-1.5 cursor-pointer"
+                                                    >
+                                                        <MessageSquare size={14} />
+                                                        <span>إرسال تجريبي لواتساب ولي الأمر</span>
+                                                    </a>
+                                                );
+                                            })()}
+                                        </div>
+                                    </div>
+                                ) : (
+                                    <div className="p-5 bg-white dark:bg-[#1e293b] rounded-2xl border border-rose-200 dark:border-rose-900/60 shadow-lg space-y-4">
+                                        <div className="flex items-center gap-2 text-sm font-black text-rose-600 dark:text-rose-400">
+                                            <ShieldAlert size={20} />
+                                            <span>⛔ رقم غير مصرح به / غير مسجل كولي أمر لأي مخدوم في الكشوفات</span>
+                                        </div>
+                                        <p className="text-xs text-slate-600 dark:text-slate-300 font-medium">
+                                            النظام طبق قاعدة الأمان ولن يقوم بتسليم كلمة السر لهذا الرقم. هذه هي الرسالة النظامية التي سيتم الرد بها تلقائياً:
+                                        </p>
+                                        <div className="p-4 bg-rose-50/40 dark:bg-rose-955/20 rounded-xl border border-rose-200/80 dark:border-rose-900/30 text-xs font-medium whitespace-pre-wrap text-rose-900 dark:text-rose-200 leading-relaxed font-mono">
+                                            {testResult.message}
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+                        )}
+                    </div>
+
+                    {/* Section 4: Quick Lookup & Direct WhatsApp Sender Tool */}
+                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-6">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-150 dark:border-slate-800 pb-4">
+                            <div>
+                                <h4 className="text-base font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
+                                    <Users className="text-blue-600 dark:text-blue-400" size={20} />
+                                    <span>استعلام وإرسال كلمات السر السريع للمخدومين وأولياء الأمور</span>
+                                </h4>
+                                <p className="text-xs text-slate-400 font-bold mt-0.5">
+                                    ابحث باسم المخدوم أو الكود أو رقم ولي الأمر لإرسال الباسورد فورياً بضغطة زر.
+                                </p>
+                            </div>
+
+                            <div className="relative min-w-[260px]">
+                                <Search className="absolute right-3.5 top-3 text-slate-400" size={16} />
+                                <input
+                                    type="text"
+                                    placeholder="بحث بالاسم أو الكود أو الهاتف..."
+                                    value={parentBotSearchQuery}
+                                    onChange={(e) => setParentBotSearchQuery(e.target.value)}
+                                    className="w-full pr-10 pl-4 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-bold outline-none focus:ring-2 focus:ring-blue-500/40"
+                                />
+                            </div>
+                        </div>
+
+                        {loadingStudents ? (
+                            <div className="flex items-center justify-center py-12 gap-3 text-slate-400 text-xs font-bold">
+                                <RefreshCw className="animate-spin" size={18} />
+                                <span>جاري تحميل بيانات المخدومين...</span>
+                            </div>
+                        ) : filteredStudentsForParentBot.length === 0 ? (
+                            <div className="text-center py-12 text-slate-400 text-xs font-bold">
+                                لا توجد نتائج مطابقة للبحث.
+                            </div>
+                        ) : (
+                            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                                {filteredStudentsForParentBot.map((st) => {
+                                    const parentPhones = getValidParentPhonesForStudent(st);
+                                    const primaryParentPhone = parentPhones[0] || '';
+                                    const pin = st.parentPassword || 'غير مسجل';
+
+                                    let cleanP = primaryParentPhone.replace(/\D/g, '');
+                                    if (cleanP.startsWith('01')) cleanP = '20' + cleanP.substring(1);
+
+                                    const appUrl = window.location.origin;
+                                    const msg = (botParentConfig.systemPromptTemplate || DEFAULT_PARENT_BOT_CONFIG.systemPromptTemplate)
+                                        .replace(/{أبنائك}/g, `${st.name} (${st.schoolGrade || st.assignedClass || 'فصل الخدمة'})`)
+                                        .replace(/{اسم_الأبناء}/g, `${st.name}`)
+                                        .replace(/{كلمة_السر}/g, pin)
+                                        .replace(/{رابط_الموقع}/g, appUrl);
+
+                                    const waUrl = primaryParentPhone 
+                                        ? `https://api.whatsapp.com/send?phone=${cleanP}&text=${encodeURIComponent(msg)}` 
+                                        : null;
+
+                                    return (
+                                        <div key={st.id} className="p-4 bg-slate-50 dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-sm space-y-3 flex flex-col justify-between hover:border-blue-300 dark:hover:border-blue-900/50 transition-all">
+                                            <div className="space-y-2">
+                                                <div className="flex items-start justify-between">
+                                                    <div className="font-black text-sm text-slate-900 dark:text-white">
+                                                        👤 {st.name}
+                                                    </div>
+                                                    <span className="text-[11px] font-bold text-slate-400">
+                                                        كود: {st.code || 'بدون'}
+                                                    </span>
+                                                </div>
+
+                                                <div className="text-xs text-slate-500 dark:text-slate-400 font-semibold">
+                                                    🏫 {st.schoolGrade || st.stage || 'المرحلة'} {st.assignedClass ? `• ${st.assignedClass}` : ''}
+                                                </div>
+
+                                                <div className="p-2 bg-white dark:bg-[#1e293b] rounded-xl border border-slate-200/60 dark:border-slate-800 text-xs flex items-center justify-between">
+                                                    <span className="font-bold text-slate-600 dark:text-slate-300">هاتف ولي الأمر:</span>
+                                                    <span className="font-mono font-bold text-blue-600 dark:text-blue-400" dir="ltr">
+                                                        {primaryParentPhone || 'غير مسجل'}
+                                                    </span>
+                                                </div>
+
+                                                <div className="p-2 bg-white dark:bg-[#1e293b] rounded-xl border border-slate-200/60 dark:border-slate-800 text-xs flex items-center justify-between">
+                                                    <span className="font-bold text-slate-600 dark:text-slate-300">كلمة السر:</span>
+                                                    <span className="font-black text-amber-600 dark:text-amber-400 tracking-widest text-sm" dir="ltr">
+                                                        {pin}
+                                                    </span>
+                                                </div>
+                                            </div>
+
+                                            <div className="pt-2 border-t border-dashed border-slate-200 dark:border-slate-800 flex items-center justify-end">
+                                                {waUrl ? (
+                                                    <a
+                                                        href={waUrl}
+                                                        target="_blank"
+                                                        rel="noopener noreferrer"
+                                                        className="w-full py-2 bg-[#25D366] hover:bg-[#20bd5a] text-white font-black rounded-xl text-xs shadow-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                                                    >
+                                                        <MessageSquare size={14} />
+                                                        <span>إرسال الباسورد لواتساب</span>
+                                                    </a>
+                                                ) : (
+                                                    <span className="text-[11px] text-rose-500 font-bold py-1">
+                                                        لا يوجد رقم هاتف مسجل
+                                                    </span>
+                                                )}
+                                            </div>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        )}
+                    </div>
+
                 </div>
             )}
         </div>

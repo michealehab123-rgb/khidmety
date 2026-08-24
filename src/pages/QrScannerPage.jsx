@@ -15,6 +15,7 @@ import {
   writeBatch
 } from '../firebase';
 import { Camera, Check, X, ShieldAlert, Star, Loader2, Sparkles, ArrowRight, Church } from 'lucide-react';
+import { playScanSuccessSound, playSuccessSound, playErrorSound, triggerHapticSuccess, triggerHapticWarning } from '../utils/feedback';
 
 const normalizeArabic = (str) => {
   if (!str) return '';
@@ -120,8 +121,11 @@ export default function QrScannerPage() {
       if (managedClasses.length > 0) {
         return managedClasses.includes(normStudentClass);
       }
-      const servantStage = servant.assignedStage || servant.grade || '';
-      return normalizeArabic(studentData.schoolGrade) === normalizeArabic(servantStage);
+      const rawStage = servant.assignedStage || servant.grade || '';
+      const servantStages = Array.isArray(servant.assignedStages) && servant.assignedStages.length > 0
+        ? servant.assignedStages
+        : (rawStage ? rawStage.split(/[-–—,،]/).map(x => x.trim()) : []);
+      return servantStages.some(st => normalizeArabic(studentData.schoolGrade) === normalizeArabic(st));
     } else {
       // Class Servant: matches assigned class or list of classes
       const myClass = servant.assignedClass || servant.assignment || '';
@@ -249,6 +253,8 @@ export default function QrScannerPage() {
       }
 
       if (!studentSnap.exists()) {
+        playErrorSound();
+        triggerHapticWarning();
         showNotification("رمز الاستجابة السريع (QR) غير صالح أو المخدوم غير موجود بالسيستم ⚠️", "error");
         resumeScanning();
         return;
@@ -258,10 +264,16 @@ export default function QrScannerPage() {
       
       // Enforce responsibility check
       if (!isStudentUnderResponsibility(studentData)) {
+        playErrorSound();
+        triggerHapticWarning();
         showNotification("عذراً، هذا المخدوم ليس تحت مسؤوليتك أو في نطاق صلاحيتك ⚠️", "error");
         resumeScanning();
         return;
       }
+
+      // Success scan audio & haptic feedback
+      playScanSuccessSound();
+      triggerHapticSuccess();
 
       const studentObj = { id: studentSnap.id, ...studentData };
 
@@ -445,9 +457,13 @@ export default function QrScannerPage() {
         console.log("Batch commit is taking longer than 150ms (likely offline). Proceeding with UI.");
       }
 
+      playSuccessSound();
+      triggerHapticSuccess();
       showNotification(`تم تسجيل حضور المخدوم (${scannedStudent.name}) وإضافة +${pointsToAdd} نقاط بنجاح! 🎉`, 'success');
       resumeScanning();
     } catch (error) {
+      playErrorSound();
+      triggerHapticWarning();
       console.error("Attendance confirmation failed: ", error);
       showNotification(error.message || "حدث خطأ أثناء الحفظ، يرجى المحاولة مرة أخرى ❌", "error");
     } finally {

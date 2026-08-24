@@ -14,11 +14,14 @@ import {
     Package,
     RefreshCw,
     CheckCircle,
-    Camera
+    Camera,
+    Printer
 } from 'lucide-react';
 import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { initOfflineQueueListener, addPendingImageTask, fileToDataURL, createThumbnailDataURL, processOfflineQueue } from '../services/offlineQueue';
+import ProductPrintModal from '../components/ProductPrintModal';
+import { logAuditEvent, AUDIT_CATEGORIES } from '../services/auditLogger';
 
 const STAGE_CLASS_MAP = {
     'ابتدائي': ['حضانة/ملائكة', 'أولى ابتدائى', 'ثانية ابتدائى', 'ثالع فصول ابتدائي', 'ثالثة ابتدائى', 'رابعة ابتدائى', 'خامسة ابتدائى', 'سادسة ابتدائي'],
@@ -172,7 +175,7 @@ function StoreSchedulePanel({
                         classesToUpdate = STAGE_CLASS_MAP[storeFilterStage] || [];
                     }
                 } else {
-                    classesToUpdate = authorizedClasses || [];
+                    classesToUpdate = (storeFilterStage === 'الكل' ? Object.values(STAGE_CLASS_MAP).flat() : (STAGE_CLASS_MAP[storeFilterStage] || []));
                 }
 
                 const promises = classesToUpdate.map(async (className) => {
@@ -227,7 +230,7 @@ function StoreSchedulePanel({
                         classesToUpdate = STAGE_CLASS_MAP[storeFilterStage] || [];
                     }
                 } else {
-                    classesToUpdate = authorizedClasses || [];
+                    classesToUpdate = (storeFilterStage === 'الكل' ? Object.values(STAGE_CLASS_MAP).flat() : (STAGE_CLASS_MAP[storeFilterStage] || []));
                 }
 
                 const promises = classesToUpdate.map(async (className) => {
@@ -302,7 +305,7 @@ function StoreSchedulePanel({
                         classesToUpdate = STAGE_CLASS_MAP[storeFilterStage] || [];
                     }
                 } else {
-                    classesToUpdate = authorizedClasses || [];
+                    classesToUpdate = (storeFilterStage === 'الكل' ? Object.values(STAGE_CLASS_MAP).flat() : (STAGE_CLASS_MAP[storeFilterStage] || []));
                 }
 
                 const promises = classesToUpdate.map(async (className) => {
@@ -342,7 +345,7 @@ function StoreSchedulePanel({
 
     return (
         <div className="bg-white dark:bg-[#1e293b] p-8 rounded-xl shadow-sm border border-slate-200 dark:border-slate-800 mb-8" dir="rtl">
-            <h3 className="text-xl font-black text-slate-850 dark:text-white mb-2 pb-1 flex items-center gap-2">حالة تفعيل معرض الصفات</h3>
+            <h3 className="text-xl font-black text-slate-900 dark:text-white mb-2 pb-1 flex items-center gap-2">حالة تفعيل معرض الصفات</h3>
             <p className="text-sm font-black text-blue-600 dark:text-blue-400 mb-6">{subtitle}</p>
             
             <div className="flex flex-col md:flex-row justify-between items-center gap-6 mb-8 pb-6 border-b border-slate-100 dark:border-slate-800">
@@ -444,20 +447,58 @@ export default function AdminStore() {
     const roleNorm = servant?.role ? normalizeArabic(servant.role) : '';
     const isClassServant = !!servant && (roleNorm.includes('فصل') || roleNorm.includes('خادم')) && !isStageServant;
 
-    let myStage = 'الكل';
-    const rawStage = servant ? (servant.assignedStage || servant.grade || '') : '';
-    if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) {
-        myStage = 'ابتدائي';
-    } else if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) {
-        myStage = 'اعدادي';
-    } else if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) {
-        myStage = 'ثانوي';
-    }
+    const allowedStages = useMemo(() => {
+        if (isGeneralAdmin) return Object.keys(STAGE_CLASS_MAP);
+        if (!servant) return [];
+        if (Array.isArray(servant.assignedStages) && servant.assignedStages.length > 0) {
+            const stages = servant.assignedStages.filter(st => Object.keys(STAGE_CLASS_MAP).includes(st));
+            if (stages.length > 0) return stages;
+        }
+        const rawStage = servant.assignedStage || servant.grade || '';
+        const stages = [];
+        if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) stages.push('ابتدائي');
+        if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) stages.push('اعدادي');
+        if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) stages.push('ثانوي');
+        
+        const allClasses = [
+            ...(Array.isArray(servant.managedClasses) ? servant.managedClasses : []),
+            ...(Array.isArray(servant.myClasses) ? servant.myClasses : []),
+            servant.assignedClass,
+            servant.assignment,
+            ...(authorizedClasses || [])
+        ].filter(Boolean);
+        
+        if (stages.length === 0 && allClasses.length > 0) {
+            Object.entries(STAGE_CLASS_MAP).forEach(([st, classes]) => {
+                if (classes.some(c => allClasses.includes(c))) stages.push(st);
+            });
+        }
+        return stages.length > 0 ? stages : Object.keys(STAGE_CLASS_MAP);
+    }, [isGeneralAdmin, servant, authorizedClasses]);
+
+    let myStage = allowedStages[0] || 'الكل';
+
+    const allAuthorizedClasses = useMemo(() => {
+        if (isGeneralAdmin) return Object.values(STAGE_CLASS_MAP).flat();
+        if (!servant) return [];
+        if (isStageServant) {
+            const managed = Array.isArray(servant.managedClasses) && servant.managedClasses.length > 0
+                ? servant.managedClasses
+                : [];
+            if (managed.length > 0) return managed;
+            return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+        }
+        const myClassesList = authorizedClasses && authorizedClasses.length > 0
+            ? authorizedClasses
+            : (servant.myClasses && servant.myClasses.length > 0
+                ? servant.myClasses
+                : (servant.assignedClass || servant.assignment ? [servant.assignedClass || servant.assignment] : []));
+        if (myClassesList.length > 0) return myClassesList;
+        return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+    }, [isGeneralAdmin, servant, isStageServant, allowedStages, authorizedClasses]);
 
     const myClass = servant ? (servant.assignedClass || servant.assignment || '') : '';
-    const myClasses = servant?.myClasses && servant.myClasses.length > 0
-        ? servant.myClasses
-        : (myClass ? [myClass] : []);
+    const myClasses = allAuthorizedClasses;
 
     const [products, setProducts] = useState([]);
     const [productsLoading, setProductsLoading] = useState(true);
@@ -466,6 +507,7 @@ export default function AdminStore() {
     const [formData, setFormData] = useState({ id: null, name: '', description: '', price: '', stock: '', images: [], assignedClass: '', assignedClasses: [], stage: 'الكل', visible: true });
     const [selectedFiles, setSelectedFiles] = useState([]);
     const [showImageSourceModal, setShowImageSourceModal] = useState(false);
+    const [showPrintModal, setShowPrintModal] = useState(false);
     const [storeFilterStage, setStoreFilterStage] = useState('الكل');
     const [storeFilterClass, setStoreFilterClass] = useState('');
 
@@ -504,8 +546,8 @@ export default function AdminStore() {
                 ? Object.values(STAGE_CLASS_MAP).flat() 
                 : (STAGE_CLASS_MAP[formData.stage] || []);
         }
-        return authorizedClasses || [];
-    }, [isGeneralAdmin, formData.stage, (authorizedClasses || []).join(',')]);
+        return allAuthorizedClasses;
+    }, [isGeneralAdmin, formData.stage, allAuthorizedClasses]);
 
     const availableClassesKey = useMemo(() => availableClasses.join(','), [availableClasses]);
 
@@ -525,50 +567,30 @@ export default function AdminStore() {
         const storedStage = localStorage.getItem('selectedStageFilter');
         const storedClass = localStorage.getItem('selectedClassFilter');
 
-        if (prefilledStage && prefilledClass) {
-            setStoreFilterStage(prefilledStage);
-            setStoreFilterClass(prefilledClass);
-            isInitialized.current = true;
-            window.history.replaceState({}, document.title);
-            return;
+        const stageToUse = (prefilledStage && (prefilledStage === 'الكل' || allowedStages.includes(prefilledStage)))
+            ? prefilledStage
+            : ((storedStage && (storedStage === 'الكل' || allowedStages.includes(storedStage)))
+                ? storedStage
+                : (allowedStages.length > 1 ? 'الكل' : (allowedStages[0] || 'الكل')));
+
+        const stageCls = stageToUse !== 'الكل' ? (STAGE_CLASS_MAP[stageToUse] || []) : allAuthorizedClasses;
+        const validClasses = allAuthorizedClasses.filter(c => stageToUse === 'الكل' || stageCls.includes(c));
+
+        let classToUse = '';
+        if (prefilledClass && (prefilledClass === '' || validClasses.includes(prefilledClass))) {
+            classToUse = prefilledClass;
+        } else if (storedClass && (storedClass === '' || validClasses.includes(storedClass))) {
+            classToUse = storedClass;
+        } else if (validClasses.length === 1 && !isGeneralAdmin && !isStageServant) {
+            classToUse = validClasses[0];
         }
 
-        if (storedStage || storedClass) {
-            let stageToUse = storedStage || 'الكل';
-            let classToUse = storedClass || '';
+        setStoreFilterStage(stageToUse);
+        setStoreFilterClass(classToUse);
+        isInitialized.current = true;
+    }, [isGeneralAdmin, isServant, servant, authLoading, allowedStages, allAuthorizedClasses, isStageServant, location]);
 
-            if (!isGeneralAdmin) {
-                stageToUse = myStage;
-                if (classToUse !== '' && !availableClasses.includes(classToUse)) {
-                    classToUse = availableClasses[0] || '';
-                }
-            }
 
-            setStoreFilterStage(stageToUse);
-            setStoreFilterClass(classToUse);
-            isInitialized.current = true;
-            return;
-        }
-        
-        if (isGeneralAdmin) {
-            setStoreFilterStage('الكل');
-            setStoreFilterClass(''); 
-            isInitialized.current = true;
-        } else if (!isGeneralAdmin) {
-            setStoreFilterStage(myStage);
-            setStoreFilterClass(availableClasses.length > 1 ? '' : (availableClasses[0] || ''));
-            isInitialized.current = true;
-        }
-    }, [isGeneralAdmin, isServant, servant, authLoading, myStage, isStageServant, isClassServant, myClasses, location, availableClassesKey]);
-
-    useEffect(() => {
-        if (!isGeneralAdmin && availableClasses.length > 0) {
-            if (storeFilterClass !== '' && !availableClasses.includes(storeFilterClass)) {
-                setStoreFilterClass(availableClasses[0]);
-                localStorage.setItem('selectedClassFilter', availableClasses[0]);
-            }
-        }
-    }, [isGeneralAdmin, availableClassesKey, storeFilterClass]);
 
     useEffect(() => {
         if (authLoading) return;
@@ -591,9 +613,8 @@ export default function AdminStore() {
                 ? list 
                 : list.filter(p => {
                     const productStage = cleanArabicStr(p.stage || 'الكل');
-                    const normMyStage = cleanArabicStr(myStage);
-                    
-                    if (productStage === 'الكل' || productStage === normMyStage) {
+                    const normAllowedStages = allowedStages.map(s => cleanArabicStr(s));
+                    if (productStage === 'الكل' || normAllowedStages.includes(productStage)) {
                         return true;
                     }
                     
@@ -731,6 +752,13 @@ export default function AdminStore() {
                 }
 
                 setTimeout(() => {
+                    logAuditEvent({
+                        action: isEditing ? 'تعديل منتج في المعرض' : 'إضافة منتج جديد للمعرض',
+                        category: AUDIT_CATEGORIES.STORE,
+                        details: `المنتج: "${pData.name}" - السعر: ${pData.price} نقطة - الكمية: ${pData.stock}`,
+                        targetName: pData.name,
+                        targetId: docId
+                    });
                     alert(isEditing ? 'تم تعديل المنتج بنجاح ✅' : 'تم إضافة المنتج بنجاح ✅');
                 }, 50);
 
@@ -768,13 +796,29 @@ export default function AdminStore() {
     };
 
     const handleDelete = async (id) => {
+        const prod = products.find(p => p.id === id);
         if (window.confirm('هل أنت متأكد من حذف هذا المنتج؟')) {
             await deleteDoc(doc(db, 'products', id));
+            logAuditEvent({
+                action: 'حذف منتج من المعرض',
+                category: AUDIT_CATEGORIES.STORE,
+                details: `تم حذف المنتج "${prod?.name || id}" (السعر: ${prod?.price || 0} نقطة، الكمية: ${prod?.stock || 0})`,
+                targetName: prod?.name || id,
+                targetId: id
+            });
         }
     };
 
     const displayedProducts = useMemo(() => {
-        return products.filter(p => {
+        const uniqueProductsMap = new Map();
+        (products || []).forEach(p => {
+            if (p && p.id && !uniqueProductsMap.has(p.id)) {
+                uniqueProductsMap.set(p.id, p);
+            }
+        });
+        const list = Array.from(uniqueProductsMap.values());
+
+        return list.filter(p => {
             const normProductStage = cleanArabicStr(p.stage || 'الكل');
             const normFilterStage = cleanArabicStr(storeFilterStage || 'الكل');
 
@@ -797,7 +841,9 @@ export default function AdminStore() {
             }
 
             if (isStageServant) {
-                const managed = (servant?.managedClasses || STAGE_CLASS_MAP[myStage] || []).map(c => cleanArabicStr(c));
+                const managed = (servant?.managedClasses && servant.managedClasses.length > 0 
+                    ? servant.managedClasses 
+                    : allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || [])).map(c => cleanArabicStr(c));
                 if (!isAvailableToAllClasses && !normClasses.some(c => managed.includes(c))) {
                     return false;
                 }
@@ -813,19 +859,14 @@ export default function AdminStore() {
     }, [products, storeFilterStage, storeFilterClass, isStageServant, isClassServant, servant?.managedClasses, myStage, myClasses]);
 
     return (
-        <div className="max-w-6xl mx-auto px-4 py-8 min-h-[75vh]" dir="rtl">
-            <style>
-                {`
-                .text-slate-850 { color: #1e293b; }
-                `}
-            </style>
-            <header className="flex flex-col md:flex-row justify-between items-start md:items-center mb-10 gap-4">
-                <h1 className="text-3xl font-bold text-slate-800 dark:text-slate-100">إدارة معرض الصفات</h1>
-                <div className="flex items-center gap-4 w-full md:w-auto">
+        <div className="max-w-6xl mx-auto px-4 py-6 sm:py-8 min-h-[75vh] print:hidden" dir="rtl">
+            <header className="flex flex-col lg:flex-row justify-between items-start lg:items-center mb-8 gap-4">
+                <h1 className="text-2xl sm:text-3xl font-bold text-slate-800 dark:text-slate-100">إدارة معرض الصفات</h1>
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 w-full lg:w-auto flex-wrap">
                     {(isGeneralAdmin || isStageServant || isClassServant) && (
-                        <div className="flex gap-3 w-full md:w-auto">
+                        <div className="flex gap-2 sm:gap-3 w-full sm:w-auto flex-1">
                             <select
-                                className="p-3 border border-slate-200 dark:border-slate-800 rounded-lg font-bold outline-none focus:ring-2 focus:ring-blue-500 text-white bg-slate-800 dark:bg-[#1e293b] cursor-pointer disabled:opacity-70 disabled:cursor-not-allowed"
+                                className="flex-1 sm:w-40 p-2.5 sm:p-3 border border-slate-200 dark:border-slate-800 rounded-xl font-bold outline-none focus:ring-2 focus:ring-blue-500 text-white bg-slate-800 dark:bg-[#1e293b] cursor-pointer disabled:opacity-70 disabled:cursor-not-allowed text-xs sm:text-sm"
                                 value={storeFilterStage}
                                 onChange={(e) => {
                                     const nextStage = e.target.value;
@@ -834,49 +875,53 @@ export default function AdminStore() {
                                     setStoreFilterClass('');
                                     localStorage.setItem('selectedClassFilter', '');
                                 }}
-                                disabled={!isGeneralAdmin}
+                                disabled={!isGeneralAdmin && allowedStages.length <= 1}
                             >
-                                <option value="الكل" className="bg-white dark:bg-[#0f172a] text-slate-900 dark:text-white">كل المراحل</option>
-                                <option value="ابتدائي" className="bg-white dark:bg-[#0f172a] text-slate-900 dark:text-white">ابتدائي</option>
-                                <option value="اعدادي" className="bg-white dark:bg-[#0f172a] text-slate-900 dark:text-white">اعدادي</option>
-                                <option value="ثانوي" className="bg-white dark:bg-[#0f172a] text-slate-900 dark:text-white">ثانوي</option>
+                                {allowedStages.length > 1 && <option value="الكل" className="bg-white dark:bg-[#0f172a] text-slate-900 dark:text-white">كل المراحل</option>}
+                                {allowedStages.map(s => (
+                                    <option key={s} value={s} className="bg-white dark:bg-[#0f172a] text-slate-900 dark:text-white">{s}</option>
+                                ))}
                             </select>
 
                             <select
-                                className="p-3 border border-slate-200 dark:border-slate-800 rounded-lg font-bold outline-none focus:ring-2 focus:ring-blue-500 text-white bg-slate-800 dark:bg-[#1e293b] disabled:opacity-50 cursor-pointer"
+                                className="flex-1 sm:w-48 p-2.5 sm:p-3 border border-slate-200 dark:border-slate-800 rounded-xl font-bold outline-none focus:ring-2 focus:ring-blue-500 text-white bg-slate-800 dark:bg-[#1e293b] disabled:opacity-50 cursor-pointer text-xs sm:text-sm"
                                 value={storeFilterClass}
                                 onChange={(e) => {
                                     const nextClass = e.target.value;
                                     setStoreFilterClass(nextClass);
                                     localStorage.setItem('selectedClassFilter', nextClass);
                                 }}
-                                disabled={storeFilterStage === 'الكل' && isGeneralAdmin}
                             >
-                                {isGeneralAdmin ? (
-                                    <>
-                                        {storeFilterStage === 'الكل' ? (
-                                            <option value="" className="bg-white dark:bg-[#0f172a] text-slate-900 dark:text-white">كل الفصول</option>
-                                        ) : (
-                                            <option value="" className="bg-white dark:bg-[#0f172a] text-slate-900 dark:text-white">كل فصول المرحلة</option>
-                                        )}
-                                        {storeFilterStage !== 'الكل' && (STAGE_CLASS_MAP[storeFilterStage] || []).map(cls => (
-                                            <option key={cls} value={cls} className="bg-white dark:bg-[#0f172a] text-slate-900 dark:text-white">{cls}</option>
-                                        ))}
-                                    </>
-                                ) : (
-                                    <>
-                                        {availableClasses.length > 1 && <option value="" className="bg-white dark:bg-[#0f172a] text-slate-900 dark:text-white">كل الفصول</option>}
-                                        {availableClasses.map(cls => (
-                                            <option key={cls} value={cls} className="bg-white dark:bg-[#0f172a] text-slate-900 dark:text-white">{cls}</option>
-                                        ))}
-                                    </>
-                                )}
+                                <option value="" className="bg-white dark:bg-[#0f172a] text-slate-900 dark:text-white">{storeFilterStage === 'الكل' ? 'كل الفصول' : 'كل فصول المرحلة'}</option>
+                                {(
+                                    storeFilterStage === 'الكل'
+                                        ? (isGeneralAdmin ? Object.values(STAGE_CLASS_MAP).flat() : availableClasses)
+                                        : (STAGE_CLASS_MAP[storeFilterStage] || []).filter(cls => isGeneralAdmin || isStageServant || availableClasses.includes(cls))
+                                ).map(cls => (
+                                    <option key={cls} value={cls} className="bg-white dark:bg-[#0f172a] text-slate-900 dark:text-white">{cls}</option>
+                                ))}
                             </select>
                         </div>
                     )}
-                    <button onClick={handleToggleForm} className="bg-blue-600 text-white px-8 py-3 rounded-lg font-bold shadow-md hover:bg-blue-700 transition-all mr-auto md:mr-0 cursor-pointer">
-                        {showForm ? 'إلغاء' : 'إضافة منتج'}
-                    </button>
+                    <div className="flex items-center gap-2 sm:gap-3 w-full sm:w-auto">
+                        <button 
+                            type="button"
+                            onClick={() => setShowPrintModal(true)} 
+                            className="flex-1 sm:flex-none justify-center bg-emerald-600 hover:bg-emerald-700 text-white px-4 sm:px-5 py-2.5 sm:py-3 rounded-xl font-bold shadow-md flex items-center gap-2 transition-all cursor-pointer active:scale-95 text-xs sm:text-sm"
+                            title="طباعة وعرض شرائح المنتجات"
+                        >
+                            <Printer size={18} />
+                            <span>طباعة المنتجات</span>
+                        </button>
+                        <button 
+                            type="button"
+                            onClick={handleToggleForm} 
+                            className="flex-1 sm:flex-none justify-center bg-blue-600 hover:bg-blue-700 text-white px-4 sm:px-6 py-2.5 sm:py-3 rounded-xl font-bold shadow-md flex items-center gap-2 transition-all cursor-pointer active:scale-95 text-xs sm:text-sm"
+                        >
+                            <Plus size={18} />
+                            <span>إضافة منتج</span>
+                        </button>
+                    </div>
                 </div>
             </header>
 
@@ -892,21 +937,63 @@ export default function AdminStore() {
                 storeFilterClass={storeFilterClass}
             />
 
+            {/* نافذة منبثقة (Popup Modal) لإضافة وتعديل المنتجات */}
             {showForm && (
-                <div className="bg-white dark:bg-[#1e293b] p-8 rounded-xl shadow-sm border border-slate-200 dark:border-slate-800 mb-10">
-                    <form onSubmit={handleSaveProduct} className="space-y-6">
-                        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                            <input className="p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-400 focus:ring-2 focus:ring-blue-500 outline-none" placeholder="الاسم" value={formData.name} onChange={e => setFormData({...formData, name: e.target.value})} required />
-                            <input className="p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-400 focus:ring-2 focus:ring-blue-500 outline-none" type="number" placeholder="السعر" value={formData.price} onChange={e => setFormData({...formData, price: e.target.value})} required />
-                            <input className="p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-400 focus:ring-2 focus:ring-blue-500 outline-none" type="number" placeholder="المخزون" value={formData.stock} onChange={e => setFormData({...formData, stock: e.target.value})} required />
+                <div 
+                    className="fixed inset-0 z-50 overflow-y-auto bg-black/65 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 md:p-6 animate-in fade-in duration-200"
+                    onClick={handleToggleForm}
+                >
+                    <div 
+                        className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 rounded-3xl p-6 sm:p-8 w-full max-w-3xl shadow-2xl space-y-6 max-h-[92vh] overflow-y-auto animate-in zoom-in-95 duration-200"
+                        onClick={e => e.stopPropagation()}
+                        dir="rtl"
+                    >
+                        {/* Header النافذة */}
+                        <div className="flex justify-between items-center pb-4 border-b border-slate-100 dark:border-slate-800">
+                            <div className="flex items-center gap-3">
+                                <div className="w-10 h-10 rounded-2xl bg-blue-600/10 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400 flex items-center justify-center font-bold">
+                                    <Package size={22} />
+                                </div>
+                                <div>
+                                    <h3 className="font-black text-xl text-slate-900 dark:text-white">
+                                        {formData.id ? 'تعديل بيانات المنتج' : 'إضافة منتج جديد لمعرض الصفات'}
+                                    </h3>
+                                    <p className="text-xs text-slate-500 dark:text-slate-300 font-medium">
+                                        {formData.id ? 'تعديل السعر أو المخزون أو الصور أو الفصول المستهدفة' : 'أدخل بيانات الهدية وتفاصيلها لعرضها للمخدومين'}
+                                    </p>
+                                </div>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={handleToggleForm}
+                                className="p-2 text-slate-400 hover:text-slate-600 dark:text-slate-300 dark:hover:text-white rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                                title="إغلاق"
+                            >
+                                <X size={20} />
+                            </button>
                         </div>
-                        
-                        <div className="space-y-6">
-                            <div className="flex flex-col gap-2">
-                                <label className="text-sm font-bold text-slate-700 dark:text-white">المرحلة المستهدفة</label>
-                                {isGeneralAdmin ? (
+
+                        <form onSubmit={handleSaveProduct} className="space-y-6">
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 sm:gap-6">
+                                <div className="space-y-1.5">
+                                    <label className="block text-xs font-bold text-slate-600 dark:text-slate-400">اسم المنتج *</label>
+                                    <input className="w-full p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-900 dark:text-white placeholder-slate-400 focus:ring-2 focus:ring-blue-500 outline-none" placeholder="اسم الهدية / اللعبة" value={formData.name} onChange={e => setFormData({...formData, name: e.target.value})} required />
+                                </div>
+                                <div className="space-y-1.5">
+                                    <label className="block text-xs font-bold text-slate-600 dark:text-slate-400">السعر بالصفات *</label>
+                                    <input className="w-full p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-900 dark:text-white placeholder-slate-400 focus:ring-2 focus:ring-blue-500 outline-none" type="number" placeholder="مثلاً: 20" value={formData.price} onChange={e => setFormData({...formData, price: e.target.value})} required />
+                                </div>
+                                <div className="space-y-1.5">
+                                    <label className="block text-xs font-bold text-slate-600 dark:text-slate-400">المخزون المتوفر *</label>
+                                    <input className="w-full p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-900 dark:text-white placeholder-slate-400 focus:ring-2 focus:ring-blue-500 outline-none" type="number" placeholder="مثلاً: 5" value={formData.stock} onChange={e => setFormData({...formData, stock: e.target.value})} required />
+                                </div>
+                            </div>
+                            
+                            <div className="space-y-5">
+                                <div className="flex flex-col gap-2">
+                                    <label className="text-sm font-bold text-slate-700 dark:text-white">المرحلة المستهدفة</label>
                                     <select 
-                                        className="w-full md:w-1/2 p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500 outline-none"
+                                        className="w-full md:w-1/2 p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500 outline-none disabled:opacity-75 disabled:cursor-not-allowed"
                                         value={formData.stage || 'الكل'}
                                         onChange={e => {
                                             const nextStage = e.target.value;
@@ -916,244 +1003,246 @@ export default function AdminStore() {
                                                 assignedClasses: nextStage === 'الكل' ? [] : (STAGE_CLASS_MAP[nextStage] || []) 
                                             });
                                         }}
+                                        disabled={!isGeneralAdmin && allowedStages.length <= 1}
                                     >
-                                        <option value="الكل">الكل (عام لكل المراحل)</option>
-                                        <option value="ابتدائي">ابتدائي</option>
-                                        <option value="اعدادي">اعدادي</option>
-                                        <option value="ثانوي">ثانوي</option>
+                                        {(isGeneralAdmin || allowedStages.length > 1) && (
+                                            <option value="الكل">الكل (عام لكل المراحل)</option>
+                                        )}
+                                        {allowedStages.map(stage => (
+                                            <option key={stage} value={stage}>{stage}</option>
+                                        ))}
                                     </select>
-                                ) : (
-                                    <div className="w-full md:w-1/2 p-3 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg font-bold text-slate-600 dark:text-slate-350">
-                                        المرحلة: {formData.stage || 'الكل'} (محددة تلقائياً)
-                                    </div>
-                                )}
-                            </div>
+                                </div>
 
-                            <div className="flex flex-col gap-3">
-                                <label className="text-sm font-bold text-slate-700 dark:text-white">الفصول المستهدفة</label>
-                                {(!formData.stage || formData.stage === 'الكل') ? (
-                                    <div className="p-3.5 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-400 dark:text-slate-500 text-center">
-                                        المنتج متاح تلقائياً لكل فصول ومراحل الخدمة
-                                    </div>
-                                ) : (() => {
-                                    const currentStageClasses = STAGE_CLASS_MAP[formData.stage] || [];
-                                    const isAllSelected = currentStageClasses.length > 0 && currentStageClasses.every(cls => formData.assignedClasses?.includes(cls));
-                                    
-                                    return (
-                                        <div className="space-y-4">
-                                            {isGeneralAdmin && !isClassServant && (
-                                                <label className="flex items-center gap-3 p-3 bg-slate-100 dark:bg-[#1e293b] border border-slate-300 dark:border-slate-700 rounded-xl cursor-pointer hover:bg-slate-200 dark:hover:bg-slate-800/80 transition-colors font-bold text-slate-800 dark:text-slate-200">
-                                                    <input 
-                                                        type="checkbox"
-                                                        className="w-5 h-5 accent-blue-600 rounded"
-                                                        checked={isAllSelected}
-                                                        onChange={(e) => {
-                                                            const checked = e.target.checked;
-                                                            let updated = [...(formData.assignedClasses || [])];
-                                                            if (checked) {
-                                                                currentStageClasses.forEach(cls => {
-                                                                    if (!updated.includes(cls)) updated.push(cls);
-                                                                });
-                                                            } else {
-                                                                updated = updated.filter(cls => !currentStageClasses.includes(cls));
-                                                            }
-                                                            setFormData({ ...formData, assignedClasses: updated });
-                                                        }}
-                                                    />
-                                                    <span>كل فصول المرحلة (تحديد الكل)</span>
-                                                </label>
-                                            )}
-
-                                            <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-                                                {currentStageClasses.map(cls => {
-                                                    const isChecked = formData.assignedClasses?.includes(cls) || false;
-                                                    const checkboxDisabled = isGeneralAdmin ? false : !(authorizedClasses || []).includes(cls);
-                                                    const checkboxChecked = checkboxDisabled ? false : isChecked;
-                                                    
-                                                    return (
-                                                        <label 
-                                                            key={cls} 
-                                                            className={`flex items-center gap-3 p-3 border rounded-xl transition-colors font-bold ${
-                                                                checkboxDisabled 
-                                                                    ? 'bg-slate-100/70 dark:bg-slate-800/40 border-slate-200 dark:border-slate-800 opacity-50 cursor-not-allowed' 
-                                                                    : 'bg-slate-50 dark:bg-[#0f172a] border-slate-200 dark:border-slate-800 cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-800/50'
-                                                            } text-slate-800 dark:text-white`}
-                                                        >
-                                                            <input 
-                                                                type="checkbox"
-                                                                className="w-5 h-5 accent-blue-600 rounded disabled:opacity-50"
-                                                                checked={checkboxChecked}
-                                                                disabled={checkboxDisabled}
-                                                                onChange={(e) => {
-                                                                    const checked = e.target.checked;
-                                                                    let updated = [...(formData.assignedClasses || [])];
-                                                                    if (checked) {
-                                                                        if (!updated.includes(cls)) updated.push(cls);
-                                                                    } else {
-                                                                        updated = updated.filter(c => c !== cls);
-                                                                    }
-                                                                    setFormData({ ...formData, assignedClasses: updated });
-                                                                }}
-                                                            />
-                                                            <span>{cls}</span>
-                                                        </label>
-                                                    );
-                                                })}
-                                            </div>
+                                <div className="flex flex-col gap-3">
+                                    <label className="text-sm font-bold text-slate-700 dark:text-white">الفصول المستهدفة</label>
+                                    {(!formData.stage || formData.stage === 'الكل') ? (
+                                        <div className="p-3.5 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-400 dark:text-slate-500 text-center">
+                                            المنتج متاح تلقائياً لكل فصول ومراحل الخدمة
                                         </div>
-                                    );
-                                })()}
-                            </div>
-                        </div>
-                        <textarea className="w-full p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-400 focus:ring-2 focus:ring-blue-500 outline-none" placeholder="الوصف" value={formData.description} onChange={e => setFormData({...formData, description: e.target.value})} rows="3" />
-                        
-                        {/* قسم اختيار ومعاينة الصور بمربعات عصرية مع زر + */}
-                        <div className="space-y-2">
-                            <label className="block text-sm font-bold text-slate-700 dark:text-slate-300">
-                                صور المنتج:
-                            </label>
-                            
-                            <div className="flex flex-wrap items-center gap-3 p-3 bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 rounded-2xl min-h-[120px]">
-                                {/* الصور المحفوظة مسبقاً في حالة التعديل */}
-                                {formData.images?.map((imgUrl, idx) => (
-                                    <div key={`existing-${idx}`} className="relative w-24 h-24 sm:w-28 sm:h-28 rounded-2xl border-2 border-slate-200 dark:border-slate-700 overflow-hidden group shadow-sm bg-slate-100 dark:bg-slate-800 flex-shrink-0">
-                                        <img src={imgUrl} alt={`صورة ${idx + 1}`} className="w-full h-full object-cover" />
-                                        <button
-                                            type="button"
-                                            onClick={() => handleRemoveExistingImage(idx)}
-                                            className="absolute top-1.5 right-1.5 w-6 h-6 bg-rose-600 hover:bg-rose-700 text-white rounded-full flex items-center justify-center shadow-md transition-all cursor-pointer z-10 hover:scale-110 active:scale-95"
-                                            title="حذف الصورة"
-                                        >
-                                            <X size={14} />
-                                        </button>
-                                    </div>
-                                ))}
+                                    ) : (() => {
+                                        const currentStageClasses = STAGE_CLASS_MAP[formData.stage] || [];
+                                        const isAllSelected = currentStageClasses.length > 0 && currentStageClasses.every(cls => formData.assignedClasses?.includes(cls));
+                                        
+                                        return (
+                                            <div className="space-y-4">
+                                                {isGeneralAdmin && !isClassServant && (
+                                                    <label className="flex items-center gap-3 p-3 bg-slate-100 dark:bg-[#1e293b] border border-slate-300 dark:border-slate-700 rounded-xl cursor-pointer hover:bg-slate-200 dark:hover:bg-slate-800/80 transition-colors font-bold text-slate-800 dark:text-slate-200">
+                                                        <input 
+                                                            type="checkbox"
+                                                            className="w-5 h-5 accent-blue-600 rounded"
+                                                            checked={isAllSelected}
+                                                            onChange={(e) => {
+                                                                const checked = e.target.checked;
+                                                                let updated = [...(formData.assignedClasses || [])];
+                                                                if (checked) {
+                                                                    currentStageClasses.forEach(cls => {
+                                                                        if (!updated.includes(cls)) updated.push(cls);
+                                                                    });
+                                                                } else {
+                                                                    updated = updated.filter(cls => !currentStageClasses.includes(cls));
+                                                                }
+                                                                setFormData({ ...formData, assignedClasses: updated });
+                                                            }}
+                                                        />
+                                                        <span>كل فصول المرحلة (تحديد الكل)</span>
+                                                    </label>
+                                                )}
 
-                                {/* الصور المختارة حديثاً قبل الحفظ */}
-                                {selectedFiles.map((file, idx) => (
-                                    <SelectedFilePreview
-                                        key={`new-${idx}-${file.name}-${file.lastModified || idx}`}
-                                        file={file}
-                                        onRemove={() => handleRemoveNewFile(idx)}
-                                    />
-                                ))}
-
-                                {/* مربع زر الإضافة (+) لإضافة صورة أو صور إضافية */}
-                                <button
-                                    type="button"
-                                    onClick={() => setShowImageSourceModal(true)}
-                                    className="w-24 h-24 sm:w-28 sm:h-28 rounded-2xl border-2 border-dashed border-blue-400 dark:border-blue-500/60 bg-blue-50/50 dark:bg-blue-950/20 hover:bg-blue-100/60 dark:hover:bg-blue-900/30 text-blue-600 dark:text-blue-400 flex flex-col items-center justify-center gap-1.5 transition-all cursor-pointer flex-shrink-0 group shadow-sm active:scale-95"
-                                >
-                                    <div className="w-9 h-9 rounded-full bg-blue-600 dark:bg-blue-500 text-white flex items-center justify-center shadow group-hover:scale-110 transition-transform">
-                                        <Plus size={20} />
-                                    </div>
-                                    <span className="text-[11px] font-bold">إضافة صورة</span>
-                                </button>
-
-                                {/* Input المعرض والملفات */}
-                                <input
-                                    ref={galleryInputRef}
-                                    type="file"
-                                    multiple
-                                    accept="image/*"
-                                    onChange={handleFileChange}
-                                    className="hidden"
-                                />
-
-                                {/* Input الكاميرا المباشرة */}
-                                <input
-                                    ref={cameraInputRef}
-                                    type="file"
-                                    accept="image/*"
-                                    capture="environment"
-                                    onChange={handleFileChange}
-                                    className="hidden"
-                                />
-                            </div>
-                        </div>
-
-                        {/* نافذة اختيار مصدر الصورة (كاميرا أو معرض) */}
-                        {showImageSourceModal && (
-                            <div 
-                                className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-4 z-50 animate-in fade-in duration-200"
-                                onClick={() => setShowImageSourceModal(false)}
-                            >
-                                <div 
-                                    className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 rounded-3xl p-6 w-full max-w-sm shadow-2xl space-y-4 animate-in slide-in-from-bottom-4 sm:zoom-in-95 duration-200"
-                                    onClick={e => e.stopPropagation()}
-                                    dir="rtl"
-                                >
-                                    <div className="flex justify-between items-center pb-2 border-b border-slate-100 dark:border-slate-800">
-                                        <h4 className="font-bold text-lg text-slate-800 dark:text-slate-100 flex items-center gap-2">
-                                            <ImageIcon className="text-blue-600" size={20} />
-                                            إضافة صورة للمنتج
-                                        </h4>
-                                        <button 
-                                            type="button"
-                                            onClick={() => setShowImageSourceModal(false)}
-                                            className="p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                                        >
-                                            <X size={18} />
-                                        </button>
-                                    </div>
-
-                                    <div className="grid grid-cols-1 gap-3 pt-1">
-                                        {/* خيار الكاميرا */}
-                                        <button
-                                            type="button"
-                                            onClick={() => {
-                                                setShowImageSourceModal(false);
-                                                setTimeout(() => cameraInputRef.current?.click(), 100);
-                                            }}
-                                            className="w-full p-4 rounded-2xl border-2 border-blue-100 dark:border-blue-900/40 bg-blue-50/60 dark:bg-blue-950/30 hover:bg-blue-100/80 dark:hover:bg-blue-900/50 flex items-center gap-4 text-right transition-all cursor-pointer group shadow-sm active:scale-[0.98]"
-                                        >
-                                            <div className="w-12 h-12 rounded-2xl bg-blue-600 text-white flex items-center justify-center shadow-md group-hover:scale-105 transition-transform flex-shrink-0">
-                                                <Camera size={24} />
+                                                <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+                                                    {currentStageClasses.map(cls => {
+                                                        const isChecked = formData.assignedClasses?.includes(cls) || false;
+                                                        const checkboxDisabled = isGeneralAdmin ? false : !(authorizedClasses || []).includes(cls);
+                                                        const checkboxChecked = checkboxDisabled ? false : isChecked;
+                                                        
+                                                        return (
+                                                            <label 
+                                                                key={cls} 
+                                                                className={`flex items-center gap-3 p-3 border rounded-xl transition-colors font-bold ${
+                                                                    checkboxDisabled 
+                                                                        ? 'bg-slate-100/70 dark:bg-slate-800/40 border-slate-200 dark:border-slate-800 opacity-50 cursor-not-allowed' 
+                                                                        : 'bg-slate-50 dark:bg-[#0f172a] border-slate-200 dark:border-slate-800 cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-800/50'
+                                                                } text-slate-800 dark:text-white`}
+                                                            >
+                                                                <input 
+                                                                    type="checkbox"
+                                                                    className="w-5 h-5 accent-blue-600 rounded disabled:opacity-50"
+                                                                    checked={checkboxChecked}
+                                                                    disabled={checkboxDisabled}
+                                                                    onChange={(e) => {
+                                                                        const checked = e.target.checked;
+                                                                        let updated = [...(formData.assignedClasses || [])];
+                                                                        if (checked) {
+                                                                            if (!updated.includes(cls)) updated.push(cls);
+                                                                        } else {
+                                                                            updated = updated.filter(c => c !== cls);
+                                                                        }
+                                                                        setFormData({ ...formData, assignedClasses: updated });
+                                                                    }}
+                                                                />
+                                                                <span>{cls}</span>
+                                                            </label>
+                                                        );
+                                                    })}
+                                                </div>
                                             </div>
-                                            <div>
-                                                <div className="font-bold text-slate-800 dark:text-slate-100 text-base">التقاط بالكاميرا 📸</div>
-                                                <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">فتح الكاميرا والتقاط صورة مباشرة الآن</div>
-                                            </div>
-                                        </button>
-
-                                        {/* خيار المعرض / الملفات */}
-                                        <button
-                                            type="button"
-                                            onClick={() => {
-                                                setShowImageSourceModal(false);
-                                                setTimeout(() => galleryInputRef.current?.click(), 100);
-                                            }}
-                                            className="w-full p-4 rounded-2xl border-2 border-emerald-100 dark:border-emerald-900/40 bg-emerald-50/60 dark:bg-emerald-950/30 hover:bg-emerald-100/80 dark:hover:bg-emerald-900/50 flex items-center gap-4 text-right transition-all cursor-pointer group shadow-sm active:scale-[0.98]"
-                                        >
-                                            <div className="w-12 h-12 rounded-2xl bg-emerald-600 text-white flex items-center justify-center shadow-md group-hover:scale-105 transition-transform flex-shrink-0">
-                                                <ImageIcon size={24} />
-                                            </div>
-                                            <div>
-                                                <div className="font-bold text-slate-800 dark:text-slate-100 text-base">اختيار من المعرض 🖼️</div>
-                                                <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">اختيار صورة أو عدة صور من ذاكرة الهاتف</div>
-                                            </div>
-                                        </button>
-                                    </div>
-
-                                    <button
-                                        type="button"
-                                        onClick={() => setShowImageSourceModal(false)}
-                                        className="w-full py-3 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-bold rounded-xl hover:bg-slate-200 dark:hover:bg-slate-700 transition-all cursor-pointer text-sm"
-                                    >
-                                        إلغاء
-                                    </button>
+                                        );
+                                    })()}
                                 </div>
                             </div>
-                        )}
-                        <div className="flex gap-4">
-                            <button type="submit" className="flex-1 bg-blue-600 text-white py-4 rounded-lg font-bold shadow-md hover:bg-blue-700 cursor-pointer disabled:opacity-50" disabled={uploading}>
-                                {uploading ? 'جاري الحفظ...' : (formData.id ? 'تعديل المنتج' : 'حفظ المنتج')}
-                            </button>
-                            <button type="button" onClick={handleToggleForm} className="px-6 py-4 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-bold rounded-lg hover:bg-slate-200 dark:hover:bg-slate-700 transition-all cursor-pointer">
-                                إلغاء
-                            </button>
-                        </div>
-                    </form>
+                            
+                            <div className="space-y-1.5">
+                                <label className="block text-xs font-bold text-slate-600 dark:text-slate-400">وصف الهدية والمواصفات (اختياري)</label>
+                                <textarea className="w-full p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-900 dark:text-white placeholder-slate-400 focus:ring-2 focus:ring-blue-500 outline-none" placeholder="اكتب تفاصيل أو مواصفات أو مميزات الهدية..." value={formData.description} onChange={e => setFormData({...formData, description: e.target.value})} rows="3" />
+                            </div>
+                            
+                            {/* قسم اختيار ومعاينة الصور بمربعات عصرية مع زر + */}
+                            <div className="space-y-2">
+                                <label className="block text-sm font-bold text-slate-700 dark:text-slate-300">
+                                    صور المنتج:
+                                </label>
+                                
+                                <div className="flex flex-wrap items-center gap-3 p-3 bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 rounded-2xl min-h-[120px]">
+                                    {/* الصور المحفوظة مسبقاً في حالة التعديل */}
+                                    {formData.images?.map((imgUrl, idx) => (
+                                        <div key={`existing-${idx}`} className="relative w-24 h-24 sm:w-28 sm:h-28 rounded-2xl border-2 border-slate-200 dark:border-slate-700 overflow-hidden group shadow-sm bg-slate-100 dark:bg-slate-800 flex-shrink-0">
+                                            <img src={imgUrl} alt={`صورة ${idx + 1}`} className="w-full h-full object-cover" />
+                                            <button
+                                                type="button"
+                                                onClick={() => handleRemoveExistingImage(idx)}
+                                                className="absolute top-1.5 right-1.5 w-6 h-6 bg-rose-600 hover:bg-rose-700 text-white rounded-full flex items-center justify-center shadow-md transition-all cursor-pointer z-10 hover:scale-110 active:scale-95"
+                                                title="حذف الصورة"
+                                            >
+                                                <X size={14} />
+                                            </button>
+                                        </div>
+                                    ))}
+
+                                    {/* الصور المختارة حديثاً قبل الحفظ */}
+                                    {selectedFiles.map((file, idx) => (
+                                        <SelectedFilePreview
+                                            key={`new-${idx}-${file.name}-${file.lastModified || idx}`}
+                                            file={file}
+                                            onRemove={() => handleRemoveNewFile(idx)}
+                                        />
+                                    ))}
+
+                                    {/* مربع زر الإضافة (+) لإضافة صورة أو صور إضافية */}
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowImageSourceModal(true)}
+                                        className="w-24 h-24 sm:w-28 sm:h-28 rounded-2xl border-2 border-dashed border-blue-400 dark:border-blue-500/60 bg-blue-50/50 dark:bg-blue-950/20 hover:bg-blue-100/60 dark:hover:bg-blue-900/30 text-blue-600 dark:text-blue-400 flex flex-col items-center justify-center gap-1.5 transition-all cursor-pointer flex-shrink-0 group shadow-sm active:scale-95"
+                                    >
+                                        <div className="w-9 h-9 rounded-full bg-blue-600 dark:bg-blue-500 text-white flex items-center justify-center shadow group-hover:scale-110 transition-transform">
+                                            <Plus size={20} />
+                                        </div>
+                                        <span className="text-[11px] font-bold">إضافة صورة</span>
+                                    </button>
+
+                                    {/* Input المعرض والملفات */}
+                                    <input
+                                        ref={galleryInputRef}
+                                        type="file"
+                                        multiple
+                                        accept="image/*"
+                                        onChange={handleFileChange}
+                                        className="hidden"
+                                    />
+
+                                    {/* Input الكاميرا المباشرة */}
+                                    <input
+                                        ref={cameraInputRef}
+                                        type="file"
+                                        accept="image/*"
+                                        capture="environment"
+                                        onChange={handleFileChange}
+                                        className="hidden"
+                                    />
+                                </div>
+                            </div>
+
+                            {/* نافذة اختيار مصدر الصورة (كاميرا أو معرض) */}
+                            {showImageSourceModal && (
+                                <div 
+                                    className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-4 z-[60] animate-in fade-in duration-200"
+                                    onClick={() => setShowImageSourceModal(false)}
+                                >
+                                    <div 
+                                        className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 rounded-3xl p-6 w-full max-w-sm shadow-2xl space-y-4 animate-in slide-in-from-bottom-4 sm:zoom-in-95 duration-200"
+                                        onClick={e => e.stopPropagation()}
+                                        dir="rtl"
+                                    >
+                                        <div className="flex justify-between items-center pb-2 border-b border-slate-100 dark:border-slate-800">
+                                            <h4 className="font-bold text-lg text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                                                <ImageIcon className="text-blue-600" size={20} />
+                                                إضافة صورة للمنتج
+                                            </h4>
+                                            <button 
+                                                type="button"
+                                                onClick={() => setShowImageSourceModal(false)}
+                                                className="p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                                            >
+                                                <X size={18} />
+                                            </button>
+                                        </div>
+
+                                        <div className="grid grid-cols-1 gap-3 pt-1">
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setShowImageSourceModal(false);
+                                                    setTimeout(() => cameraInputRef.current?.click(), 100);
+                                                }}
+                                                className="w-full p-4 rounded-2xl border-2 border-blue-100 dark:border-blue-900/40 bg-blue-50/60 dark:bg-blue-950/30 hover:bg-blue-100/80 dark:hover:bg-blue-900/50 flex items-center gap-4 text-right transition-all cursor-pointer group shadow-sm active:scale-[0.98]"
+                                            >
+                                                <div className="w-12 h-12 rounded-2xl bg-blue-600 text-white flex items-center justify-center shadow-md group-hover:scale-105 transition-transform flex-shrink-0">
+                                                    <Camera size={24} />
+                                                </div>
+                                                <div>
+                                                    <div className="font-bold text-slate-800 dark:text-slate-100 text-base">التقاط بالكاميرا 📸</div>
+                                                    <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">فتح الكاميرا والتقاط صورة مباشرة الآن</div>
+                                                </div>
+                                            </button>
+
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setShowImageSourceModal(false);
+                                                    setTimeout(() => galleryInputRef.current?.click(), 100);
+                                                }}
+                                                className="w-full p-4 rounded-2xl border-2 border-emerald-100 dark:border-emerald-900/40 bg-emerald-50/60 dark:bg-emerald-950/30 hover:bg-emerald-100/80 dark:hover:bg-emerald-900/50 flex items-center gap-4 text-right transition-all cursor-pointer group shadow-sm active:scale-[0.98]"
+                                            >
+                                                <div className="w-12 h-12 rounded-2xl bg-emerald-600 text-white flex items-center justify-center shadow-md group-hover:scale-105 transition-transform flex-shrink-0">
+                                                    <ImageIcon size={24} />
+                                                </div>
+                                                <div>
+                                                    <div className="font-bold text-slate-800 dark:text-slate-100 text-base">اختيار من المعرض 🖼️</div>
+                                                    <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">اختيار صورة أو عدة صور من ذاكرة الهاتف</div>
+                                                </div>
+                                            </button>
+                                        </div>
+
+                                        <button
+                                            type="button"
+                                            onClick={() => setShowImageSourceModal(false)}
+                                            className="w-full py-3 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-bold rounded-xl hover:bg-slate-200 dark:hover:bg-slate-700 transition-all cursor-pointer text-sm"
+                                        >
+                                            إلغاء
+                                        </button>
+                                    </div>
+                                </div>
+                            )}
+
+                            <div className="flex gap-4 pt-2">
+                                <button type="submit" className="flex-1 bg-blue-600 text-white py-3.5 rounded-xl font-bold shadow-md hover:bg-blue-700 cursor-pointer disabled:opacity-50 transition-all active:scale-[0.99]" disabled={uploading}>
+                                    {uploading ? 'جاري الحفظ...' : (formData.id ? 'حفظ التعديلات ✅' : 'إضافة المنتج للمعرض ✅')}
+                                </button>
+                                <button type="button" onClick={handleToggleForm} className="px-6 py-3.5 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-bold rounded-xl hover:bg-slate-200 dark:hover:bg-slate-700 transition-all cursor-pointer">
+                                    إلغاء
+                                </button>
+                            </div>
+                        </form>
+                    </div>
                 </div>
             )}
 
@@ -1197,6 +1286,14 @@ export default function AdminStore() {
                     )}
                 </div>
             )}
+
+            <ProductPrintModal 
+                isOpen={showPrintModal}
+                onClose={() => setShowPrintModal(false)}
+                products={displayedProducts}
+                stageFilter={storeFilterStage}
+                classFilter={storeFilterClass}
+            />
         </div>
     );
 }

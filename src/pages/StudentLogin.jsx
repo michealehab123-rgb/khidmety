@@ -49,6 +49,30 @@ export default function StudentLogin() {
 
             const trimmedCode = code.trim();
 
+            // Offline Fallback Check:
+            if (!navigator.onLine) {
+                try {
+                    const saved = localStorage.getItem('savedAccounts');
+                    if (saved) {
+                        const list = JSON.parse(saved);
+                        const match = list.find(a => (String(a.code) === trimmedCode || String(a.id) === trimmedCode) && a.type === 'student');
+                        if (match) {
+                            if (match.password === password || (!match.password && trimmedCode === password)) {
+                                await setStudentSession(match.id, match.lastPasswordUpdate || 0, rememberMe);
+                                navigate('/student/dashboard');
+                                return;
+                            } else {
+                                setError('كلمة المرور غير صحيحة 🔒');
+                                setLoading(false);
+                                return;
+                            }
+                        }
+                    }
+                } catch (e) {
+                    console.warn("Offline auth check failed:", e);
+                }
+            }
+
             // Strictly query the 'students' collection
             const userRef = collection(db, 'students');
             const q = query(userRef, where('code', '==', trimmedCode));
@@ -210,8 +234,14 @@ export default function StudentLogin() {
                     </button>
                 </form>
 
-                <div className="mt-8 pt-6 border-t border-slate-150 dark:border-slate-800 text-center">
-                    <Link to={location.search.includes('addAccount=true') ? "/admin/login?addAccount=true" : "/admin/login"} className="text-slate-400 dark:text-slate-500 font-bold underline hover:text-blue-500 dark:hover:text-blue-400">دخول المشرفين والخدام</Link>
+                <div className="mt-8 pt-6 border-t border-slate-150 dark:border-slate-800 flex items-center justify-between text-xs font-bold text-slate-400 dark:text-slate-500">
+                    <Link to={location.search.includes('addAccount=true') ? "/parent/login?addAccount=true" : "/parent/login"} className="hover:text-blue-500 dark:hover:text-blue-400 transition-colors">
+                        بوابة ولي الأمر
+                    </Link>
+                    <span>•</span>
+                    <Link to={location.search.includes('addAccount=true') ? "/admin/login?addAccount=true" : "/admin/login"} className="underline hover:text-blue-500 dark:hover:text-blue-400 transition-colors">
+                        دخول المشرفين والخدام
+                    </Link>
                 </div>
             </div>
         </div>

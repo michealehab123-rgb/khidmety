@@ -9,6 +9,7 @@ import {
   calculateNameMatchScore 
 } from '../utils/arabicSearch';
 import { isStoreVisibleForStudent } from '../utils/storeConfig';
+import { logAuditEvent, AUDIT_CATEGORIES } from '../services/auditLogger';
 
 const getSafeClassId = (cls) => {
   if (!cls) return 'default';
@@ -473,6 +474,14 @@ export default function BulkAttendanceModal({
         // Commit chunk batch
         await batch.commit();
       }
+
+      logAuditEvent({
+        action: isLateMode ? 'رصد حضور متأخر' : 'رصد حضور جماعي',
+        category: AUDIT_CATEGORIES.ATTENDANCE,
+        details: `تم رصد حضور عدد (${rows.filter(r => r.action === 'mark').length}) مخدوم لتاريخ (${selectedDate}) بواسطة (${servantName})`,
+        targetName: selectedDate,
+        performerName: servantName
+      });
 
       setSubmitProgress('تم الحفظ بنجاح! 🚀');
       onSuccess(updatedStudentsList);

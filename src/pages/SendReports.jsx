@@ -188,14 +188,61 @@ export default function SendReports() {
     const isGenAdmin = isGeneralAdmin && !isStageAdmin;
     const isClassServant = isServant && !isStageAdmin;
 
+    const allowedStages = useMemo(() => {
+        if (isGeneralAdmin) return ['ابتدائي', 'اعدادي', 'ثانوي'];
+        if (!servant) return [];
+        if (Array.isArray(servant.assignedStages) && servant.assignedStages.length > 0) {
+            const stages = servant.assignedStages.filter(st => ['ابتدائي', 'اعدادي', 'ثانوي'].includes(st));
+            if (stages.length > 0) return stages;
+        }
+        const rawStage = servant.assignedStage || servant.grade || '';
+        const stages = [];
+        if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) stages.push('ابتدائي');
+        if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) stages.push('اعدادي');
+        if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) stages.push('ثانوي');
+        
+        const allClasses = [
+            ...(Array.isArray(servant.managedClasses) ? servant.managedClasses : []),
+            ...(Array.isArray(servant.myClasses) ? servant.myClasses : []),
+            servant.assignedClass,
+            servant.assignment,
+            ...(authorizedClasses || [])
+        ].filter(Boolean);
+        
+        if (stages.length === 0 && allClasses.length > 0) {
+            Object.entries(STAGE_CLASS_MAP).forEach(([st, classes]) => {
+                if (classes.some(c => allClasses.includes(c))) stages.push(st);
+            });
+        }
+        return stages.length > 0 ? stages : ['ابتدائي', 'اعدادي', 'ثانوي'];
+    }, [isGeneralAdmin, servant, authorizedClasses]);
+
+    const allAuthorizedClasses = useMemo(() => {
+        if (isGeneralAdmin) return Object.values(STAGE_CLASS_MAP).flat();
+        if (!servant) return [];
+        if (isStageAdmin) {
+            const managed = Array.isArray(servant.managedClasses) && servant.managedClasses.length > 0
+                ? servant.managedClasses
+                : [];
+            if (managed.length > 0) return managed;
+            return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+        }
+        const myClassesList = authorizedClasses && authorizedClasses.length > 0
+            ? authorizedClasses
+            : (servant.myClasses && servant.myClasses.length > 0
+                ? servant.myClasses
+                : (servant.assignedClass || servant.assignment ? [servant.assignedClass || servant.assignment] : []));
+        if (myClassesList.length > 0) return myClassesList;
+        return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+    }, [isGeneralAdmin, isStageAdmin, allowedStages, authorizedClasses, servant]);
+
     // Filter states (tab 1 multi-select arrays)
     const [selectedStagesTab1, setSelectedStagesTab1] = useState(() => {
         const saved = localStorage.getItem('reports_filter_stages_t1');
         if (saved) {
             try { return JSON.parse(saved); } catch (e) {}
         }
-        if (servant?.assignedStage) return [servant.assignedStage];
-        return ['ابتدائي', 'اعدادي', 'ثانوي'];
+        return allowedStages;
     });
     const [selectedClassesTab1, setSelectedClassesTab1] = useState(() => {
         const saved = localStorage.getItem('reports_filter_classes_t1');
@@ -279,8 +326,7 @@ export default function SendReports() {
 
     // Admin Summary Advanced Filters
     const [selectedStages, setSelectedStages] = useState(() => {
-        const defaultStage = servant?.assignedStage || '';
-        return defaultStage && defaultStage !== 'all' ? [defaultStage] : ['ابتدائي', 'اعدادي', 'ثانوي'];
+        return allowedStages;
     });
     const [selectedClassesList, setSelectedClassesList] = useState([]);
     const [reportContentScope, setReportContentScope] = useState('both'); // 'both' | 'students' | 'servants'
@@ -1062,34 +1108,38 @@ export default function SendReports() {
         if (authLoading || !servant) return;
         
         if (isClassServant) {
-            if (servant.assignedStage && !selectedStagesTab1.includes(servant.assignedStage)) {
-                setSelectedStagesTab1([servant.assignedStage]);
+            if (allowedStages.length > 0 && selectedStagesTab1.length === 0) {
+                setSelectedStagesTab1(allowedStages);
             }
             if (servant.assignedClass && !selectedClassesTab1.includes(servant.assignedClass)) {
                 setSelectedClassesTab1([servant.assignedClass]);
             }
         } else if (isStageAdmin) {
-            if (servant.assignedStage && !selectedStagesTab1.includes(servant.assignedStage)) {
-                setSelectedStagesTab1([servant.assignedStage]);
+            if (allowedStages.length > 0 && selectedStagesTab1.length === 0) {
+                setSelectedStagesTab1(allowedStages);
             }
         }
-    }, [authLoading, servant, isClassServant, isStageAdmin]);
+    }, [authLoading, servant, isClassServant, isStageAdmin, allowedStages]);
 
     // Fetch students (one-time fetch to reduce Firebase reads)
     const loadStudents = async () => {
         setStudentsLoading(true);
         try {
-            let q = collection(db, 'students');
-            
-            // Limit query results by class/stage parameters only if NOT general admin
-            if (isStageAdmin && servant?.assignedStage) {
-                q = query(q, where('schoolGrade', '==', servant.assignedStage));
-            } else if (!isGenAdmin && servant?.assignedStage) {
-                q = query(q, where('schoolGrade', '==', servant.assignedStage));
+            const snap = await getDocs(collection(db, 'students'));
+            let list = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            if (!isGeneralAdmin) {
+                const normAllowedStages = allowedStages.map(normalizeArabic);
+                const normAuthClasses = allAuthorizedClasses.map(normalizeArabic);
+                list = list.filter(st => {
+                    const studentClass = normalizeArabic(st.assignedClass || '');
+                    const studentGrade = normalizeArabic(st.schoolGrade || '');
+                    if (isStageAdmin) {
+                        return normAllowedStages.includes(studentGrade) || normAuthClasses.includes(studentClass);
+                    } else {
+                        return normAuthClasses.includes(studentClass);
+                    }
+                });
             }
-            
-            const snap = await getDocs(q);
-            const list = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
             setStudents(list);
         } catch (error) {
             console.error("Error loading students:", error);
@@ -1397,12 +1447,9 @@ export default function SendReports() {
     }, [selectedStagesTab1]);
 
     const allowedClassesTab1 = useMemo(() => {
-        if (isClassServant && servant) {
-            const allowed = [servant.assignedClass, ...(authorizedClasses || [])].filter(Boolean);
-            return allAvailableClassesTab1.filter(c => allowed.includes(c));
-        }
-        return allAvailableClassesTab1;
-    }, [allAvailableClassesTab1, isClassServant, servant, authorizedClasses]);
+        if (isGeneralAdmin) return allAvailableClassesTab1;
+        return allAvailableClassesTab1.filter(c => allAuthorizedClasses.includes(c));
+    }, [allAvailableClassesTab1, isGeneralAdmin, allAuthorizedClasses]);
 
     // Apply secondary filters (Stage, Class, Search) in memory
     const filteredStudents = useMemo(() => {
@@ -1418,10 +1465,8 @@ export default function SendReports() {
         // Filter by class (multi-select)
         if (selectedClassesTab1.length > 0) {
             list = list.filter(s => selectedClassesTab1.includes(s.assignedClass));
-        } else if (isClassServant && servant) {
-            // Lock to authorized classes
-            const allowed = [servant.assignedClass, ...(authorizedClasses || [])].filter(Boolean);
-            list = list.filter(s => allowed.includes(s.assignedClass));
+        } else if (!isGeneralAdmin) {
+            list = list.filter(s => allAuthorizedClasses.includes(s.assignedClass));
         }
         
         // Search filter with fuzzy match & Arabic normalization
@@ -1861,7 +1906,7 @@ export default function SendReports() {
                         <label className="block text-xs font-bold text-slate-500 dark:text-slate-400">اختر المراحل المطلوبة (Stage Selection)</label>
                         <div className="flex flex-wrap gap-2 pt-1">
                             {['ابتدائي', 'اعدادي', 'ثانوي'].map(stage => {
-                                const isDisabled = !isGenAdmin;
+                                const isDisabled = !isGeneralAdmin && !allowedStages.includes(stage);
                                 const isSelected = selectedStagesTab1.includes(stage);
                                 return (
                                     <button
@@ -2520,7 +2565,7 @@ export default function SendReports() {
                                 <label className="block text-xs font-bold text-slate-500 dark:text-slate-400 mb-2">المراحل المستهدفة</label>
                                 <div className="flex gap-4 mt-2">
                                     {['ابتدائي', 'اعدادي', 'ثانوي'].map(stage => {
-                                        const isDisabled = !isGenAdmin;
+                                        const isDisabled = !isGeneralAdmin && !allowedStages.includes(stage);
                                         const isChecked = selectedStages.includes(stage);
                                         return (
                                             <label key={stage} className={`flex items-center gap-2 cursor-pointer text-sm font-bold text-slate-700 dark:text-slate-350 ${isDisabled ? 'opacity-60 cursor-not-allowed' : ''}`}>

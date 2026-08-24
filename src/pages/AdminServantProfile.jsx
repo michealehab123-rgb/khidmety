@@ -154,7 +154,7 @@ const getFridaysInMonth = (year, month) => {
 export default function AdminServantProfile() {
     const { id } = useParams();
     const navigate = useNavigate();
-    const { isGeneralAdmin, isStageServant: isCurrentStageServant, servant: currentServant, authorizedClasses: currentAuthorizedClasses } = useAuth();
+    const { isGeneralAdmin, isStageServant: isCurrentStageServant, servant: currentServant, authorizedClasses: currentAuthorizedClasses, loading: authLoading } = useAuth();
     const [servant, setServant] = useState(null);
     const [loading, setLoading] = useState(true);
     const [permissionError, setPermissionError] = useState('');
@@ -451,22 +451,47 @@ export default function AdminServantProfile() {
     };
 
     useEffect(() => {
-        if (!currentServant) return;
+        if (authLoading) return;
+
+        // Gate: If not General Admin and not Stage Servant, disallow access
+        if (!isGeneralAdmin && !isCurrentStageServant) {
+            setPermissionError('غير مصرح لك بالوصول لصفحة تعديل الخادم.');
+            setLoading(false);
+            return;
+        }
+
+        // If Stage Servant, wait until currentServant data is resolved
+        if (!isGeneralAdmin && isCurrentStageServant && !currentServant) {
+            return;
+        }
+
+        setLoading(true);
 
         const unsub = onSnapshot(doc(db, 'servants', id), (docSnap) => {
             if (docSnap.exists()) {
                 const data = docSnap.data();
 
-                const rawStage = data.assignedStage || data.grade || '';
-                const normStage = normalizeArabic(rawStage);
-                const matchedStage = Object.keys(STAGE_CLASS_MAP).find(
-                    key => normalizeArabic(key) === normStage
+                let matchedStages = [];
+                if (Array.isArray(data.assignedStages) && data.assignedStages.length > 0) {
+                    matchedStages = data.assignedStages.filter(st => Object.keys(STAGE_CLASS_MAP).includes(st));
+                } else {
+                    const rawStage = data.assignedStage || data.grade || '';
+                    if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) matchedStages.push('ابتدائي');
+                    if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) matchedStages.push('اعدادي');
+                    if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) matchedStages.push('ثانوي');
+                }
+                const matchedStage = matchedStages.join(' - ') || Object.keys(STAGE_CLASS_MAP).find(
+                    key => normalizeArabic(key) === normalizeArabic(data.assignedStage || '')
                 ) || '';
 
                 // If they are a stage admin, enforce that the loaded servant belongs to their stage
                 if (!isGeneralAdmin && isCurrentStageServant) {
-                    const myStageNorm = normalizeArabic(currentServant.assignedStage || currentServant.grade || '');
-                    if (normalizeArabic(matchedStage) !== myStageNorm) {
+                    const myStageRaw = currentServant?.assignedStage || currentServant?.grade || '';
+                    const myStages = Array.isArray(currentServant?.assignedStages) && currentServant.assignedStages.length > 0 
+                        ? currentServant.assignedStages 
+                        : (myStageRaw ? [myStageRaw] : []);
+                    const hasCommonStage = matchedStages.some(st => myStages.some(mst => mst.includes(st)));
+                    if (!hasCommonStage) {
                         setPermissionError('غير مسموح لك بتعديل صلاحيات خادم من خارج مرحلتك الدراسية.');
                         setLoading(false);
                         return;
@@ -478,34 +503,35 @@ export default function AdminServantProfile() {
                 const rawClass = data.assignedClass || data.assignment || '';
                 const rawManagedClasses = data.managedClasses || [];
                 const rawMyClasses = data.myClasses || [];
+                const allAvailableClasses = matchedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
 
                 let matchedClass = '';
-                if (matchedStage) {
+                if (allAvailableClasses.length > 0) {
                     const normClass = normalizeArabic(rawClass);
-                    matchedClass = (STAGE_CLASS_MAP[matchedStage] || []).find(
+                    matchedClass = allAvailableClasses.find(
                         cls => normalizeArabic(cls) === normClass
                     ) || '';
                 }
 
                 let matchedManagedClasses = [];
-                if (matchedStage && Array.isArray(rawManagedClasses)) {
+                if (allAvailableClasses.length > 0 && Array.isArray(rawManagedClasses)) {
                     matchedManagedClasses = rawManagedClasses.map(rc => {
                         const normRc = normalizeArabic(rc);
-                        return (STAGE_CLASS_MAP[matchedStage] || []).find(
+                        return allAvailableClasses.find(
                             cls => normalizeArabic(cls) === normRc
                         ) || '';
                     }).filter(Boolean);
                 }
 
                 let matchedMyClasses = [];
-                if (matchedStage && Array.isArray(data.myClasses) && data.myClasses.length > 0) {
+                if (allAvailableClasses.length > 0 && Array.isArray(data.myClasses) && data.myClasses.length > 0) {
                     matchedMyClasses = data.myClasses.map(rc => {
                         const normRc = normalizeArabic(rc);
-                        return (STAGE_CLASS_MAP[matchedStage] || []).find(
+                        return allAvailableClasses.find(
                             cls => normalizeArabic(cls) === normRc
                         ) || '';
                     }).filter(Boolean);
-                } else if (matchedStage && matchedClass) {
+                } else if (allAvailableClasses.length > 0 && matchedClass) {
                     matchedMyClasses = [matchedClass];
                 }
 
@@ -517,6 +543,7 @@ export default function AdminServantProfile() {
                 setFormData({
                     role: matchedRole,
                     assignedStage: matchedStage,
+                    assignedStages: matchedStages,
                     assignedClass: matchedClass,
                     managedClasses: matchedManagedClasses,
                     myClasses: matchedMyClasses,
@@ -533,27 +560,42 @@ export default function AdminServantProfile() {
         });
 
         return () => unsub();
-    }, [id, navigate, isGeneralAdmin, isCurrentStageServant, currentServant]);
+    }, [id, navigate, isGeneralAdmin, isCurrentStageServant, currentServant, authLoading]);
 
     const handleRoleChange = (newRole) => {
         setFormData(prev => ({
             ...prev,
             role: newRole,
             assignedStage: '',
+            assignedStages: [],
             assignedClass: '',
             managedClasses: [],
             myClasses: []
         }));
     };
 
-    const handleStageChange = (newStage) => {
-        setFormData(prev => ({
-            ...prev,
-            assignedStage: newStage,
-            assignedClass: '',
-            managedClasses: [],
-            myClasses: []
-        }));
+    const handleStageToggle = (stage) => {
+        setFormData(prev => {
+            const currentStages = prev.assignedStages || [];
+            const newStages = currentStages.includes(stage)
+                ? currentStages.filter(s => s !== stage)
+                : [...currentStages, stage];
+            
+            const stageString = newStages.join(' - ');
+            const availableClasses = newStages.flatMap(s => STAGE_CLASS_MAP[s] || []);
+
+            const validManagedClasses = (prev.managedClasses || []).filter(c => availableClasses.includes(c));
+            const validMyClasses = (prev.myClasses || []).filter(c => availableClasses.includes(c));
+
+            return {
+                ...prev,
+                assignedStages: newStages,
+                assignedStage: stageString,
+                assignedClass: validMyClasses[0] || '',
+                managedClasses: validManagedClasses,
+                myClasses: validMyClasses
+            };
+        });
     };
 
     const handleCheckboxToggle = (className) => {
@@ -588,6 +630,7 @@ export default function AdminServantProfile() {
             if (isGeneralAdmin) {
                 updates.role = formData.role;
                 updates.assignedStage = formData.assignedStage;
+                updates.assignedStages = formData.assignedStages || [];
                 updates.grade = formData.assignedStage;
 
                 if (formData.role === 'امين مرحله') {
@@ -722,19 +765,38 @@ export default function AdminServantProfile() {
                     </div>
 
                     {showStage && (
-                        <div className="space-y-2">
-                            <label className="text-slate-500 dark:text-slate-300 font-semibold text-sm mb-1.5 block">المرحلة الدراسية</label>
-                            <select
-                                disabled={!isGeneralAdmin}
-                                className="w-full px-4 py-3 bg-slate-50 dark:bg-[#0f172a] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 focus:ring-2 focus:ring-blue-500 rounded-xl font-bold outline-none disabled:opacity-75 disabled:cursor-not-allowed"
-                                value={formData.assignedStage}
-                                onChange={e => handleStageChange(e.target.value)}
-                            >
-                                <option value="">اختر المرحلة</option>
-                                {Object.keys(STAGE_CLASS_MAP).map(stage => (
-                                    <option key={stage} value={stage}>{stage}</option>
-                                ))}
-                            </select>
+                        <div className="space-y-2 md:col-span-2">
+                            <label className="text-slate-500 dark:text-slate-300 font-semibold text-sm mb-1.5 block">
+                                المرحلة الدراسية المسؤول عنها <span className="text-xs font-normal text-slate-400 dark:text-slate-500">(يمكن اختيار أكثر من مرحلة)</span>
+                            </label>
+                            {isGeneralAdmin ? (
+                                <div className="grid grid-cols-3 gap-3">
+                                    {Object.keys(STAGE_CLASS_MAP).map(stage => {
+                                        const isChecked = (formData.assignedStages || []).includes(stage);
+                                        return (
+                                            <button
+                                                key={stage}
+                                                type="button"
+                                                onClick={() => handleStageToggle(stage)}
+                                                className={`p-3 rounded-xl border font-bold text-sm transition-all flex items-center justify-between cursor-pointer ${
+                                                    isChecked 
+                                                    ? 'bg-blue-50/80 dark:bg-blue-900/30 border-blue-500 text-blue-700 dark:text-blue-300 shadow-sm' 
+                                                    : 'bg-slate-50 dark:bg-[#0f172a] border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/50'
+                                                }`}
+                                            >
+                                                <span>{stage}</span>
+                                                <span className={`w-5 h-5 rounded-md flex items-center justify-center text-xs font-black ${isChecked ? 'bg-blue-600 text-white' : 'border border-slate-300 dark:border-slate-700'}`}>
+                                                    {isChecked ? '✓' : ''}
+                                                </span>
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                            ) : (
+                                <div className="p-3 bg-slate-50 dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-700 dark:text-slate-200">
+                                    {formData.assignedStage || 'غير محدد'}
+                                </div>
+                            )}
                             {!isGeneralAdmin && (
                                 <p className="text-[11px] text-amber-655 dark:text-amber-400 font-bold mt-1">⚠️ يمكن تعديل هذا الحقل من خلال الأمين العام فقط</p>
                             )}
@@ -754,9 +816,12 @@ export default function AdminServantProfile() {
                     {isClassServant && (
                         <div className="space-y-3 md:col-span-2">
                             <label className="text-slate-500 dark:text-slate-300 font-semibold text-sm mb-1.5 block">الفصول المسؤول عنها</label>
-                            {formData.assignedStage ? (
+                            {((formData.assignedStages || []).length > 0 || formData.assignedStage) ? (
                                 <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-                                    {(STAGE_CLASS_MAP[formData.assignedStage] || []).filter(cls => 
+                                    {((formData.assignedStages && formData.assignedStages.length > 0)
+                                        ? formData.assignedStages.flatMap(st => STAGE_CLASS_MAP[st] || [])
+                                        : (STAGE_CLASS_MAP[formData.assignedStage] || [])
+                                    ).filter(cls => 
                                         isGeneralAdmin || (currentAuthorizedClasses || []).includes(cls)
                                     ).map(cls => {
                                         const isChecked = (formData.myClasses || []).includes(cls);
@@ -787,9 +852,12 @@ export default function AdminServantProfile() {
                     {isStageServant && (
                         <div className="space-y-3 md:col-span-2">
                             <label className="text-slate-500 dark:text-slate-300 font-semibold text-sm mb-1.5 block">الفصول المسؤول عنها </label>
-                            {formData.assignedStage ? (
+                            {((formData.assignedStages || []).length > 0 || formData.assignedStage) ? (
                                 <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-                                    {(STAGE_CLASS_MAP[formData.assignedStage] || []).filter(cls => 
+                                    {((formData.assignedStages && formData.assignedStages.length > 0)
+                                        ? formData.assignedStages.flatMap(st => STAGE_CLASS_MAP[st] || [])
+                                        : (STAGE_CLASS_MAP[formData.assignedStage] || [])
+                                    ).filter(cls => 
                                         isGeneralAdmin || (currentAuthorizedClasses || []).includes(cls)
                                     ).map(cls => {
                                         const isChecked = (formData.managedClasses || []).includes(cls);

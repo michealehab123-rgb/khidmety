@@ -29,7 +29,7 @@ import {
 } from "firebase/firestore";
 // 👇 ضفنا الإضافات دي هنا عشان المتصفح يفضل فاكر حساب الخادم وما يخرجش أوتوماتيك
 import { getAuth, setPersistence, browserLocalPersistence } from "firebase/auth";
-import { getAnalytics } from "firebase/analytics";
+import { getAnalytics, isSupported } from "firebase/analytics";
 
 const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY || "AIzaSyD5j3-Gvs3fBkbkFCQypFQ4uZBB3nhAWeI",
@@ -41,9 +41,14 @@ const firebaseConfig = {
   measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || "G-FVZGB50RKS"
 };
 
-// 1. تهيئة التطبيق والأنااليتكس
+// 1. تهيئة التطبيق والأنااليتكس بشكل آمن
 const app = initializeApp(firebaseConfig);
-const analytics = getAnalytics(app);
+let analytics = null;
+if (typeof window !== 'undefined') {
+  isSupported().then((supported) => {
+    if (supported) analytics = getAnalytics(app);
+  }).catch(() => {});
+}
 
 // 2. تهيئة Auth بدون تفعيل حفظ الجلسة التلقائي لمنع التعارض
 const auth = getAuth(app);

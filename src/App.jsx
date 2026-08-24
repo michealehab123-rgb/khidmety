@@ -1,55 +1,94 @@
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { lazy, Suspense, useEffect, useRef } from 'react';
+import { BrowserRouter, Routes, Route, Navigate, useNavigate } from 'react-router-dom';
+import { QueryClientProvider } from '@tanstack/react-query';
+import { queryClient } from './lib/queryClient';
+import { AppUpdateProvider } from './context/AppUpdateContext';
 import { CartProvider } from './context/CartContext';
-import { AuthProvider } from './context/AuthContext';
+import { AuthProvider, useAuth } from './context/AuthContext';
 import ProtectedRoute from './components/ProtectedRoute';
 import Navbar from './components/Navbar';
+import OfflineBanner from './components/OfflineBanner';
+import MobileNativeBridge from './components/MobileNativeBridge';
+import ErrorBoundary from './components/ErrorBoundary';
+import { initOfflineQueueListener } from './services/offlineQueue';
 
-// Auth Pages
+// ── دالة ذكية لتحميل الصفحات الكسولة مع إعادة المحاولة التلقائية والتحديث عند انقطاع الاتصال أو تحديث السيرفر ──
+function lazyWithRetry(componentImport) {
+  return lazy(async () => {
+    const pageHasBeenForceRefreshed = sessionStorage.getItem('page-has-force-refreshed') === 'true';
+    try {
+      const component = await componentImport();
+      sessionStorage.setItem('page-has-force-refreshed', 'false');
+      return component;
+    } catch (error) {
+      console.warn('[lazyWithRetry] Error importing page chunk:', error);
+      if (!pageHasBeenForceRefreshed) {
+        sessionStorage.setItem('page-has-force-refreshed', 'true');
+        window.location.reload();
+        return { default: () => null };
+      }
+      throw error;
+    }
+  });
+}
+
+// ── Auth Pages (صغيرة الحجم ويُحتاج إليها مبكراً، تُحمَّل مباشرة) ───────────
 import StudentLogin from './pages/StudentLogin';
 import AdminLogin from './pages/AdminLogin';
+import ParentLogin from './pages/ParentLogin';
 import ServantRegister from './pages/ServantRegister';
 
-// ── Student Portal (completely independent) ──────────────────────────────────
-import StudentDashboard from './pages/StudentDashboard';
-import StudentVirtues from './pages/StudentVirtues';
-import StudentStore from './pages/StudentStore';
-import StudentProduct from './pages/StudentProduct';
-import Cart from './pages/Cart';
+// ── Parent Portal ────────────────────────────────────────────────────────────
+const ParentDashboard = lazyWithRetry(() => import('./pages/ParentDashboard'));
+
+// ── Student Portal ───────────────────────────────────────────────────────────
+const StudentDashboard = lazyWithRetry(() => import('./pages/StudentDashboard'));
+const StudentVirtues   = lazyWithRetry(() => import('./pages/StudentVirtues'));
+const StudentStore     = lazyWithRetry(() => import('./pages/StudentStore'));
+const StudentProduct   = lazyWithRetry(() => import('./pages/StudentProduct'));
+const Cart             = lazyWithRetry(() => import('./pages/Cart'));
 
 // ── Servant Portal ───────────────────────────────────────────────────────────
-import ServantDashboard from './pages/ServantDashboard';
-import ServantProfile from './pages/ServantProfile';
-import AdminAttendance from './pages/AdminAttendance';
-import Visitation from './pages/Visitation';
-import AdminOrders from './pages/AdminOrders';
-import AdminStudentProfile from './pages/AdminStudentProfile';
-import QrScannerPage from './pages/QrScannerPage';
-import SendReports from './pages/SendReports';
-import AiDashboard from './pages/AiDashboard';
+const ServantDashboard     = lazyWithRetry(() => import('./pages/ServantDashboard'));
+const ServantProfile       = lazyWithRetry(() => import('./pages/ServantProfile'));
+const AdminAttendance      = lazyWithRetry(() => import('./pages/AdminAttendance'));
+const Visitation           = lazyWithRetry(() => import('./pages/Visitation'));
+const AdminOrders          = lazyWithRetry(() => import('./pages/AdminOrders'));
+const AdminStudentProfile  = lazyWithRetry(() => import('./pages/AdminStudentProfile'));
+const QrScannerPage        = lazyWithRetry(() => import('./pages/QrScannerPage'));
+const SendReports          = lazyWithRetry(() => import('./pages/SendReports'));
+const AiDashboard          = lazyWithRetry(() => import('./pages/AiDashboard'));
 
 // ── General Admin Portal ─────────────────────────────────────────────────────
-import AdminDashboard from './pages/AdminDashboard';
-import AdminStore from './pages/AdminStore';
-import AdminServants from './pages/AdminServants';
-import AdminServantProfile from './pages/AdminServantProfile';
-import AdminGifts from './pages/AdminGifts';
-import AdminSettings from './pages/AdminSettings';
+const AdminDashboard     = lazyWithRetry(() => import('./pages/AdminDashboard'));
+const AdminStore         = lazyWithRetry(() => import('./pages/AdminStore'));
+const AdminServants      = lazyWithRetry(() => import('./pages/AdminServants'));
+const AdminServantProfile = lazyWithRetry(() => import('./pages/AdminServantProfile'));
+const AdminGifts         = lazyWithRetry(() => import('./pages/AdminGifts'));
+const AdminSettings      = lazyWithRetry(() => import('./pages/AdminSettings'));
 
 // ── Shared / Legacy Tool Pages ────────────────────────────────────────────────
-import MyClass from './pages/MyClass';
-import ClassServants from './pages/ClassServants';
-import MassReadings from './pages/MassReadings';
-
-import { useEffect, useRef } from 'react';
-import { useAuth } from './context/AuthContext';
-import { useNavigate } from 'react-router-dom';
+const MyClass       = lazyWithRetry(() => import('./pages/MyClass'));
+const ClassServants = lazyWithRetry(() => import('./pages/ClassServants'));
+const MassReadings  = lazyWithRetry(() => import('./pages/MassReadings'));
+const Events        = lazyWithRetry(() => import('./pages/Events'));
 
 // ── استيرادات الفايربيز الخاصة بالإشعارات ────────────────────────────────────────
-import { getMessaging, getToken } from 'firebase/messaging';
-import { db, doc, updateDoc, arrayUnion, arrayRemove, deleteField, setDoc, getDoc } from './firebase'; 
+import { isSupported as isMessagingSupported, getMessaging, getToken } from 'firebase/messaging';
+import { db, doc, updateDoc, arrayUnion, arrayRemove, deleteField, setDoc, getDoc } from './firebase';
+
+// ── Loading Spinner أثناء تحميل الصفحة الكسولة ───────────────────────────────
+function PageLoader() {
+  return (
+    <div className="min-h-[60vh] flex flex-col items-center justify-center gap-4">
+      <div className="animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-blue-600 dark:border-blue-400"></div>
+      <p className="text-sm font-medium text-slate-500 dark:text-slate-400 font-bold">جاري التحميل...</p>
+    </div>
+  );
+}
 
 function RootRedirect() {
-  const { isGeneralAdmin, isStageServant, isClassServant, isServant, isStudent, loading, servant } = useAuth();
+  const { isGeneralAdmin, isStageServant, isClassServant, isServant, isStudent, isParent, loading, servant } = useAuth();
   const navigate = useNavigate();
 
   // الـ Logic بتاع التوجيه للوحات التحكم
@@ -67,11 +106,14 @@ function RootRedirect() {
       } else if (isStudent) {
         navigate('/student/dashboard', { replace: true });
         return;
+      } else if (isParent) {
+        navigate('/parent/dashboard', { replace: true });
+        return;
       }
     }
     
     navigate('/login', { replace: true });
-  }, [isGeneralAdmin, isStageServant, isClassServant, isServant, isStudent, loading, servant, navigate]);
+  }, [isGeneralAdmin, isStageServant, isClassServant, isServant, isStudent, isParent, loading, servant, navigate]);
 
   return (
     <div className="min-h-[60vh] flex flex-col items-center justify-center gap-4">
@@ -128,6 +170,10 @@ function NotificationTracker() {
   }, []); // runs once on mount
 
   useEffect(() => {
+    if (!navigator.onLine) {
+      console.log('[FCM Tracker] Device is offline, skipping notification registration.');
+      return;
+    }
     console.log('[FCM Tracker] Triggered. Loading:', loading, 'User:', user?.uid, 'Servant:', servant?.id, 'Student:', student?.id);
     
     if (loading || servant === undefined) {
@@ -183,9 +229,14 @@ function NotificationTracker() {
     console.log('[FCM Tracker] Resolved collectionName:', collectionName);
 
     if (collectionName && currentUserId) {
-      try {
-        const messaging = getMessaging();
-        console.log('[FCM Tracker] Requesting notification permission...');
+      isMessagingSupported().then((supported) => {
+        if (!supported) {
+          console.log('[FCM Tracker] Messaging not supported in this browser context.');
+          return;
+        }
+        try {
+          const messaging = getMessaging();
+          console.log('[FCM Tracker] Requesting notification permission...');
         
         Notification.requestPermission().then((permission) => {
           console.log('[FCM Tracker] Notification permission result:', permission);
@@ -269,82 +320,114 @@ function NotificationTracker() {
       } catch (error) {
         console.error('[FCM Error] Initialization failed:', error);
       }
+      }).catch(() => {});
     }
   }, [loading, user, servant, student, isGeneralAdmin, isStageServant, isClassServant, isServant, isStudent]);
 
   return null;
 }
 
+function AutoSyncListener() {
+  useEffect(() => {
+    const unsub = initOfflineQueueListener();
+    return () => {
+      if (typeof unsub === 'function') unsub();
+    };
+  }, []);
+  return null;
+}
+
 function App() {
   return (
-    <BrowserRouter>
-      <AuthProvider>
-        <NotificationTracker />
-        <CartProvider>
-          <div className="min-h-screen bg-slate-50 dark:bg-[#0f172a] text-slate-900 dark:text-slate-50 font-sans transition-colors duration-300">
-            <Navbar />
-            <main className="container mx-auto pb-10">
-              <Routes>
+    <QueryClientProvider client={queryClient}>
+      <AppUpdateProvider>
+        <BrowserRouter>
+          <AuthProvider>
+            <MobileNativeBridge />
+            <OfflineBanner />
+            <AutoSyncListener />
+            <NotificationTracker />
+            <CartProvider>
+              <div className="min-h-screen bg-slate-50 dark:bg-[#0f172a] text-slate-900 dark:text-slate-50 font-sans transition-colors duration-300">
+                <Navbar />
+                <main className="container mx-auto pb-10">
+                  <ErrorBoundary>
+                    <Suspense fallback={<PageLoader />}>
+                      <Routes>
 
-                {/* ── Splash ─────────────────────────────────────────────── */}
-                <Route path="/" element={<RootRedirect />} />
+                        {/* ── Splash ─────────────────────────────────────────────── */}
+                        <Route path="/" element={<RootRedirect />} />
 
-                {/* ── Auth Pages ─────────────────────────────────────────── */}
-                <Route path="/login"       element={<StudentLogin />} />
-                <Route path="/admin/login" element={<AdminLogin />} />
-                <Route path="/servant/register" element={<ServantRegister />} />
-                <Route path="/admin-dashboard" element={<Navigate to="/admin" replace />} />
-                <Route path="/servant-dashboard" element={<Navigate to="/servant" replace />} />
+                        {/* ── Auth Pages ─────────────────────────────────────────── */}
+                        <Route path="/login"        element={<StudentLogin />} />
+                        <Route path="/admin/login"  element={<AdminLogin />} />
+                        <Route path="/parent/login" element={<ParentLogin />} />
+                        <Route path="/servant/register" element={<ServantRegister />} />
+                        <Route path="/admin-dashboard" element={<Navigate to="/admin" replace />} />
+                        <Route path="/servant-dashboard" element={<Navigate to="/servant" replace />} />
 
-                {/* STUDENT PORTAL */}
-                <Route path="/student/dashboard"   element={<ProtectedRoute><StudentDashboard /></ProtectedRoute>} />
-                <Route path="/student/store"       element={<ProtectedRoute><StudentStore /></ProtectedRoute>} />
-                <Route path="/student/product/:id" element={<ProtectedRoute><StudentProduct /></ProtectedRoute>} />
-                <Route path="/student/cart"        element={<ProtectedRoute><Cart /></ProtectedRoute>} />
-                <Route path="/student"             element={<Navigate to="/student/dashboard" replace />} />
+                        {/* PARENT PORTAL */}
+                        <Route path="/parent/dashboard" element={<ProtectedRoute><ParentDashboard /></ProtectedRoute>} />
+                        <Route path="/parent/events"    element={<ProtectedRoute><Events /></ProtectedRoute>} />
+                        <Route path="/parent"           element={<Navigate to="/parent/dashboard" replace />} />
 
-                {/* SERVANT PORTAL */}
-                <Route path="/servant/dashboard"  element={<ProtectedRoute><ServantDashboard /></ProtectedRoute>} />
-                <Route path="/servant/profile"    element={<ProtectedRoute><ServantProfile /></ProtectedRoute>} />
-                <Route path="/servant/attendance" element={<ProtectedRoute><AdminAttendance /></ProtectedRoute>} />
-                <Route path="/servant/visitation" element={<ProtectedRoute><Visitation /></ProtectedRoute>} />
-                <Route path="/servant/orders"     element={<ProtectedRoute><AdminOrders /></ProtectedRoute>} />
-                <Route path="/servant/student/:id" element={<ProtectedRoute><AdminStudentProfile /></ProtectedRoute>} />
-                <Route path="/servant/scanner"     element={<ProtectedRoute><QrScannerPage /></ProtectedRoute>} />
-                <Route path="/servant/send-reports" element={<ProtectedRoute><SendReports /></ProtectedRoute>} />
-                <Route path="/servant/ai"           element={<ProtectedRoute><AiDashboard /></ProtectedRoute>} />
-                <Route path="/servant"             element={<Navigate to="/servant/profile" replace />} />
+                        {/* STUDENT PORTAL */}
+                        <Route path="/student/dashboard"   element={<ProtectedRoute><StudentDashboard /></ProtectedRoute>} />
+                        <Route path="/student/events"      element={<ProtectedRoute><Events /></ProtectedRoute>} />
+                        <Route path="/student/store"       element={<ProtectedRoute><StudentStore /></ProtectedRoute>} />
+                        <Route path="/student/product/:id" element={<ProtectedRoute><StudentProduct /></ProtectedRoute>} />
+                        <Route path="/student/cart"        element={<ProtectedRoute><Cart /></ProtectedRoute>} />
+                        <Route path="/student"             element={<Navigate to="/student/dashboard" replace />} />
 
-                {/* Shared routes */}
-                <Route path="/admin/store"  element={<ProtectedRoute><AdminStore /></ProtectedRoute>} />
-                <Route path="/admin/orders" element={<ProtectedRoute><AdminOrders /></ProtectedRoute>} />
-                <Route path="/admin/gifts"  element={<ProtectedRoute><AdminGifts /></ProtectedRoute>} />
-                <Route path="/servant/gifts" element={<ProtectedRoute><AdminGifts /></ProtectedRoute>} />
+                        {/* SERVANT PORTAL */}
+                        <Route path="/servant/dashboard"  element={<ProtectedRoute><ServantDashboard /></ProtectedRoute>} />
+                        <Route path="/servant/profile"    element={<ProtectedRoute><ServantProfile /></ProtectedRoute>} />
+                        <Route path="/servant/events"     element={<ProtectedRoute><Events /></ProtectedRoute>} />
+                        <Route path="/servant/attendance" element={<ProtectedRoute><AdminAttendance /></ProtectedRoute>} />
+                        <Route path="/servant/visitation" element={<ProtectedRoute><Visitation /></ProtectedRoute>} />
+                        <Route path="/servant/orders"     element={<ProtectedRoute><AdminOrders /></ProtectedRoute>} />
+                        <Route path="/servant/student/:id" element={<ProtectedRoute><AdminStudentProfile /></ProtectedRoute>} />
+                        <Route path="/servant/scanner"     element={<ProtectedRoute><QrScannerPage /></ProtectedRoute>} />
+                        <Route path="/servant/send-reports" element={<ProtectedRoute><SendReports /></ProtectedRoute>} />
+                        <Route path="/servant/ai"           element={<ProtectedRoute><AiDashboard /></ProtectedRoute>} />
+                        <Route path="/servant"             element={<Navigate to="/servant/profile" replace />} />
 
-                {/* GENERAL ADMIN PORTAL */}
-                <Route path="/admin"                element={<ProtectedRoute><AdminDashboard /></ProtectedRoute>} />
-                <Route path="/admin/settings"       element={<ProtectedRoute><AdminSettings /></ProtectedRoute>} />
-                <Route path="/admin/servants"       element={<ProtectedRoute><AdminServants /></ProtectedRoute>} />
-                <Route path="/admin/servant/:id"    element={<ProtectedRoute><AdminServantProfile /></ProtectedRoute>} />
-                <Route path="/admin/attendance"     element={<ProtectedRoute><AdminAttendance /></ProtectedRoute>} />
-                <Route path="/admin/visitation"     element={<ProtectedRoute><Visitation /></ProtectedRoute>} />
-                <Route path="/admin/student/:id"    element={<ProtectedRoute><AdminStudentProfile /></ProtectedRoute>} />
-                <Route path="/admin/scanner"        element={<ProtectedRoute><QrScannerPage /></ProtectedRoute>} />
+                        {/* Shared routes */}
+                        <Route path="/admin/store"  element={<ProtectedRoute><AdminStore /></ProtectedRoute>} />
+                        <Route path="/admin/orders" element={<ProtectedRoute><AdminOrders /></ProtectedRoute>} />
+                        <Route path="/admin/gifts"  element={<ProtectedRoute><AdminGifts /></ProtectedRoute>} />
+                        <Route path="/servant/gifts" element={<ProtectedRoute><AdminGifts /></ProtectedRoute>} />
+                        <Route path="/events"       element={<ProtectedRoute><Events /></ProtectedRoute>} />
 
-                {/* Shared Tool Routes */}
-                <Route path="/my-class"       element={<ProtectedRoute><MyClass /></ProtectedRoute>} />
-                <Route path="/class-servants" element={<ProtectedRoute><ClassServants /></ProtectedRoute>} />
-                <Route path="/mass-readings"  element={<ProtectedRoute><MassReadings /></ProtectedRoute>} />
+                        {/* GENERAL ADMIN PORTAL */}
+                        <Route path="/admin"                element={<ProtectedRoute><AdminDashboard /></ProtectedRoute>} />
+                        <Route path="/admin/events"         element={<ProtectedRoute><Events /></ProtectedRoute>} />
+                        <Route path="/admin/settings"       element={<ProtectedRoute><AdminSettings /></ProtectedRoute>} />
+                        <Route path="/admin/servants"       element={<ProtectedRoute><AdminServants /></ProtectedRoute>} />
+                        <Route path="/admin/servant/:id"    element={<ProtectedRoute><AdminServantProfile /></ProtectedRoute>} />
+                        <Route path="/admin/attendance"     element={<ProtectedRoute><AdminAttendance /></ProtectedRoute>} />
+                        <Route path="/admin/visitation"     element={<ProtectedRoute><Visitation /></ProtectedRoute>} />
+                        <Route path="/admin/student/:id"    element={<ProtectedRoute><AdminStudentProfile /></ProtectedRoute>} />
+                        <Route path="/admin/scanner"        element={<ProtectedRoute><QrScannerPage /></ProtectedRoute>} />
 
-                {/* Catch-all */}
-                <Route path="/server/*" element={<Navigate to="/admin" replace />} />
+                        {/* Shared Tool Routes */}
+                        <Route path="/my-class"       element={<ProtectedRoute><MyClass /></ProtectedRoute>} />
+                        <Route path="/class-servants" element={<ProtectedRoute><ClassServants /></ProtectedRoute>} />
+                        <Route path="/mass-readings"  element={<ProtectedRoute><MassReadings /></ProtectedRoute>} />
 
-              </Routes>
-            </main>
-          </div>
-        </CartProvider>
-      </AuthProvider>
-    </BrowserRouter>
+                        {/* Catch-all */}
+                        <Route path="/server/*" element={<Navigate to="/admin" replace />} />
+
+                      </Routes>
+                    </Suspense>
+                  </ErrorBoundary>
+                </main>
+              </div>
+            </CartProvider>
+          </AuthProvider>
+        </BrowserRouter>
+      </AppUpdateProvider>
+    </QueryClientProvider>
   );
 }
 

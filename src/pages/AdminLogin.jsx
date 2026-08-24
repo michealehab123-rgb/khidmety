@@ -3,6 +3,7 @@ import { useNavigate, useLocation, Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { Lock, Mail, ArrowLeft, ShieldCheck, AlertCircle, Sun, Moon } from 'lucide-react';
 import { doc, getDoc, db, collection, query, where, getDocs } from '../firebase';
+import { normalizeArabic, convertArabicNumerals } from '../utils/dashboardHelpers';
 
 const AdminLogin = () => {
   const [email, setEmail] = useState('');
@@ -43,113 +44,195 @@ const AdminLogin = () => {
     }
   }, [isGeneralAdmin, isStageServant, isClassServant, isServant, authLoading, navigate, location]);
 
-  const from = location.state?.from?.pathname || "/admin";
-
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
     setLoading(true);
 
-    const trimmedInput = email.trim().toLowerCase();
-    const isServantLogin = trimmedInput.endsWith('@church.com');
+    const rawInput = convertArabicNumerals(email.trim());
+    const cleanInput = rawInput.toLowerCase();
+    const codeCandidate = cleanInput.includes('@') ? cleanInput.split('@')[0] : cleanInput;
+    const rawPassword = convertArabicNumerals(password.trim());
 
-    try {
-      // ── PATH A: @church.com email → Firestore-direct servant login (no Firebase Auth) ──
-      if (isServantLogin) {
-        // Clear any existing session without calling Firebase signOut or redirecting
-        await logout(false);
-
-        // Extract code prefix (e.g. "4001@church.com" -> "4001")
-        const servantCode = trimmedInput.split('@')[0];
-
-        // 1. Try fetching by document ID first (fastest path)
-        let servantSnap = await getDoc(doc(db, 'servants', servantCode));
-
-        // 2. Fallback: query by a `code` field (could be stored as String or Number)
-        if (!servantSnap.exists()) {
-          const q = query(
-            collection(db, 'servants'),
-            where('code', 'in', [servantCode, Number(servantCode)])
+    // Offline Fallback Check for Servants/Admins:
+    if (!navigator.onLine) {
+      try {
+        const saved = localStorage.getItem('savedAccounts');
+        if (saved) {
+          const list = JSON.parse(saved);
+          const match = list.find(a => 
+            (a.email && a.email.toLowerCase() === cleanInput) ||
+            (String(a.code || '') === codeCandidate || String(a.id || '') === codeCandidate || String(a.id || '') === rawInput) ||
+            (a.phone && String(a.phone) === rawInput)
           );
-          const result = await getDocs(q);
-          if (!result.empty) {
-            servantSnap = result.docs[0];
+
+          if (match) {
+            const savedPass = convertArabicNumerals(String(match.password || match.code || match.servantCode || '').trim());
+            if (savedPass === rawPassword || match.password === password || (!match.password && match.type === 'admin')) {
+              if (match.type === 'admin') {
+                localStorage.setItem('rememberMe', 'true');
+                localStorage.setItem('servantId', match.id);
+                navigate('/admin', { replace: true });
+                return;
+              } else {
+                await loginServantByCode(match, rememberMe);
+                navigate('/servant', { replace: true });
+                return;
+              }
+            } else {
+              setError('كلمة المرور غير صحيحة.');
+              setLoading(false);
+              return;
+            }
           }
         }
+      } catch (e) {
+        console.warn("Offline admin auth check failed:", e);
+      }
+    }
 
-        if (!servantSnap.exists()) {
-          setError('كود الخادم غير مسجل. يرجى التواصل مع المسؤول.');
-          return;
+    try {
+      // ── 1. محاولة البحث في سجل الخدام والأمناء في Firestore أولاً ──
+      let servantDoc = null;
+
+      try {
+        // فحص بالـ ID المباشر
+        const docById = await getDoc(doc(db, 'servants', rawInput));
+        if (docById.exists()) {
+          servantDoc = docById;
+        } else if (codeCandidate !== rawInput) {
+          const docByCode = await getDoc(doc(db, 'servants', codeCandidate));
+          if (docByCode.exists()) servantDoc = docByCode;
         }
 
-        const servantData = { id: servantSnap.id, ...servantSnap.data() };
+        // فحص شامل عبر getDocs في حالة عدم التطابق المباشر للـ ID
+        if (!servantDoc) {
+          const snapAll = await getDocs(collection(db, 'servants'));
+          const found = snapAll.docs.find(d => {
+            const data = d.data();
+            const dCode = convertArabicNumerals(String(data.code || data.servantCode || ''));
+            const dEmail = String(data.email || '').toLowerCase().trim();
+            const dPhone = String(data.phone || '').trim();
+            const dId = String(d.id).trim();
 
-        if (servantData.status !== 'approved' || servantData.isActive === false) {
+            return (
+              dId === rawInput ||
+              dId === codeCandidate ||
+              (dCode && (dCode === rawInput || dCode === codeCandidate)) ||
+              (dEmail && (dEmail === cleanInput || dEmail === `${codeCandidate}@church.com` || dEmail === `${rawInput}@church.com`)) ||
+              (dPhone && (dPhone === rawInput || dPhone.endsWith(rawInput)))
+            );
+          });
+          if (found) {
+            servantDoc = found;
+          }
+        }
+      } catch (fsErr) {
+        console.warn("Servant lookup in Firestore:", fsErr);
+      }
+
+      // إذا وُجد حساب خادم/أمين في قاعدة بيانات الخدام
+      if (servantDoc && servantDoc.exists()) {
+        const servantData = { id: servantDoc.id, ...servantDoc.data() };
+        const roleNorm = normalizeArabic(servantData.role);
+        const isGeneralAdminUser = servantDoc.id === 'SWyYts3l9Tc79IyzCOIFud8aOXn1' ||
+                                   servantData.isGeneralAdmin === true ||
+                                   roleNorm === 'امين عام' ||
+                                   roleNorm === 'خادم عام' ||
+                                   roleNorm === 'عام' ||
+                                   roleNorm === 'admin';
+
+        if (!isGeneralAdminUser && (servantData.status !== 'approved' || servantData.isActive === false)) {
           if (servantData.status === 'pending') {
             setError('هذا الحساب قيد المراجعة والقبول. يرجى الانتظار لحين التفعيل من المسؤول.');
           } else {
-            setError('هذا الحساب غير مفعل أو تم رفضه. يرجى التواصل مع المسؤول.');
-          }
-          return;
-        }
-
-        // 3. Password check (plaintext comparison against Firestore field)
-        if (servantData.password !== password) {
-          setError('كلمة المرور غير صحيحة.');
-          return;
-        }
-
-        // 4. Inject session into AuthContext and navigate
-        await loginServantByCode(servantData, rememberMe);
-        navigate('/servant-dashboard', { replace: true });
-        return;
-      }
-
-      // ── PATH B: Email address → standard Firebase Auth flow (General / Stage Admin) ──
-      await logout(false);
-      const userCredential = await login(trimmedInput, password, rememberMe);
-      const uid = userCredential.user.uid;
-
-      // Fetch the role document from servants or users collection
-      let userDoc = await getDoc(doc(db, 'servants', uid));
-      if (!userDoc.exists()) {
-        userDoc = await getDoc(doc(db, 'users', uid));
-      }
-
-      if (userDoc.exists()) {
-        const userData = userDoc.data();
-        const role = userData?.role;
-
-        // Block rejected/deleted/pending admins or stage admins
-        const isGeneralAdminUser = userData?.isGeneralAdmin === true || 
-                                   role === 'أمين عام' || 
-                                   role === 'امين عام' || 
-                                   trimmedInput === 'michealehab123@gmail.com';
-
-        if (!isGeneralAdminUser && (userData.status !== 'approved' || userData.isActive === false)) {
-          await logout();
-          if (userData.status === 'pending') {
-            setError('هذا الحساب قيد المراجعة. يرجى الانتظار لحين التفعيل من المسؤول.');
-          } else {
             setError('هذا الحساب غير مفعل أو تم إيقافه. يرجى التواصل مع المسؤول.');
           }
+          setLoading(false);
           return;
         }
+
+        // التحقق من كلمة المرور (مع دعم كلمة المرور الافتراضية للكود)
+        const servantPassword = convertArabicNumerals(String(servantData.password || servantData.code || servantData.servantCode || '').trim());
+
+        if (servantPassword && servantPassword !== rawPassword && servantData.password !== password) {
+          setError('كلمة المرور غير صحيحة. يرجى التأكد وإعادة المحاولة.');
+          setLoading(false);
+          return;
+        }
+
+        await logout(false);
+        await loginServantByCode(servantData, rememberMe);
 
         if (isGeneralAdminUser) {
           navigate('/admin', { replace: true });
-        } else if (role === 'أمين مرحلة' || role === 'امين مرحله' || role === 'أمين فصل' || role === 'امين فصل') {
-          navigate('/servant', { replace: true });
         } else {
-          setError('عذراً، لم يتم تحديد صلاحيات لهذا الحساب.');
+          navigate('/servant', { replace: true });
         }
-      } else {
-        // Fallback for accounts with no profile document (pure admin)
-        navigate('/admin', { replace: true });
+        return;
       }
+
+      // ── 2. إذا لم يكن مسجلاً كخادم، وكانت صيغة إدخال بريد إلكتروني → فحص Firebase Auth (الأدمن العام) ──
+      if (cleanInput.includes('@')) {
+        try {
+          await logout(false);
+          const userCredential = await login(cleanInput, password, rememberMe);
+          const uid = userCredential.user.uid;
+
+          let userDoc = await getDoc(doc(db, 'servants', uid));
+          if (!userDoc.exists()) {
+            userDoc = await getDoc(doc(db, 'users', uid));
+          }
+
+          if (userDoc.exists()) {
+            const userData = userDoc.data();
+            const roleNorm = normalizeArabic(userData?.role);
+            const isGeneralAdminUser = userData?.isGeneralAdmin === true || 
+                                       roleNorm === 'امين عام' || 
+                                       roleNorm === 'خادم عام' || 
+                                       roleNorm === 'عام' || 
+                                       cleanInput === 'michealehab123@gmail.com';
+
+            if (!isGeneralAdminUser && (userData.status !== 'approved' || userData.isActive === false)) {
+              await logout();
+              if (userData.status === 'pending') {
+                setError('هذا الحساب قيد المراجعة. يرجى الانتظار لحين التفعيل من المسؤول.');
+              } else {
+                setError('هذا الحساب غير مفعل أو تم إيقافه. يرجى التواصل مع المسؤول.');
+              }
+              setLoading(false);
+              return;
+            }
+
+            if (isGeneralAdminUser) {
+              navigate('/admin', { replace: true });
+            } else {
+              navigate('/servant', { replace: true });
+            }
+          } else {
+            navigate('/admin', { replace: true });
+          }
+          return;
+        } catch (authErr) {
+          console.error('Firebase Auth error:', authErr);
+          if (authErr.code === 'auth/invalid-credential' || authErr.code === 'auth/wrong-password') {
+            setError('كلمة المرور أو البريد الإلكتروني غير صحيح. برجاء التأكد من كتابة كلمة المرور بالشكل الصحيح أو استخدام كود الخادم.');
+          } else if (authErr.code === 'auth/user-not-found') {
+            setError('هذا الحساب غير مسجل. يرجى التأكد من الكود أو البريد الإلكتروني.');
+          } else if (authErr.code === 'auth/too-many-requests') {
+            setError('تم إيقاف المحاولات مؤقتاً بسبب كثرة المحاولات الخاطئة. برجاء الانتظار قليلاً.');
+          } else {
+            setError('تعذر تسجيل الدخول. يرجى التأكد من صحة البيانات.');
+          }
+          setLoading(false);
+          return;
+        }
+      }
+
+      setError('كود الخادم أو البريد الإلكتروني غير مسجل بالسيستم.');
     } catch (err) {
       console.error('Login Error:', err);
-      setError(`حدث خطأ: ${err.code || err.message}`);
+      setError('حدث خطأ أثناء تسجيل الدخول. يرجى المحاولة مجدداً.');
     } finally {
       setLoading(false);
     }
@@ -174,22 +257,21 @@ const AdminLogin = () => {
 
       <div className="w-full max-w-md bg-white dark:bg-[#1e293b] p-8 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200">
         <div className="text-center mb-8">
-          <div className="bg-blue-650 dark:bg-blue-500/10 w-16 h-16 rounded-xl flex items-center justify-center mx-auto mb-4 shadow-md">
+          <div className="bg-blue-600 dark:bg-blue-500/10 w-16 h-16 rounded-xl flex items-center justify-center mx-auto mb-4 shadow-md">
             <ShieldCheck size={32} className="text-blue-600 dark:text-blue-400" />
           </div>
           <h1 className="text-2xl font-black text-slate-900 dark:text-white">لوحة التحكم</h1>
-          <p className="text-slate-550 dark:text-slate-400 font-bold">تسجيل دخول المشرفين</p>
+          <p className="text-slate-500 dark:text-slate-400 font-bold">تسجيل دخول المشرفين والخدام</p>
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
-            <label className="dark:text-slate-300 text-base font-medium mb-1.5 block mr-1">البريد الإلكتروني</label>
+            <label className="dark:text-slate-300 text-base font-medium mb-1.5 block mr-1">البريد الإلكتروني أو كود الخادم</label>
             <input
               type="text"
-              inputMode="email"
               dir="ltr"
               className="bg-slate-50 dark:bg-[#0f172a] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 focus:ring-2 focus:ring-blue-500 rounded-xl py-3 px-4 text-base w-full outline-none focus:border-blue-500 transition-all font-bold text-right"
-              placeholder="admin@church.com"
+              placeholder="كود الخادم أو البريد الإلكتروني (مثال: 4001)"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               required
@@ -246,7 +328,15 @@ const AdminLogin = () => {
 
         <div className="mt-8 pt-6 border-t border-slate-150 dark:border-slate-800 text-center flex flex-col gap-3">
             <Link to="/servant/register" className="text-blue-600 dark:text-blue-450 font-black hover:underline text-base">خادم جديد؟ سجل هنا</Link>
-            <Link to={location.search.includes('addAccount=true') ? "/login?addAccount=true" : "/login"} className="text-slate-500 dark:text-slate-400 font-bold underline hover:text-blue-500 dark:hover:text-blue-300">دخول المخدومين</Link>
+            <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400 pt-1">
+                <Link to={location.search.includes('addAccount=true') ? "/parent/login?addAccount=true" : "/parent/login"} className="hover:text-blue-500 dark:hover:text-blue-300 transition-colors">
+                    بوابة ولي الأمر
+                </Link>
+                <span>•</span>
+                <Link to={location.search.includes('addAccount=true') ? "/login?addAccount=true" : "/login"} className="underline hover:text-blue-500 dark:hover:text-blue-300 transition-colors">
+                    دخول المخدومين
+                </Link>
+            </div>
         </div>
       </div>
     </div>

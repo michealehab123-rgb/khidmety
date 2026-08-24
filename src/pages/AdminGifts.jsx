@@ -66,18 +66,30 @@ export default function AdminGifts() {
     const allowedStages = useMemo(() => {
         if (isGeneralAdmin) return Object.keys(STAGE_CLASS_MAP);
         if (!servant) return [];
+        if (Array.isArray(servant.assignedStages) && servant.assignedStages.length > 0) {
+            const stages = servant.assignedStages.filter(st => Object.keys(STAGE_CLASS_MAP).includes(st));
+            if (stages.length > 0) return stages;
+        }
         const myStage = servant.assignedStage || servant.grade || '';
-        const stageNorm = myStage ? (myStage.includes('ابتدائي') || myStage.includes('ابتدائى') ? 'ابتدائي' : myStage.includes('اعدادي') || myStage.includes('اعدادى') ? 'اعدادي' : myStage.includes('ثانوي') || myStage.includes('ثانوى') ? 'ثانوي' : '') : '';
-        return stageNorm ? [stageNorm] : Object.keys(STAGE_CLASS_MAP);
-    }, [isGeneralAdmin, servant]);
+        const stages = [];
+        if (myStage.includes('ابتدائي') || myStage.includes('ابتدائى')) stages.push('ابتدائي');
+        if (myStage.includes('اعدادي') || myStage.includes('اعدادى')) stages.push('اعدادي');
+        if (myStage.includes('ثانوي') || myStage.includes('ثانوى')) stages.push('ثانوي');
+        if (stages.length === 0 && authorizedClasses && authorizedClasses.length > 0) {
+            Object.entries(STAGE_CLASS_MAP).forEach(([st, classes]) => {
+                if (classes.some(c => authorizedClasses.includes(c))) stages.push(st);
+            });
+        }
+        return stages.length > 0 ? stages : Object.keys(STAGE_CLASS_MAP);
+    }, [isGeneralAdmin, servant, authorizedClasses]);
 
     const allowedClasses = useMemo(() => {
         if (isGeneralAdmin) {
-            return selectedStage ? (STAGE_CLASS_MAP[selectedStage] || []) : [];
+            return selectedStage ? (STAGE_CLASS_MAP[selectedStage] || []) : Object.values(STAGE_CLASS_MAP).flat();
         }
         if (!servant) return [];
-        const classesForStage = selectedStage ? (STAGE_CLASS_MAP[selectedStage] || []) : [];
-        return authorizedClasses.filter(cls => classesForStage.includes(cls));
+        const classesForStage = selectedStage ? (STAGE_CLASS_MAP[selectedStage] || []) : Object.values(STAGE_CLASS_MAP).flat();
+        return (authorizedClasses || []).filter(cls => classesForStage.includes(cls));
     }, [isGeneralAdmin, servant, selectedStage, authorizedClasses]);
 
     const MONTHS = [
@@ -108,12 +120,11 @@ export default function AdminGifts() {
     // Handle initial state setup
     useEffect(() => {
         if (isGeneralAdmin) {
-            setSelectedStage(prefilledStage || 'ابتدائي');
+            setSelectedStage(prefilledStage || (allowedStages[0] || 'ابتدائي'));
             setSelectedClass(prefilledClass || '');
         } else if (isServant && servant) {
-            const myStage = servant.assignedStage || servant.grade || '';
-            const stageNorm = myStage ? (myStage.includes('ابتدائي') || myStage.includes('ابتدائى') ? 'ابتدائي' : myStage.includes('اعدادي') || myStage.includes('اعدادى') ? 'اعدادي' : myStage.includes('ثانوي') || myStage.includes('ثانوى') ? 'ثانوي' : '') : '';
-            setSelectedStage(stageNorm || 'ابتدائي');
+            const initialStage = prefilledStage || (allowedStages.includes(selectedStage) ? selectedStage : (allowedStages[0] || 'ابتدائي'));
+            setSelectedStage(initialStage);
 
             if (isClassServant) {
                 if (prefilledClass && authorizedClasses.includes(prefilledClass)) {
@@ -127,7 +138,7 @@ export default function AdminGifts() {
                 setSelectedClass(prefilledClass || '');
             }
         }
-    }, [servant, isGeneralAdmin, isServant, prefilledStage, prefilledClass, authorizedClasses, isClassServant]);
+    }, [servant, isGeneralAdmin, isServant, prefilledStage, prefilledClass, authorizedClasses, isClassServant, allowedStages]);
 
     // Sync tab state from navigation state
     useEffect(() => {
@@ -497,7 +508,7 @@ export default function AdminGifts() {
                                 <select
                                     value={selectedClass}
                                     onChange={(e) => setSelectedClass(e.target.value)}
-                                    disabled={!selectedStage || (!isGeneralAdmin && allowedClasses.length <= 1)}
+                                    disabled={!selectedStage || (!isGeneralAdmin && !isStageServant && allowedClasses.length <= 1)}
                                     className="w-full p-3 bg-slate-50 dark:bg-[#0f172a] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-800 rounded-xl font-bold outline-none focus:ring-2 focus:ring-blue-500 transition-colors disabled:opacity-60 cursor-pointer"
                                 >
                                     <option value="">-- اختر الفصل --</option>

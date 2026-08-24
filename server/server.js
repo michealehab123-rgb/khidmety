@@ -1439,6 +1439,266 @@ const sendWhatsAppTextMessage = async (token, phoneId, to, text) => {
     }
 };
 
+const DEFAULT_PARENT_BOT_CONFIG = {
+  botPhoneNumber: '01282200234',
+  autoReplyEnabled: true,
+  strictVerification: true,
+  systemPromptTemplate: `سلام ونعمة يا فندم 🌸\n\nمرحباً بكم في بوابة ولي الأمر لتطبيق خدمتي (مدارس الأحد).\n\nبيانات تسجيل الدخول الخاصة بأبنائكم:\n👤 الأبناء: {أبنائك}\n\n🔑 كلمة السر الخاصة بك (اضغط عليها لنسخها مباشرة):\n\`{كلمة_السر}\`\n\n📱 رابط تسجيل الدخول:\n{رابط_الموقع}/parent/login\n\n⚠️ تنبيهات أمنية هامة:\n- يمكنك النقر مباشرة على الرقم المكتوب بالأعلى لنسخ كلمة السر.\n- كلمة السر هذه سرية وخاصة بولي الأمر فقط لمتابعة حضور ونقاط الأبناء.\n- يرجى عدم مشاركة كلمة السر مع أي شخص لضمان خصوصية حسابك.\n- يمكنك تغيير كلمة السر في أي وقت من داخل لوحة التحكم بعد تسجيل الدخول.\n\nنحن في خدمتكم دائماً ⛪`,
+  rejectionMessageTemplate: `سلام ونعمة يا فندم 🌸\n\nعذراً، هذا الرقم غير مسجل كولي أمر لأي مخدوم في كشوفات مدارس الأحد.\n\nإذا كنت ولي أمر وترغب في تفعيل حسابك، يرجى التواصل مع خادم الفصل لتسجيل وتحديث رقم هاتفك في الكشوفات أولاً.`
+};
+
+// ── Parent Password Recovery Handler ──────────────────────────────────────────
+async function handleParentPasswordRecovery({
+  senderPhone,
+  cleanSenderPhone,
+  messageText,
+  senderInfo,
+  accessToken,
+  phoneNumberId
+}) {
+  console.log(`[Webhook Bot 🔑] Processing parent password recovery for ${senderPhone}: "${messageText}"`);
+
+  // 1. Fetch parent bot settings from Firestore
+  let botParentConfig = DEFAULT_PARENT_BOT_CONFIG;
+  try {
+    const cfgSnap = await db.collection('settings').doc('bot_parent_auth').get();
+    if (cfgSnap.exists) {
+      botParentConfig = { ...DEFAULT_PARENT_BOT_CONFIG, ...cfgSnap.data() };
+    }
+  } catch (cfgErr) {
+    console.warn('[Webhook Bot] Could not load bot_parent_auth config, using defaults:', cfgErr.message);
+  }
+
+  const autoReplyEnabled = botParentConfig.autoReplyEnabled !== false;
+  const strictVerification = botParentConfig.strictVerification !== false;
+  const systemPromptTemplate = botParentConfig.systemPromptTemplate || DEFAULT_PARENT_BOT_CONFIG.systemPromptTemplate;
+  const rejectionMessageTemplate = botParentConfig.rejectionMessageTemplate || DEFAULT_PARENT_BOT_CONFIG.rejectionMessageTemplate;
+
+  // If auto-reply is disabled in settings
+  if (!autoReplyEnabled) {
+    const disabledReply = "سلام ونعمة يا فندم. لقد تم استلام طلبكم الخاص بكلمة سر ولي الأمر وتوجيهه فوراً للخدام المسؤولين للتواصل معكم ومساعدتكم. صلوا لأجل الخدمة دائماً. ⛪";
+    const success = await sendWhatsAppTextMessage(accessToken, phoneNumberId, senderPhone, disabledReply);
+
+    await db.collection('unansweredQuestions').add({
+      senderPhone: senderPhone,
+      senderInfo: senderInfo || 'طلب كلمة سر ولي أمر',
+      questionText: messageText,
+      replyText: disabledReply,
+      type: 'parent_password_request',
+      timestamp: new Date().toISOString(),
+      status: 'pending'
+    });
+
+    await db.collection('webhookQueryLogs').add({
+      senderPhone: senderPhone,
+      senderInfo: senderInfo || 'طلب كلمة سر ولي أمر',
+      studentCode: 'PARENT_BOT_DISABLED',
+      studentName: 'طلب كلمة سر معلق',
+      status: success ? 'sent' : 'failed',
+      reason: 'الرد الآلي على كلمات سر أولياء الأمور معطل في الإعدادات - تم التحويل للخدام',
+      questionText: messageText,
+      replyText: disabledReply,
+      isAIQuery: true,
+      timestamp: new Date().toISOString()
+    });
+    return;
+  }
+
+  // 2. Extract phone mentioned in the message text (if any)
+  const convertArabicNumerals = (str) => {
+    if (!str) return '';
+    const arabicNumerals = [/٠/g, /١/g, /٢/g, /٣/g, /٤/g, /٥/g, /٦/g, /٧/g, /٨/g, /٩/g];
+    let res = String(str);
+    for (let i = 0; i < 10; i++) {
+      res = res.replace(arabicNumerals[i], String(i));
+    }
+    return res;
+  };
+
+  const normalizedMsg = convertArabicNumerals(messageText);
+  // Match phone number in text (e.g. 01220561411 or 201220561411 or +201220561411)
+  const phoneMatch = normalizedMsg.match(/(?:رقم\s*(?:الهاتف)?\s*(?:المسجل)?\s*[:\-]?\s*)?(01\d{9}|201\d{9}|\+201\d{9}|\b\d{10,12}\b)/i);
+  let explicitPhoneInMsg = phoneMatch ? phoneMatch[1].replace(/\D/g, '') : null;
+
+  const cleanSenderLast10 = cleanSenderPhone.slice(-10);
+  const targetPhone = explicitPhoneInMsg || cleanSenderPhone;
+  const targetLast10 = targetPhone.slice(-10);
+
+  // 3. Scan Firestore students collection to find linked students
+  const allStudentsSnap = await db.collection('students').get();
+  const matchedStudents = [];
+
+  const cleanPhone = (val) => {
+    if (!val) return '';
+    const s = convertArabicNumerals(String(val)).replace(/\D/g, '');
+    return s;
+  };
+
+  allStudentsSnap.docs.forEach(docSnap => {
+    const data = { id: docSnap.id, ...docSnap.data() };
+
+    const explicitParentPhones = [];
+    if (data.parentPhone) explicitParentPhones.push(cleanPhone(data.parentPhone));
+    if (data.fatherPhone) explicitParentPhones.push(cleanPhone(data.fatherPhone));
+    if (data.motherPhone) explicitParentPhones.push(cleanPhone(data.motherPhone));
+    if (Array.isArray(data.parentsContacts)) {
+      data.parentsContacts.forEach(c => {
+        if (c && c.phone) explicitParentPhones.push(cleanPhone(c.phone));
+      });
+    }
+
+    let allowedPhones = [];
+    if (explicitParentPhones.length > 0) {
+      allowedPhones = explicitParentPhones;
+    } else {
+      if (data.phone) allowedPhones.push(cleanPhone(data.phone));
+      if (Array.isArray(data.phones)) {
+        data.phones.forEach(p => {
+          if (p) allowedPhones.push(cleanPhone(p));
+        });
+      }
+    }
+
+    const isMatch = allowedPhones.some(p => {
+      if (!p || p.length < 9) return false;
+      const pLast10 = p.slice(-10);
+      return pLast10 === targetLast10 || pLast10 === cleanSenderLast10;
+    });
+
+    if (isMatch) {
+      matchedStudents.push(data);
+    }
+  });
+
+  // 4. Strict verification check:
+  // If strictVerification is ON, verify that sender's WhatsApp matches the target phone OR is an authorized phone for the matched students
+  if (strictVerification && matchedStudents.length > 0) {
+    const isSenderAuthorized = matchedStudents.some(st => {
+      const explicitParentPhones = [];
+      if (st.parentPhone) explicitParentPhones.push(cleanPhone(st.parentPhone));
+      if (st.fatherPhone) explicitParentPhones.push(cleanPhone(st.fatherPhone));
+      if (st.motherPhone) explicitParentPhones.push(cleanPhone(st.motherPhone));
+      if (Array.isArray(st.parentsContacts)) {
+        st.parentsContacts.forEach(c => {
+          if (c && c.phone) explicitParentPhones.push(cleanPhone(c.phone));
+        });
+      }
+
+      let allowed = explicitParentPhones.length > 0 ? explicitParentPhones : [cleanPhone(st.phone)];
+      return allowed.some(p => p && p.slice(-10) === cleanSenderLast10);
+    });
+
+    if (!isSenderAuthorized) {
+      console.warn(`[Webhook Bot 🔒] Strict verification failed: sender ${senderPhone} asked for ${targetPhone}`);
+      const unauthReply = rejectionMessageTemplate;
+      const success = await sendWhatsAppTextMessage(accessToken, phoneNumberId, senderPhone, unauthReply);
+
+      await db.collection('webhookQueryLogs').add({
+        senderPhone: senderPhone,
+        senderInfo: senderInfo || 'طلب غير مصرح',
+        studentCode: 'PARENT_STRICT_REJECTED',
+        studentName: 'تحقق صارم غير متطابق',
+        status: success ? 'sent' : 'failed',
+        reason: 'رقم الواتساب الراسل غير مطابق لأرقام ولي الأمر المسجلة (التحقق الصارم مفعل)',
+        questionText: messageText,
+        replyText: unauthReply,
+        isAIQuery: true,
+        timestamp: new Date().toISOString()
+      });
+      return;
+    }
+  }
+
+  // 5. If no matched students found
+  if (matchedStudents.length === 0) {
+    console.log(`[Webhook Bot 🔍] No students found for parent phone: target=${targetPhone}, sender=${senderPhone}`);
+    const rejectionReply = rejectionMessageTemplate;
+    const success = await sendWhatsAppTextMessage(accessToken, phoneNumberId, senderPhone, rejectionReply);
+
+    await db.collection('webhookQueryLogs').add({
+      senderPhone: senderPhone,
+      senderInfo: senderInfo || 'رقم غير مسجل',
+      studentCode: 'PARENT_BOT_REJECTED',
+      studentName: 'رقم غير مسجل كولي أمر',
+      status: success ? 'sent' : 'failed',
+      reason: 'رقم الهاتف غير مسجل لأي مخدوم في كشوفات أولياء الأمور',
+      questionText: messageText,
+      replyText: rejectionReply,
+      isAIQuery: true,
+      timestamp: new Date().toISOString()
+    });
+    return;
+  }
+
+  // 6. Matched students found: get or generate parentPassword
+  let activeParentPassword = matchedStudents.find(s => s.parentPassword && String(s.parentPassword).trim())?.parentPassword;
+  if (!activeParentPassword) {
+    activeParentPassword = Math.floor(10000 + Math.random() * 90000).toString();
+  } else {
+    activeParentPassword = String(activeParentPassword).trim();
+  }
+
+  // Synchronize password across all matched sibling student records
+  try {
+    const batch = db.batch();
+    let needsCommit = false;
+    matchedStudents.forEach(st => {
+      if (String(st.parentPassword || '').trim() !== activeParentPassword) {
+        batch.update(db.collection('students').doc(st.id), { parentPassword: activeParentPassword });
+        needsCommit = true;
+      }
+    });
+    if (needsCommit) {
+      await batch.commit();
+    }
+  } catch (batchErr) {
+    console.warn('[Webhook Bot] Warning syncing parentPassword across students:', batchErr.message);
+  }
+
+  // 7. Format success message
+  const childrenNames = matchedStudents.map(s => `${s.name || 'مخدوم'} (${s.schoolGrade || s.assignedClass || 'فصل الخدمة'})`).join('، ');
+
+  // Fetch app URL
+  let appUrl = 'https://sunday-school-1ecad.web.app';
+  try {
+    const genSnap = await db.collection('settings').doc('general_info').get();
+    if (genSnap.exists) {
+      const gd = genSnap.data();
+      if (gd.appUrl) appUrl = gd.appUrl;
+      else if (gd.siteUrl) appUrl = gd.siteUrl;
+      else if (gd.systemUrl) appUrl = gd.systemUrl;
+    }
+  } catch (e) {}
+
+  if (botParentConfig.appUrl) {
+    appUrl = botParentConfig.appUrl;
+  }
+  appUrl = String(appUrl).replace(/\/+$/, '');
+
+  const replyText = systemPromptTemplate
+    .replace(/{أبنائك}/g, childrenNames)
+    .replace(/{اسم_الأبناء}/g, childrenNames)
+    .replace(/{كلمة_السر}/g, activeParentPassword)
+    .replace(/{رابط_الموقع}/g, appUrl);
+
+  const success = await sendWhatsAppTextMessage(accessToken, phoneNumberId, senderPhone, replyText);
+
+  await db.collection('webhookQueryLogs').add({
+    senderPhone: senderPhone,
+    senderInfo: senderInfo || `ولي أمر: ${childrenNames}`,
+    studentCode: 'PARENT_PASSWORD_RECOVERY',
+    studentName: childrenNames,
+    status: success ? 'sent' : 'failed',
+    reason: success ? `تم تسليم كلمة سر ولي الأمر بنجاح (${matchedStudents.length} مخدومين)` : 'فشل إرسال رسالة الواتساب عبر الـ API',
+    questionText: messageText,
+    replyText: replyText,
+    isAIQuery: true,
+    timestamp: new Date().toISOString()
+  });
+
+  console.log(`[Webhook Bot ✅] Parent password successfully sent to ${senderPhone} for [${childrenNames}]`);
+}
+
 const sendWhatsAppTemplateMessage = async (token, phoneId, to, templateName, variables) => {
     try {
         const parameters = variables.map(val => ({
@@ -1793,10 +2053,11 @@ async function processUserMessage(senderPhone, messageText, value, accessToken, 
     let senderInfoParts = [];
 
     try {
-      const [blockedSnap, fatherSnap, motherSnap, studentPhoneSnap, servantSnap] = await Promise.all([
+      const [blockedSnap, fatherSnap, motherSnap, parentPhoneSnap, studentPhoneSnap, servantSnap] = await Promise.all([
         db.collection('blockedNumbers').limit(50).get().catch(() => ({ empty: true, docs: [] })),
         db.collection('students').where('fatherPhone', 'in', phoneVariants).get().catch(() => ({ empty: true, docs: [] })),
         db.collection('students').where('motherPhone', 'in', phoneVariants).get().catch(() => ({ empty: true, docs: [] })),
+        db.collection('students').where('parentPhone', 'in', phoneVariants).get().catch(() => ({ empty: true, docs: [] })),
         db.collection('students').where('phone', 'in', phoneVariants).get().catch(() => ({ empty: true, docs: [] })),
         db.collection('servants').where('phone', 'in', phoneVariants).get().catch(() => ({ empty: true, docs: [] }))
       ]);
@@ -1819,6 +2080,7 @@ async function processUserMessage(senderPhone, messageText, value, accessToken, 
       const parentStudentsMap = new Map();
       fatherSnap.docs.forEach(doc => parentStudentsMap.set(doc.id, { id: doc.id, ...doc.data() }));
       motherSnap.docs.forEach(doc => parentStudentsMap.set(doc.id, { id: doc.id, ...doc.data() }));
+      parentPhoneSnap.docs.forEach(doc => parentStudentsMap.set(doc.id, { id: doc.id, ...doc.data() }));
       matchingAsParent = Array.from(parentStudentsMap.values());
 
       const studentMap = new Map();
@@ -2219,6 +2481,23 @@ async function processUserMessage(senderPhone, messageText, value, accessToken, 
         return;
       }
 
+      // Fast Check: Parent Password Recovery / Authentication Request
+      const isParentPasswordQuery = 
+        /الحصول على كلمة سر ولي الأمر|كلمة سر ولي الأمر|كلمة مرور ولي الأمر|باسورد ولي الأمر|باسوورد ولي الامر|نسيت كلمة السر|استعادة كلمة السر|تفعيل حساب ولي الامر/i.test(messageText) ||
+        (/(كلم[ةه]\s*(سر|مرور)|باسورد|باسوورد|password|pin)/i.test(messageText) && /(ول[يى]\s*ال[اأإآ]مر|تطبيق\s*خدمت[يى]|رقم\s*الهاتف\s*المسجل)/i.test(messageText));
+
+      if (isParentPasswordQuery) {
+        await handleParentPasswordRecovery({
+          senderPhone,
+          cleanSenderPhone,
+          messageText,
+          senderInfo,
+          accessToken,
+          phoneNumberId
+        });
+        return;
+      }
+
       // BRANCH B: Free text (AI Path with Gemini key rotation and bulletproof fallback)
       try {
         const cleanJsonString = (str) => {
@@ -2282,13 +2561,17 @@ CATEGORIES OF INTENT:
      - Confession fathers (آباء الاعتراف) are available after Friday service.
      ${kbText}
 
-4. "unknown_question":
+4. "parent_password_request":
+   - The user is asking for their parent password, parent PIN, or requesting login credentials for the parent portal (e.g. "أرغب في الحصول على كلمة سر ولي الأمر", "عايز باسورد ولي الامر", "نسيت الباسورد بتاع ولي الامر", "كلمة السر لتطبيق خدمتي").
+   - Set intent to "parent_password_request".
+
+5. "unknown_question":
    - The user is asking about something else not covered in the facts (e.g. trips, specific registration, servant roster, etc.).
    - Generate a polite apology in Egyptian Arabic saying that this information is not available right now with the bot, but has been forwarded to the servants to follow up. Put this in "reply".
 
 Respond ONLY with JSON format:
 {
-  "intent": "complaint_or_feedback" | "student_query" | "general_question" | "unknown_question",
+  "intent": "complaint_or_feedback" | "student_query" | "general_question" | "parent_password_request" | "unknown_question",
   "query_type": "full_report" | "specific_attendance" | "none",
   "student_code": "1001" | null,
   "issue_type": "service_issue" | "tech_issue" | "none",
@@ -2415,6 +2698,18 @@ Respond ONLY with valid JSON. Do not include markdown formatting or \`\`\`json b
             isAIQuery: true,
             timestamp: new Date().toISOString()
           });
+
+        } else if (intent === 'parent_password_request') {
+          // PARENT PASSWORD RECOVERY ROUTE
+          await handleParentPasswordRecovery({
+            senderPhone,
+            cleanSenderPhone,
+            messageText,
+            senderInfo,
+            accessToken,
+            phoneNumberId
+          });
+          return;
           
         } else if (intent === 'unknown_question') {
           // UNKNOWN QUESTION ROUTE

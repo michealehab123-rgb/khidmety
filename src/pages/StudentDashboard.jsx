@@ -1,9 +1,47 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { doc, onSnapshot, updateDoc, db, deleteField } from '../firebase';
-import { Gift, Star, Calendar, Save, Lock, Plus, User, Award, Smartphone, MapPin, X, QrCode, Camera, CheckCircle, XCircle, BookOpen } from 'lucide-react';
+import { doc, onSnapshot, updateDoc, db, deleteField, collection, query, where, setDoc, addDoc, serverTimestamp, increment } from '../firebase';
+import { 
+    Gift, 
+    Star, 
+    Calendar, 
+    Save, 
+    Lock, 
+    Plus, 
+    User, 
+    Award, 
+    Smartphone, 
+    MapPin, 
+    X, 
+    QrCode, 
+    Camera, 
+    CheckCircle, 
+    CheckCircle2,
+    XCircle, 
+    BookOpen,
+    Bus,
+    Radio,
+    PhoneCall,
+    ExternalLink,
+    Clock,
+    Users2,
+    Shield,
+    Users,
+    MessageSquare,
+    ChevronLeft
+} from 'lucide-react';
 import StudentCard from '../components/StudentCard';
+import PullToRefresh from '../components/PullToRefresh';
+
+const TRIP_STAGES = [
+    { key: 'gathering', label: 'التجمع بالكنيسة', icon: '⛪', desc: 'تجمع المخدومين والخدام بفناء الكنيسة' },
+    { key: 'on_the_way', label: 'الباصات في الطريق', icon: '🚌💨', desc: 'تحركت الباصات وبدأت الرحلة بسلام' },
+    { key: 'arrived', label: 'الوصول للمكان', icon: '📍', desc: 'وصلنا بسلام وبدء تنفيذ البرنامج' },
+    { key: 'activities_lunch', label: 'الأنشطة والغداء', icon: '🍽️🎉', desc: 'وقت الترفيه والوجبات والفقرات' },
+    { key: 'returning', label: 'في طريق العودة', icon: '🚍', desc: 'انطلاق الباصات في طريق الرجوع للكنيسة' },
+    { key: 'completed', label: 'الوصول بسلامة الله', icon: '✅', desc: 'وصل المخدومون للكنيسة بسلامة الله' }
+];
 
 const MiniVirtueBadge = ({ title, points, color }) => (
     <div className="flex flex-col items-center p-4 rounded-2xl bg-slate-50 dark:bg-[#0f172a] border border-slate-100 dark:border-slate-800 transition-all hover:shadow-sm">
@@ -78,6 +116,215 @@ export default function StudentDashboard() {
     const { storeVisible } = useAuth();
     const [gettingLocation, setGettingLocation] = useState(false);
     const [isMutatingConfession, setIsMutatingConfession] = useState(false);
+
+    // ── Events & Live Trip Tracking States ──
+    const [eventsList, setEventsList] = useState([]);
+    const [allRegistrations, setAllRegistrations] = useState([]);
+    const [studentRegistrations, setStudentRegistrations] = useState([]);
+    const [allEventSquads, setAllEventSquads] = useState([]);
+
+    // ── Booking Modal States ──
+    const [selectedEventToBook, setSelectedEventToBook] = useState(null);
+    const [isBookingModalOpen, setIsBookingModalOpen] = useState(false);
+    const [bookingForm, setBookingForm] = useState({
+        paymentType: 'cash', // 'cash' | 'points'
+        parentConsent: true,
+        emergencyPhone: '',
+        notes: ''
+    });
+    const [bookingSubmitting, setBookingSubmitting] = useState(false);
+
+    // ── Listen to Events, Squads, and Registrations ──
+    useEffect(() => {
+        const unsubEvents = onSnapshot(collection(db, 'events'), (snap) => {
+            const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+            setEventsList(list);
+        });
+
+        const unsubSquads = onSnapshot(collection(db, 'event_squads'), (snap) => {
+            const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+            setAllEventSquads(list);
+        });
+
+        const unsubAllRegs = onSnapshot(collection(db, 'event_registrations'), (snap) => {
+            const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+            setAllRegistrations(list);
+        });
+
+        return () => {
+            unsubEvents();
+            unsubSquads();
+            unsubAllRegs();
+        };
+    }, []);
+
+    useEffect(() => {
+        if (!student?.id) {
+            setStudentRegistrations([]);
+            return;
+        }
+
+        const q = query(
+            collection(db, 'event_registrations'),
+            where('studentId', '==', student.id)
+        );
+
+        const unsub = onSnapshot(q, (snap) => {
+            const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+            setStudentRegistrations(list);
+        });
+
+        return () => unsub();
+    }, [student?.id]);
+
+    // Compute active trips for this student
+    const activeStudentTrips = useMemo(() => {
+        if (!student || studentRegistrations.length === 0) return [];
+
+        return studentRegistrations
+            .filter(r => r.status !== 'cancelled')
+            .map(reg => {
+                const eventObj = eventsList.find(e => e.id === reg.eventId) || null;
+                if (!eventObj) return null;
+
+                // Find bus details
+                const busObj = eventObj.buses?.find(b => b.id === reg.busId) || null;
+
+                // Find squad details
+                const squadObj = allEventSquads.find(
+                    sq => sq.eventId === reg.eventId && (sq.studentIds || []).includes(student.id)
+                ) || null;
+
+                return {
+                    registration: reg,
+                    event: eventObj,
+                    bus: busObj,
+                    squad: squadObj
+                };
+            }).filter(Boolean);
+    }, [student, studentRegistrations, eventsList, allEventSquads]);
+
+    // Compute upcoming available events that student can book
+    const availableEventsToBook = useMemo(() => {
+        if (!student) return [];
+        const registeredEventIds = new Set(
+            studentRegistrations.filter(r => r.status !== 'cancelled').map(r => r.eventId)
+        );
+        const studentStage = student.assignedStage || student.schoolGrade || '';
+        const studentClass = student.assignedClass || '';
+
+        return eventsList.filter(e => {
+            if (e.status !== 'upcoming' && e.status !== 'active') return false;
+            if (registeredEventIds.has(e.id)) return false; // already booked
+
+            // Check target stages if specified
+            if (e.targetStages && e.targetStages.length > 0 && studentStage) {
+                const matchStage = e.targetStages.some(stg => 
+                    studentStage.includes(stg) || stg.includes(studentStage)
+                );
+                if (!matchStage) return false;
+            }
+
+            // Check target classes if specified
+            if (e.targetClasses && e.targetClasses.length > 0 && studentClass) {
+                const matchClass = e.targetClasses.some(cls =>
+                    studentClass.includes(cls) || cls.includes(studentClass)
+                );
+                if (!matchClass) return false;
+            }
+
+            return true;
+        });
+    }, [student, studentRegistrations, eventsList]);
+
+    // ── Open Booking Modal Handler ──
+    const handleOpenBookingModal = (ev) => {
+        const defaultPhone = (student?.phones && student.phones.find(Boolean)) || student?.phone || '';
+        setSelectedEventToBook(ev);
+        setBookingForm({
+            paymentType: 'cash',
+            parentConsent: true,
+            emergencyPhone: defaultPhone,
+            notes: ''
+        });
+        setIsBookingModalOpen(true);
+    };
+
+    // ── Confirm Booking Submission Handler ──
+    const handleConfirmBooking = async (e) => {
+        e.preventDefault();
+        if (!selectedEventToBook || !student) return;
+
+        if (!bookingForm.parentConsent) {
+            alert('يرجى تأكيد موافقة ولي الأمر على الاشتراك بالرحلة.');
+            return;
+        }
+
+        const isPoints = bookingForm.paymentType === 'points';
+        const currentPoints = student.points || 0;
+        const pointsRequired = Number(selectedEventToBook.pricePoints) || 0;
+
+        if (isPoints && currentPoints < pointsRequired) {
+            alert(`رصيد نقاطك (${currentPoints}) غير كافٍ للاستبدال بالنقاط (${pointsRequired} نقطة).`);
+            return;
+        }
+
+        const eventConfirmedCount = allRegistrations.filter(r => r.eventId === selectedEventToBook.id && r.status !== 'waitlist').length;
+        const eventWaitlistCount = allRegistrations.filter(r => r.eventId === selectedEventToBook.id && r.status === 'waitlist').length;
+        const isWaitlist = eventConfirmedCount >= (selectedEventToBook.capacity || 100);
+
+        try {
+            setBookingSubmitting(true);
+            const defaultBus = selectedEventToBook.buses?.[0]?.id || 'bus_1';
+            const busObj = selectedEventToBook.buses?.find(b => b.id === defaultBus);
+
+            const regDocId = `${selectedEventToBook.id}_${student.id}`;
+            const payload = {
+                eventId: selectedEventToBook.id,
+                eventTitle: selectedEventToBook.title,
+                studentId: student.id,
+                studentName: student.name || '',
+                studentCode: student.code || '',
+                studentStage: student.schoolGrade || student.assignedStage || '',
+                studentClass: student.assignedClass || '',
+                studentPhone: (student.phones && student.phones.find(Boolean)) || student.phone || '',
+                parentPhone: bookingForm.emergencyPhone || (student.phones && student.phones.find(Boolean)) || student.phone || '',
+                status: 'pending_parent_approval',
+                approvalStatus: 'pending_parent_approval',
+                paymentStatus: 'unpaid',
+                paymentType: isPoints ? 'points' : 'cash',
+                paidAmount: 0,
+                remainingAmount: Number(selectedEventToBook.priceCash) || 0,
+                pointsUsed: 0,
+                parentConsent: 'pending_parent_approval',
+                consentType: 'student_request',
+                consentTimestamp: new Date().toISOString(),
+                busId: null,
+                busName: 'بانتظار موافقة ولي الأمر',
+                notes: bookingForm.notes || '',
+                attended: false,
+                registeredAt: new Date().toISOString(),
+                bookedBy: 'student_portal',
+                registeredBy: {
+                    id: student.id,
+                    name: student.name || 'مخدوم',
+                    role: 'student'
+                }
+            };
+
+            await setDoc(doc(db, 'event_registrations', regDocId), payload);
+
+            setIsBookingModalOpen(false);
+            setSelectedEventToBook(null);
+
+            alert(`تم إرسال طلب الاشتراك لولي أمرك بنجاح يا ${student.name.split(' ')[0]} 📨✨\nسيتم إشعار ولي أمرك لاعتماد الطلب والموافقة عليه.`);
+        } catch (err) {
+            console.error("Error submitting trip request:", err);
+            alert("فشل إرسال طلب الاشتراك: " + err.message);
+        } finally {
+            setBookingSubmitting(false);
+        }
+    };
 
     useEffect(() => {
         const studentId = localStorage.getItem('studentId');
@@ -317,8 +564,13 @@ export default function StudentDashboard() {
 
     const virtues = student.virtues || {};
 
+    const handlePullRefresh = async () => {
+        await new Promise(r => setTimeout(r, 600));
+    };
+
     return (
-        <div className="max-w-5xl mx-auto px-4 py-8" dir="rtl">
+        <PullToRefresh onRefresh={handlePullRefresh}>
+            <div className="max-w-5xl mx-auto px-4 py-8" dir="rtl">
             <header className="mb-10 text-center md:text-right flex flex-col md:flex-row justify-between items-center gap-4">
                 <div>
                     <h1 className="text-4xl font-black text-slate-800 dark:text-white">أهلاً، {student.name.split(' ')[0]} 👋</h1>
@@ -338,32 +590,95 @@ export default function StudentDashboard() {
                 </div>
             </header>
 
-            {consecutiveGiftEnabled && (
-                <div className="bg-[#1e293b] border border-slate-800 shadow-xl rounded-3xl p-6 text-white mb-10 transition-colors duration-300">
-                    <h3 className="text-xl font-black mb-4 text-amber-400 flex items-center gap-2">
-                        <span>لوحة التزامك وبطولتك 🏆</span>
-                    </h3>
-                    <div className="space-y-4">
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                            <div className="flex items-center gap-3 bg-slate-800/50 p-4 rounded-2xl border border-slate-700/50">
-                                <span className="text-2xl">🔥</span>
-                                <p className="font-bold text-slate-200 text-sm">
-                                    استريك الحضور المتتالي: <span className="font-black text-orange-400 text-base px-1" dir="ltr">{student.attendanceStreak || 0}</span>
-                                </p>
-                            </div>
-                            <div className="flex items-center gap-3 bg-slate-800/50 p-4 rounded-2xl border border-slate-700/50">
-                                <span className="text-2xl">🎁</span>
-                                <p className="font-bold text-slate-200 text-sm">
-                                    الهدايا الجاهزة للاستلام: <span className="font-black text-amber-400 text-base px-1" dir="ltr">{student.pendingGifts || 0}</span>
-                                </p>
-                            </div>
+            {/* ── Top Metrics Grid (Points, Streak, Gifts, Monthly Confession) ── */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-10">
+                {/* 1. Points Card */}
+                {storeVisible !== false && (
+                    <div className="bg-white dark:bg-[#1e293b] p-5 rounded-3xl shadow-sm border border-slate-200/80 dark:border-slate-800 flex items-center justify-between group hover:border-amber-400 dark:hover:border-amber-500/40 transition-all">
+                        <div className="space-y-1">
+                            <span className="text-xs font-black text-slate-400 dark:text-slate-500 block">
+                                رصيد الصفات والنقاط
+                            </span>
+                            <span className="text-3xl font-black text-amber-500 dark:text-amber-400">
+                                {student.points || 0} <span className="text-xs font-bold text-slate-400">صفة</span>
+                            </span>
+                            <Link to="/student/store" className="text-[11px] font-black text-amber-600 dark:text-amber-400 hover:underline block">
+                                معرض الصفات ←
+                            </Link>
                         </div>
-                        <div className="bg-slate-800/30 p-4 rounded-2xl border border-slate-700/40 text-slate-355 text-sm font-semibold text-center leading-relaxed">
-                            يلا عاش يا بطل! تعالى مدارس الأحد الأسبوع الجاي علشان تكمل الـ 4 مرات و تاخد الهديه😍
+                        <div className="w-12 h-12 rounded-2xl bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0 shadow-sm group-hover:scale-105 transition-transform">
+                            <Star size={24} className="fill-amber-500" />
                         </div>
                     </div>
+                )}
+
+                {/* 2. Streak Card (مربع الاستريك الخاص به مطابق لصفحة ولي الأمر) */}
+                <div className="bg-white dark:bg-[#1e293b] p-5 rounded-3xl shadow-sm border border-slate-200/80 dark:border-slate-800 flex items-center justify-between group hover:border-orange-400 dark:hover:border-orange-500/40 transition-all">
+                    <div className="space-y-1">
+                        <span className="text-xs font-black text-slate-400 dark:text-slate-500 block">
+                            المواظبة المتتالية (استريك)
+                        </span>
+                        <span className="text-3xl font-black text-orange-500 dark:text-orange-400">
+                            🔥 {student.attendanceStreak || 0} <span className="text-xs font-bold text-slate-400">أسابيع</span>
+                        </span>
+                        <span className="text-[11px] font-bold text-slate-400 block">
+                            الاستمرار بدون انقطاع
+                        </span>
+                    </div>
+                    <div className="w-12 h-12 rounded-2xl bg-orange-100 dark:bg-orange-950/60 text-orange-600 dark:text-orange-400 flex items-center justify-center shrink-0 shadow-sm group-hover:scale-105 transition-transform">
+                        <Award size={24} />
+                    </div>
                 </div>
-            )}
+
+                {/* 3. Gifts Ready Card */}
+                {consecutiveGiftEnabled && (
+                    <div className="bg-white dark:bg-[#1e293b] p-5 rounded-3xl shadow-sm border border-slate-200/80 dark:border-slate-800 flex items-center justify-between group hover:border-emerald-400 dark:hover:border-emerald-500/40 transition-all">
+                        <div className="space-y-1">
+                            <span className="text-xs font-black text-slate-400 dark:text-slate-500 block">
+                                جوائز الاستريك الجاهزة
+                            </span>
+                            <span className="text-3xl font-black text-emerald-600 dark:text-emerald-400">
+                                🎁 {student.pendingGifts || 0} <span className="text-xs font-bold text-slate-400">هدية</span>
+                            </span>
+                            <span className="text-[11px] font-bold text-slate-400 block">
+                                {student.attendanceStreak % 4 === 0 && (student.attendanceStreak || 0) > 0 ? 'مستحقة للاستلام! 🎉' : `متبقي ${4 - ((student.attendanceStreak || 0) % 4 || 4)} أسابيع للهدية`}
+                            </span>
+                        </div>
+                        <div className="w-12 h-12 rounded-2xl bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0 shadow-sm group-hover:scale-105 transition-transform">
+                            <Gift size={24} />
+                        </div>
+                    </div>
+                )}
+
+                {/* 4. Monthly Confession Card (الاعتراف في الشهر) */}
+                {(() => {
+                    const today = new Date();
+                    const monthKey = `${String(today.getMonth() + 1).padStart(2, '0')}-${today.getFullYear()}`;
+                    const isConfessed = student?.confessions?.[monthKey]?.status === true;
+                    return (
+                        <div className="bg-white dark:bg-[#1e293b] p-5 rounded-3xl shadow-sm border border-slate-200/80 dark:border-slate-800 flex items-center justify-between group hover:border-purple-400 dark:hover:border-purple-500/40 transition-all">
+                            <div className="space-y-1">
+                                <span className="text-xs font-black text-slate-400 dark:text-slate-500 block">
+                                    الاعتراف في الشهر
+                                </span>
+                                <span className={`text-lg font-black ${isConfessed ? 'text-purple-600 dark:text-purple-400' : 'text-slate-400'}`}>
+                                    {isConfessed ? 'معترف هذا الشهر ✅' : 'لم يسجل بعد ⚪'}
+                                </span>
+                                <span className="text-[11px] font-bold text-slate-400 block truncate max-w-[140px]">
+                                    أب الاعتراف: {student.fatherOfConfession || 'غير محدد'}
+                                </span>
+                            </div>
+                            <div className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 shadow-sm group-hover:scale-105 transition-transform ${
+                                isConfessed
+                                    ? 'bg-purple-100 dark:bg-purple-950/60 text-purple-600 dark:text-purple-400'
+                                    : 'bg-slate-100 dark:bg-slate-800 text-slate-400'
+                            }`}>
+                                <BookOpen size={24} />
+                            </div>
+                        </div>
+                    );
+                })()}
+            </div>
 
             {isBirthday && (
                 <div className="bg-gradient-to-r from-amber-400 to-orange-500 p-1 rounded-3xl mb-10 shadow-xl overflow-hidden animate-in zoom-in duration-500">
@@ -379,16 +694,374 @@ export default function StudentDashboard() {
                 </div>
             )}
 
-            {storeVisible !== false && (
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-10">
-                    <div className="md:col-span-3 bg-white dark:bg-[#1e293b] p-8 rounded-3xl shadow-sm border border-slate-100 dark:border-slate-800 flex flex-col items-center justify-center text-center group hover:border-amber-200 dark:hover:border-amber-550/30 transition-all">
-                        <div className="bg-amber-100 dark:bg-amber-500/10 p-4 rounded-2xl mb-4 group-hover:scale-110 transition-transform">
-                            <Star size={40} className="text-amber-500 fill-amber-500" />
+            {/* ── Trips & Events Section (الرحلات والفعاليات) ── */}
+            {(activeStudentTrips.length > 0 || availableEventsToBook.length > 0) && (
+                <div className="mb-10 space-y-6">
+                    {/* Active Trips Card */}
+                    {activeStudentTrips.length > 0 && (
+                        <div className="space-y-4">
+                            {activeStudentTrips.map(({ registration, event, bus, squad }) => {
+                                const currentStageKey = event.currentTripStage || 'gathering';
+                                const currentIdx = TRIP_STAGES.findIndex(s => s.key === currentStageKey);
+                                const today = new Date().toISOString().split('T')[0];
+                                const isTripDay = (today >= (event.startDate || '') && today <= (event.endDate || event.startDate || '')) || event.status === 'active';
+                                const dateDisplay = event.isMultiDay && event.endDate && event.endDate !== event.startDate
+                                    ? `من ${event.startDate} إلى ${event.endDate}`
+                                    : event.startDate;
+
+                                return (
+                                    <div
+                                        key={event.id}
+                                        className="bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 rounded-3xl p-6 text-white border border-indigo-500/30 shadow-xl space-y-6 relative overflow-hidden"
+                                    >
+                                        {/* Trip Header */}
+                                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/10 pb-4">
+                                            <div className="flex items-center gap-3">
+                                                <div className="w-12 h-12 rounded-2xl bg-indigo-500/20 border border-indigo-400/30 flex items-center justify-center text-indigo-300">
+                                                    <Bus size={24} className="text-emerald-400 animate-pulse" />
+                                                </div>
+                                                <div>
+                                                    <div className="flex flex-wrap items-center gap-2">
+                                                        <h3 className="text-lg font-black tracking-tight text-white">
+                                                            {event.title}
+                                                        </h3>
+                                                        {registration.status === 'pending_parent_approval' ? (
+                                                            <span className="px-2.5 py-0.5 bg-amber-500/20 text-amber-300 border border-amber-500/40 rounded-full text-[10px] font-black animate-pulse">
+                                                                ⏳ بانتظار موافقة ولي الأمر
+                                                            </span>
+                                                        ) : registration.status === 'waitlist' ? (
+                                                            <span className="px-2.5 py-0.5 bg-amber-500/20 text-amber-300 border border-amber-500/40 rounded-full text-[10px] font-black animate-pulse">
+                                                                ⏳ في قائمة الانتظار (الدور رقم #{registration.waitlistOrder || '—'})
+                                                            </span>
+                                                        ) : (
+                                                            <span className="px-2.5 py-0.5 bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 rounded-full text-[10px] font-black animate-pulse">
+                                                                {event.status === 'active' ? 'متابعة حية للرحلة 🚀' : 'حجز مؤكد بالرحلة 🎒'}
+                                                            </span>
+                                                        )}
+                                                    </div>
+                                                    <p className="text-xs text-indigo-200 font-bold mt-0.5">
+                                                        الوجهة: {event.destination} • تاريخ الرحلة: {dateDisplay}
+                                                    </p>
+                                                </div>
+                                            </div>
+
+                                            <div className="flex items-center gap-2">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => navigate(`/student/events?eventId=${event.id}`)}
+                                                    className="px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-black flex items-center gap-1 shadow-md transition cursor-pointer"
+                                                >
+                                                    <span>عرض التفاصيل الكاملة</span>
+                                                    <ChevronLeft size={15} />
+                                                </button>
+                                            </div>
+                                        </div>
+
+                                        {/* Timeline (Active on Trip Day) */}
+                                        {isTripDay ? (
+                                            <div className="space-y-2">
+                                                <div className="flex items-center justify-between text-xs font-black text-indigo-200">
+                                                    <div className="flex items-center gap-2">
+                                                        <Radio size={16} className="text-emerald-400 animate-ping" />
+                                                        <span>خط سير الرحلة:</span>
+                                                    </div>
+                                                    <span className="text-emerald-400 font-bold text-[11px]">
+                                                        المرحلة: {TRIP_STAGES[currentIdx]?.label || 'التجمع'}
+                                                    </span>
+                                                </div>
+
+                                                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-1">
+                                                    {TRIP_STAGES.map((stage, sIdx) => {
+                                                        const isPassed = sIdx < currentIdx;
+                                                        const isCurrent = sIdx === currentIdx;
+
+                                                        return (
+                                                            <div
+                                                                key={stage.key}
+                                                                className={`p-3 rounded-2xl text-right transition-all border ${
+                                                                    isCurrent
+                                                                        ? 'bg-gradient-to-b from-blue-600 to-indigo-700 border-white/40 shadow-lg scale-102 ring-2 ring-blue-400'
+                                                                        : isPassed
+                                                                        ? 'bg-white/10 border-white/15 opacity-80'
+                                                                        : 'bg-white/5 border-white/5 opacity-40'
+                                                                }`}
+                                                            >
+                                                                <div className="flex items-center justify-between mb-1">
+                                                                    <span className="text-lg">{stage.icon}</span>
+                                                                    {isCurrent && (
+                                                                        <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
+                                                                    )}
+                                                                </div>
+                                                                <div className="text-xs font-black leading-tight">
+                                                                    {stage.label}
+                                                                </div>
+                                                                <div className="text-[10px] text-white/70 font-medium mt-0.5">
+                                                                    {isCurrent ? '📍 نحن هنا' : isPassed ? 'تمت ✅' : 'قادمة ⏳'}
+                                                                </div>
+                                                            </div>
+                                                        );
+                                                    })}
+                                                </div>
+                                            </div>
+                                        ) : (
+                                            <div className="p-4 bg-white/5 border border-white/10 rounded-2xl flex items-center gap-3">
+                                                <div className="w-10 h-10 rounded-xl bg-blue-500/20 text-blue-300 flex items-center justify-center text-lg shrink-0">
+                                                    📅
+                                                </div>
+                                                <div>
+                                                    <div className="text-xs font-black text-white">
+                                                        موعد انطلاق الرحلة: {dateDisplay}
+                                                    </div>
+                                                    <div className="text-[11px] text-indigo-200/80 font-medium">
+                                                        سيبدأ البث المباشر ومتابعة خط سير الرحلة وموقعها على الخريطة لحظة بلحظة يوم انطلاق الرحلة بإذن ربنا.
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        )}
+
+                                        {/* Live Broadcast & Maps on Trip Day */}
+                                        {isTripDay && (event.liveStatusNote || event.liveLocationUrl) && (
+                                            <div className="bg-white/10 backdrop-blur-md rounded-2xl p-4 border border-white/15 flex flex-col md:flex-row items-start md:items-center justify-between gap-3">
+                                                {event.liveStatusNote && (
+                                                    <div className="text-xs font-black text-white flex items-center gap-2">
+                                                        <MessageSquare size={16} className="text-amber-300 shrink-0" />
+                                                        <span>{event.liveStatusNote}</span>
+                                                    </div>
+                                                )}
+
+                                                {event.liveLocationUrl && (
+                                                    <a
+                                                        href={event.liveLocationUrl}
+                                                        target="_blank"
+                                                        rel="noopener noreferrer"
+                                                        className="px-4 py-2 bg-emerald-500 hover:bg-emerald-600 text-white font-black text-xs rounded-xl flex items-center gap-2 shadow-md transition"
+                                                    >
+                                                        <MapPin size={16} />
+                                                        <span>فتح موقع الباص المباشر على الخريطة 📍</span>
+                                                        <ExternalLink size={13} />
+                                                    </a>
+                                                )}
+                                            </div>
+                                        )}
+
+                                        {/* Bus Details & Squad Leaders */}
+                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
+                                            {/* Bus Details */}
+                                            <div className="bg-white/10 rounded-2xl p-4 border border-white/10 space-y-2">
+                                                <div className="flex items-center gap-2 text-xs font-black text-indigo-300">
+                                                    <Bus size={16} />
+                                                    <span>بيانات الباص:</span>
+                                                </div>
+                                                {registration.status === 'waitlist' ? (
+                                                    <div className="text-xs font-bold text-amber-300">
+                                                        ⏳ سيتم تخصيص الباص تلقائياً فور تأكيد الحجز
+                                                    </div>
+                                                ) : (
+                                                    <>
+                                                        <div className="text-sm font-black text-white">
+                                                            {bus?.name || registration.busName || 'سيتم تحديد الباص قريباً'}
+                                                        </div>
+                                                        {bus?.supervisorName && (
+                                                            <div className="flex items-center justify-between text-xs text-slate-200 pt-1">
+                                                                <span>مشرف الباص: <b>{bus.supervisorName}</b></span>
+                                                                {bus.supervisorPhone && (
+                                                                    <a
+                                                                        href={`tel:${bus.supervisorPhone}`}
+                                                                        className="px-2.5 py-1 bg-emerald-500/20 hover:bg-emerald-500/40 text-emerald-300 border border-emerald-500/40 rounded-lg font-black text-xs inline-flex items-center gap-1"
+                                                                    >
+                                                                        <PhoneCall size={12} />
+                                                                        <span>اتصال</span>
+                                                                    </a>
+                                                                )}
+                                                            </div>
+                                                        )}
+                                                    </>
+                                                )}
+                                            </div>
+
+                                            {/* Squad Mentors */}
+                                            <div className="bg-white/10 rounded-2xl p-4 border border-white/10 space-y-3">
+                                                <div className="flex items-center justify-between">
+                                                    <div className="flex items-center gap-2 text-xs font-black text-purple-300">
+                                                        <Users2 size={16} />
+                                                        <span>الخدام المشرفون عليك:</span>
+                                                    </div>
+                                                    {squad?.name && (
+                                                        <span className="text-[11px] font-black px-2 py-0.5 bg-purple-500/30 text-purple-200 rounded-lg">
+                                                            {squad.name}
+                                                        </span>
+                                                    )}
+                                                </div>
+
+                                                {(!squad?.supervisors || squad.supervisors.length === 0) ? (
+                                                    <p className="text-xs text-indigo-200/70 font-medium">
+                                                        سيتم إعلان الخدام المشرفين قريباً.
+                                                    </p>
+                                                ) : (
+                                                    <div className="space-y-2">
+                                                        {squad.supervisors.map(srv => (
+                                                            <div
+                                                                key={srv.id}
+                                                                className="p-2.5 bg-white/10 rounded-xl flex items-center justify-between gap-2"
+                                                            >
+                                                                <div className="flex items-center gap-2.5 min-w-0">
+                                                                    <div className="w-8 h-8 rounded-full bg-purple-600 text-white flex items-center justify-center text-xs font-black shrink-0 overflow-hidden">
+                                                                        {srv.photoUrl ? (
+                                                                            <img src={srv.photoUrl} alt={srv.name} className="w-full h-full object-cover" />
+                                                                        ) : (
+                                                                            (srv.name || 'خ')[0]
+                                                                        )}
+                                                                    </div>
+                                                                    <div className="min-w-0">
+                                                                        <div className="text-xs font-black text-white truncate">
+                                                                            {srv.name}
+                                                                        </div>
+                                                                        <div className="text-[10px] text-purple-200 truncate">
+                                                                            {srv.role || 'خادم مشرف'}
+                                                                        </div>
+                                                                    </div>
+                                                                </div>
+
+                                                                {srv.phone && (
+                                                                    <a
+                                                                        href={`tel:${srv.phone}`}
+                                                                        className="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-white rounded-xl text-xs font-black flex items-center gap-1 shadow-md transition"
+                                                                        title={`اتصال بـ ${srv.name}`}
+                                                                    >
+                                                                        <PhoneCall size={13} />
+                                                                        <span>اتصال</span>
+                                                                    </a>
+                                                                )}
+                                                            </div>
+                                                        ))}
+                                                    </div>
+                                                )}
+                                            </div>
+                                        </div>
+                                    </div>
+                                );
+                            })}
                         </div>
-                        <h3 className="text-slate-450 dark:text-slate-400 font-black text-sm uppercase tracking-widest mb-1">الرصيد الكلي</h3>
-                        <p className="text-5xl font-black text-amber-500 dark:text-amber-400 tracking-tighter">{student.points || 0}</p>
-                        <Link to="/student/store" className="mt-4 text-amber-600 dark:text-amber-450 font-black text-xs hover:underline">انتقل لمعرض الصفات ←</Link>
-                    </div>
+                    )}
+
+                    {/* Available Trips to Book */}
+                    {availableEventsToBook.length > 0 && (
+                        <div className="space-y-4">
+                            <div className="flex items-center justify-between">
+                                <div className="flex items-center gap-2">
+                                    <span className="text-xl">🎒</span>
+                                    <h3 className="text-lg font-black text-slate-800 dark:text-white">
+                                        الرحلات والفعاليات المتاحة للحجز ({availableEventsToBook.length})
+                                    </h3>
+                                </div>
+                                <span className="text-xs font-bold text-slate-400">
+                                    اشترك الآن بنقاطك أو نقداً 🚌
+                                </span>
+                            </div>
+
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                {availableEventsToBook.map((ev) => {
+                                    const confirmedCount = allRegistrations.filter(r => r.eventId === ev.id && r.status !== 'waitlist').length;
+                                    const isFull = confirmedCount >= (ev.capacity || 100);
+                                    const remainingSeats = Math.max((ev.capacity || 100) - confirmedCount, 0);
+
+                                    return (
+                                        <div
+                                            key={ev.id}
+                                            className="bg-white dark:bg-[#1e293b] rounded-3xl border border-slate-100 dark:border-slate-800 p-5 shadow-sm space-y-4 hover:shadow-md transition-all flex flex-col justify-between"
+                                        >
+                                            <div className="space-y-3">
+                                                {ev.posterUrl && (
+                                                    <div className="w-full h-40 rounded-2xl overflow-hidden bg-slate-100 dark:bg-slate-800 shadow-inner">
+                                                        <img src={ev.posterUrl} alt={ev.title} className="w-full h-full object-cover" />
+                                                    </div>
+                                                )}
+
+                                                <div className="flex items-start justify-between gap-2">
+                                                    <div>
+                                                        <h4 className="text-base font-black text-slate-900 dark:text-white">
+                                                            {ev.title}
+                                                        </h4>
+                                                        <p className="text-xs font-bold text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-1.5">
+                                                            <span className="flex items-center gap-1">
+                                                                <MapPin size={13} className="text-red-500" />
+                                                                {ev.destination || 'وجهة الرحلة'}
+                                                            </span>
+                                                            <span>•</span>
+                                                            <span className="flex items-center gap-1">
+                                                                <Calendar size={13} className="text-blue-500" />
+                                                                {ev.startDate}
+                                                            </span>
+                                                        </p>
+                                                    </div>
+
+                                                    <div className="flex flex-col items-end gap-1 shrink-0">
+                                                        <span className="px-2.5 py-1 bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 border border-blue-200 dark:border-blue-800 rounded-xl text-xs font-black">
+                                                            {ev.priceCash} ج
+                                                        </span>
+                                                        {ev.allowPointsPayment && (
+                                                            <span className="px-2 py-0.5 bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400 border border-amber-200 dark:border-amber-800 rounded-lg text-[10px] font-black">
+                                                                🌟 {ev.pricePoints} نقطة
+                                                            </span>
+                                                        )}
+                                                    </div>
+                                                </div>
+
+                                                <div className="grid grid-cols-2 gap-2 text-xs text-slate-600 dark:text-slate-300 font-bold bg-slate-50 dark:bg-[#0f172a] p-3 rounded-2xl">
+                                                    <div>
+                                                        <span className="text-[10px] text-slate-400 block">التجمع والتحرك:</span>
+                                                        <span>{ev.gatheringTime} - {ev.departureTime}</span>
+                                                    </div>
+                                                    <div>
+                                                        <span className="text-[10px] text-slate-400 block">المكان:</span>
+                                                        <span className="truncate block">{ev.gatheringLocation}</span>
+                                                    </div>
+                                                </div>
+
+                                                {ev.description && (
+                                                    <p className="text-xs text-slate-500 dark:text-slate-400 font-medium line-clamp-2">
+                                                        {ev.description}
+                                                    </p>
+                                                )}
+                                            </div>
+
+                                            <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
+                                                <div>
+                                                    {isFull ? (
+                                                        <span className="text-xs font-black text-amber-600 dark:text-amber-400">
+                                                            ⚠️ اكتملت المقاعد ({confirmedCount}/{ev.capacity})
+                                                        </span>
+                                                    ) : (
+                                                        <span className="text-xs font-bold text-emerald-600 dark:text-emerald-400">
+                                                            متبقي {remainingSeats} مقعد
+                                                        </span>
+                                                    )}
+                                                </div>
+
+                                                {ev.bookingMode === 'offline_only' ? (
+                                                    <div className="text-right">
+                                                        <span className="px-3 py-2 bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 rounded-xl text-xs font-black inline-flex items-center gap-1.5 border border-purple-200 dark:border-purple-800">
+                                                            <Users size={14} />
+                                                            <span>الحجز مع خادم الفصل 👤</span>
+                                                        </span>
+                                                    </div>
+                                                ) : (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => navigate(`/student/events?eventId=${ev.id}`)}
+                                                        className="px-5 py-2.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white rounded-xl text-xs font-black shadow-md flex items-center gap-1.5 transition cursor-pointer"
+                                                    >
+                                                        <span>استعراض وحجز الرحلة 🎒</span>
+                                                        <ChevronLeft size={15} />
+                                                    </button>
+                                                )}
+                                            </div>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        </div>
+                    )}
                 </div>
             )}
 
@@ -733,6 +1406,161 @@ export default function StudentDashboard() {
                     </div>
                 </div>
             )}
-        </div>
+
+            {/* ── BOOKING MODAL FOR STUDENT ── */}
+            {isBookingModalOpen && selectedEventToBook && (
+                <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+                    <div className="bg-white dark:bg-[#1e293b] rounded-3xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 dark:border-slate-800 space-y-5 animate-in zoom-in duration-200">
+                        {/* Header */}
+                        <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
+                            <div>
+                                <span className="text-[10px] font-black text-amber-600 dark:text-amber-400 uppercase tracking-widest block flex items-center gap-1">
+                                    <span>📩</span> طلب اشتراك في رحلة (موافقة ولي الأمر)
+                                </span>
+                                <h3 className="text-lg font-black text-slate-900 dark:text-white">
+                                    {selectedEventToBook.title}
+                                </h3>
+                            </div>
+                            <button
+                                onClick={() => setIsBookingModalOpen(false)}
+                                className="p-2 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-full transition cursor-pointer"
+                            >
+                                <X size={18} />
+                            </button>
+                        </div>
+
+                        <form onSubmit={handleConfirmBooking} className="space-y-4">
+                            {/* Notice Banner */}
+                            <div className="p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700/60 rounded-2xl text-xs text-amber-900 dark:text-amber-200">
+                                💡 <b>تنبيه:</b> سيتم إرسال طلب اشتراكك إلى ولي أمرك في حسابه للموافقة عليه واختيار طريقة السداد المناسبة واعتماد الحجز.
+                            </div>
+
+                            {/* Student Info Card */}
+                            <div className="p-3.5 bg-slate-50 dark:bg-[#0f172a] rounded-2xl border border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
+                                <div>
+                                    <span className="text-slate-400 font-bold block">المشترك:</span>
+                                    <span className="font-extrabold text-slate-900 dark:text-white">{student?.name}</span>
+                                </div>
+                                <div className="text-left">
+                                    <span className="text-slate-400 font-bold block">المرحلة / الفصل:</span>
+                                    <span className="font-bold text-slate-700 dark:text-slate-200">{student?.assignedClass || student?.schoolGrade}</span>
+                                </div>
+                            </div>
+
+                            {/* Payment Options */}
+                            <div className="space-y-2">
+                                <label className="block text-xs font-black text-slate-700 dark:text-slate-300">
+                                    طريقة السداد المقترحة
+                                </label>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                    <button
+                                        type="button"
+                                        onClick={() => setBookingForm(prev => ({ ...prev, paymentType: 'cash' }))}
+                                        className={`p-3 rounded-2xl border text-right transition cursor-pointer flex items-center gap-2.5 ${
+                                            bookingForm.paymentType === 'cash'
+                                                ? 'bg-blue-50 dark:bg-blue-950/50 border-blue-500 text-blue-950 dark:text-blue-200 shadow-sm ring-1 ring-blue-500'
+                                                : 'bg-white dark:bg-[#0f172a] border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                                        }`}
+                                    >
+                                        <div className="w-8 h-8 rounded-xl bg-emerald-500/10 text-emerald-600 flex items-center justify-center font-black">
+                                            💵
+                                        </div>
+                                        <div>
+                                            <div className="text-xs font-black">سداد نقدي (كاش)</div>
+                                            <div className="text-[11px] text-slate-400 font-bold">{selectedEventToBook.priceCash} جنيه</div>
+                                        </div>
+                                    </button>
+
+                                    {selectedEventToBook.allowPointsPayment && (
+                                        <button
+                                            type="button"
+                                            disabled={(student?.points || 0) < Number(selectedEventToBook.pricePoints)}
+                                            onClick={() => setBookingForm(prev => ({ ...prev, paymentType: 'points' }))}
+                                            className={`p-3 rounded-2xl border text-right transition cursor-pointer flex items-center gap-2.5 disabled:opacity-50 disabled:cursor-not-allowed ${
+                                                bookingForm.paymentType === 'points'
+                                                    ? 'bg-amber-50 dark:bg-amber-950/50 border-amber-500 text-amber-950 dark:text-amber-200 shadow-sm ring-1 ring-amber-500'
+                                                    : 'bg-white dark:bg-[#0f172a] border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                                            }`}
+                                        >
+                                            <div className="w-8 h-8 rounded-xl bg-amber-500/10 text-amber-600 flex items-center justify-center font-black">
+                                                🌟
+                                            </div>
+                                            <div>
+                                                <div className="text-xs font-black">استبدال بالنقاط</div>
+                                                <div className="text-[11px] text-slate-400 font-bold">
+                                                    {selectedEventToBook.pricePoints} نقطة (رصيدك: {student?.points || 0})
+                                                </div>
+                                            </div>
+                                        </button>
+                                    )}
+                                </div>
+                            </div>
+
+                            {/* Emergency Phone */}
+                            <div>
+                                <label className="block text-xs font-black text-slate-700 dark:text-slate-300 mb-1">
+                                    رقم هاتف ولي الأمر للطوارئ والتواصل *
+                                </label>
+                                <input
+                                    type="tel"
+                                    required
+                                    value={bookingForm.emergencyPhone}
+                                    onChange={(e) => setBookingForm(prev => ({ ...prev, emergencyPhone: e.target.value }))}
+                                    placeholder="012XXXXXXXX"
+                                    className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-[#0f172a] border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-800 dark:text-slate-100 focus:outline-none"
+                                    dir="ltr"
+                                />
+                            </div>
+
+                            {/* Special Notes */}
+                            <div>
+                                <label className="block text-xs font-black text-slate-700 dark:text-slate-300 mb-1">
+                                    ملاحظات خاصة لخدام الرحلة (علاج، حساسية طعام...)
+                                </label>
+                                <textarea
+                                    rows="2"
+                                    value={bookingForm.notes}
+                                    onChange={(e) => setBookingForm(prev => ({ ...prev, notes: e.target.value }))}
+                                    placeholder="اكتب أي ملاحظة هامة لسلامتك..."
+                                    className="w-full px-3.5 py-2 bg-slate-50 dark:bg-[#0f172a] border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-medium text-slate-800 dark:text-slate-100 focus:outline-none"
+                                />
+                            </div>
+
+                            {/* Consent Checkbox */}
+                            <label className="flex items-start gap-2.5 p-3 bg-blue-50/70 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/80 rounded-2xl cursor-pointer">
+                                <input
+                                    type="checkbox"
+                                    checked={bookingForm.parentConsent}
+                                    onChange={(e) => setBookingForm(prev => ({ ...prev, parentConsent: e.target.checked }))}
+                                    className="w-4 h-4 text-blue-600 rounded mt-0.5"
+                                />
+                                <span className="text-xs font-bold text-slate-700 dark:text-slate-200 leading-snug">
+                                    أقر بموافقة ولي أمري على الاشتراك بالرحلة والالتزام الكامل بتعليمات ومواعيد الخدمة.
+                                </span>
+                            </label>
+
+                            {/* Submit & Cancel Buttons */}
+                            <div className="flex items-center justify-end gap-2.5 pt-2">
+                                <button
+                                    type="button"
+                                    onClick={() => setIsBookingModalOpen(false)}
+                                    className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-xs font-bold rounded-xl transition cursor-pointer"
+                                >
+                                    إلغاء
+                                </button>
+                                <button
+                                    type="submit"
+                                    disabled={bookingSubmitting}
+                                    className="px-5 py-2.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white text-xs font-black rounded-xl shadow-lg transition cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
+                                >
+                                    {bookingSubmitting ? 'جاري الإرسال...' : 'إرسال طلب اشتراك لولي الأمر 📩'}
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            )}
+            </div>
+        </PullToRefresh>
     );
 }

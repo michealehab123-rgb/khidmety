@@ -118,37 +118,69 @@ export default function NotificationSettings({ quickSendOnly = false }) {
       .trim();
   };
 
-  const myStage = useMemo(() => {
-    if (!servant) return '';
+  const myStages = useMemo(() => {
+    if (isGeneralAdmin) return Object.keys(STAGE_CLASSES);
+    if (!servant) return [];
+    if (Array.isArray(servant.assignedStages) && servant.assignedStages.length > 0) {
+      const stages = servant.assignedStages.filter(st => Object.keys(STAGE_CLASSES).includes(st));
+      if (stages.length > 0) return stages;
+    }
     const rawStage = servant.assignedStage || servant.grade || '';
-    if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) return 'ابتدائي';
-    if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) return 'اعدادي';
-    if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) return 'ثانوي';
+    const stages = [];
+    if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) stages.push('ابتدائي');
+    if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) stages.push('اعدادي');
+    if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) stages.push('ثانوي');
     
-    const myClassesNorm = (authorizedClasses || []).map(c => normalizeArabic(c));
-    for (const [stg, clses] of Object.entries(STAGE_CLASSES)) {
-      const stageNorm = clses.map(c => normalizeArabic(c));
-      if (myClassesNorm.some(c => stageNorm.includes(c))) {
-        return stg;
+    const allClasses = [
+      ...(Array.isArray(servant.managedClasses) ? servant.managedClasses : []),
+      ...(Array.isArray(servant.myClasses) ? servant.myClasses : []),
+      servant.assignedClass,
+      servant.assignment,
+      ...(authorizedClasses || [])
+    ].filter(Boolean);
+    
+    if (stages.length === 0 && allClasses.length > 0) {
+      const myClassesNorm = allClasses.map(c => normalizeArabic(c));
+      for (const [stg, clses] of Object.entries(STAGE_CLASSES)) {
+        const stageNorm = clses.map(c => normalizeArabic(c));
+        if (myClassesNorm.some(c => stageNorm.includes(c))) {
+          stages.push(stg);
+        }
       }
     }
-    return '';
-  }, [servant, authorizedClasses]);
+    return stages.length > 0 ? stages : Object.keys(STAGE_CLASSES);
+  }, [servant, authorizedClasses, isGeneralAdmin]);
 
   const myClasses = useMemo(() => {
     if (isGeneralAdmin) return Object.values(STAGE_CLASSES).flat();
-    return authorizedClasses || [];
-  }, [isGeneralAdmin, authorizedClasses]);
+    if (!servant) return [];
+    if (isStageServant) {
+      const managed = Array.isArray(servant.managedClasses) && servant.managedClasses.length > 0
+        ? servant.managedClasses
+        : [];
+      if (managed.length > 0) return managed;
+      return myStages.flatMap(st => STAGE_CLASSES[st] || []);
+    }
+    const myClassesList = authorizedClasses && authorizedClasses.length > 0
+      ? authorizedClasses
+      : (servant.myClasses && servant.myClasses.length > 0
+        ? servant.myClasses
+        : (servant.assignedClass || servant.assignment ? [servant.assignedClass || servant.assignment] : []));
+    if (myClassesList.length > 0) return myClassesList;
+    return myStages.flatMap(st => STAGE_CLASSES[st] || []);
+  }, [isGeneralAdmin, isStageServant, myStages, authorizedClasses, servant]);
+
+  const myStage = myStages[0] || '';
 
   // Sync state with logged-in user context
   useEffect(() => {
     if (!isGeneralAdmin) {
-      if (myStage) {
-        setGaStudentStages([myStage]);
+      if (myStages.length > 0) {
+        setGaStudentStages(myStages);
         setGaStudentClasses(myClasses);
       }
     }
-  }, [myStage, myClasses, isGeneralAdmin]);
+  }, [myStages, myClasses, isGeneralAdmin]);
 
   // Toast trigger helper
   const showToast = (message, type = 'success') => {
@@ -179,7 +211,6 @@ export default function NotificationSettings({ quickSendOnly = false }) {
     const fetchRecipients = async () => {
       setLoadingRecipients(true);
       try {
-        // Fetch BOTH servants and students in parallel for everyone
         const [servantsSnap, studentsSnap] = await Promise.all([
           getDocs(collection(db, 'servants')),
           getDocs(collection(db, 'students'))
@@ -190,31 +221,36 @@ export default function NotificationSettings({ quickSendOnly = false }) {
           .map(d => ({
             id: d.id,
             name: typeof d.data().name === 'object' ? d.data().name.name : d.data().name || '',
-            role: d.data().role || '',
+            phone: d.data().phone || '',
+            role: d.data().role || 'خادم',
+            assignedStage: d.data().assignedStage || d.data().grade || '',
+            assignedClass: d.data().assignedClass || d.data().assignment || '',
             myClasses: d.data().myClasses || (d.data().assignedClass ? [d.data().assignedClass] : []),
             managedClasses: d.data().managedClasses || [],
-            assignedStage: d.data().assignedStage || d.data().grade || '',
             fcmToken: d.data().fcmToken || '',
-            fcmTokens: d.data().fcmTokens || []
+            fcmTokens: d.data().fcmTokens || [],
+            isServant: true
           }));
 
         const students = studentsSnap.docs.map(d => ({
           id: d.id,
-          name: d.data().name || '',
-          assignedClass: d.data().assignedClass || '',
+          name: typeof d.data().name === 'object' ? d.data().name.name : d.data().name || '',
+          phone: d.data().phone || '',
           schoolGrade: d.data().schoolGrade || '',
+          assignedClass: d.data().assignedClass || d.data().schoolGrade || '',
           stage: d.data().stage || '',
           attendance: d.data().attendance || [],
           liturgyAttendance: d.data().liturgyAttendance || [],
           fcmToken: d.data().fcmToken || '',
-          fcmTokens: d.data().fcmTokens || []
+          fcmTokens: d.data().fcmTokens || [],
+          isStudent: true
         }));
 
         setAllDbServants(servants);
         setAllDbStudents(students);
-      } catch (error) {
-        console.error("Error fetching recipients:", error);
-        showToast('حدث خطأ أثناء تحميل قائمة المستلمين', 'error');
+      } catch (err) {
+        console.error("Error fetching recipients list:", err);
+        showToast("تعذر جلب بيانات المستلمين", "error");
       } finally {
         setLoadingRecipients(false);
       }
@@ -229,7 +265,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
 
     // Let's determine authorized boundaries
     const myClassesNorm = myClasses.map(c => normalizeArabic(c));
-    const stageClassesNorm = myStage ? (STAGE_CLASSES[myStage] || []).map(c => normalizeArabic(c)) : [];
+    const stageClassesNorm = myStages.flatMap(st => STAGE_CLASSES[st] || []).map(c => normalizeArabic(c));
 
     // 1. Servant Target
     if (gaTargetType === 'servants' || gaTargetType === 'both') {
@@ -368,7 +404,10 @@ export default function NotificationSettings({ quickSendOnly = false }) {
       if (isStageServant && servant) {
         // Stage admin sees alerts they created or those created by servants in their stage
         if (alert.createdBy === servant.id) return true;
-        if (alert.creatorStage && alert.creatorStage === servant.stage) return true;
+        if (alert.creatorStage && myStages.includes(alert.creatorStage)) return true;
+        const alertClassesNorm = (alert.studentClasses || []).map(c => normalizeArabic(c));
+        const myClassesNorm = myClasses.map(c => normalizeArabic(c));
+        if (alertClassesNorm.some(c => myClassesNorm.includes(c))) return true;
         return false;
       }
       
@@ -462,8 +501,8 @@ export default function NotificationSettings({ quickSendOnly = false }) {
     setGaServantClass('');
     setGaStudentFilter('all');
     if (!isGeneralAdmin) {
-      if (myStage) {
-        setGaStudentStages([myStage]);
+      if (myStages.length > 0) {
+        setGaStudentStages(myStages);
         setGaStudentClasses(myClasses);
       }
     } else {
@@ -1032,7 +1071,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                                 <span className="block text-xs text-slate-450 font-bold mb-1.5">اختر المراحل المستهدفة:</span>
                                 <div className="flex flex-wrap gap-3">
                                   {['ابتدائي', 'اعدادي', 'ثانوي'].map(stg => {
-                                    const isDisabled = !isGeneralAdmin && stg !== myStage;
+                                    const isDisabled = !isGeneralAdmin && !myStages.includes(stg);
                                     const isChecked = gaStudentStages.includes(stg);
                                     
                                     if (isDisabled && !isGeneralAdmin) return null;
@@ -1510,25 +1549,29 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                         )}
 
                         {isStageServant && (
-                          <div>
-                            <p className="text-xs text-slate-400 mb-1">رسالة التهنئة الخاصة بخدام مرحلة {myStage} تحت مسؤوليتك.</p>
-                            <textarea
-                              rows={3}
-                              className="w-full p-4 bg-white dark:bg-[#0f172a] text-slate-800 dark:text-white border border-slate-200 dark:border-slate-800 focus:ring-2 focus:ring-[#271e48] rounded-xl text-base font-medium resize-none leading-relaxed"
-                              value={settings.stageBirthdayServantMessages?.[myStage] || ''}
-                              onChange={(e) => {
-                                const stageMsg = e.target.value;
-                                setSettings(prev => ({
-                                  ...prev,
-                                  stageBirthdayServantMessages: {
-                                    ...prev.stageBirthdayServantMessages,
-                                    [myStage]: stageMsg
-                                  }
-                                }));
-                              }}
-                              disabled={!settings.birthdayEnabled}
-                              placeholder="اكتب هنا لتهنئة خدام هذه المرحلة تلقائياً، أو اتركها فارغة لاستخدام الرسالة العامة الافتراضية..."
-                            />
+                          <div className="space-y-4">
+                            {myStages.map(stg => (
+                              <div key={stg}>
+                                <p className="text-xs text-slate-400 mb-1">رسالة التهنئة الخاصة بخدام مرحلة {stg} تحت مسؤوليتك.</p>
+                                <textarea
+                                  rows={3}
+                                  className="w-full p-4 bg-white dark:bg-[#0f172a] text-slate-800 dark:text-white border border-slate-200 dark:border-slate-800 focus:ring-2 focus:ring-[#271e48] rounded-xl text-base font-medium resize-none leading-relaxed"
+                                  value={settings.stageBirthdayServantMessages?.[stg] || ''}
+                                  onChange={(e) => {
+                                    const stageMsg = e.target.value;
+                                    setSettings(prev => ({
+                                      ...prev,
+                                      stageBirthdayServantMessages: {
+                                        ...prev.stageBirthdayServantMessages,
+                                        [stg]: stageMsg
+                                      }
+                                    }));
+                                  }}
+                                  disabled={!settings.birthdayEnabled}
+                                  placeholder="اكتب هنا لتهنئة خدام هذه المرحلة تلقائياً، أو اتركها فارغة لاستخدام الرسالة العامة الافتراضية..."
+                                />
+                              </div>
+                            ))}
                           </div>
                         )}
                       </div>
@@ -1775,7 +1818,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                               <span className="block text-xs text-white font-bold mb-1.5">اختر المراحل المستهدفة:</span>
                               <div className="flex flex-wrap gap-3">
                                 {['ابتدائي', 'اعدادي', 'ثانوي'].map(stg => {
-                                  const isDisabled = !isGeneralAdmin && stg !== myStage;
+                                  const isDisabled = !isGeneralAdmin && !myStages.includes(stg);
                                   const isChecked = gaStudentStages.includes(stg);
                                   
                                   if (isDisabled && !isGeneralAdmin) return null;

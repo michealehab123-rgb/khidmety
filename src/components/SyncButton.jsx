@@ -66,24 +66,24 @@ export default function SyncButton() {
     const getTooltipText = () => {
         if (!isOnline) {
             return queueState.count > 0 
-                ? `أنت غير متصل - في انتظار رفع ${queueState.count} صورة عند توفر الاتصال`
-                : 'أنت غير متصل - سيتم الحفظ تلقائياً عند الاتصال';
+                ? `أنت غير متصل - في انتظار رفع ومزامنة (${queueState.count}) عملية/صورة عند توفر الاتصال`
+                : 'أنت غير متصل - سيتم الحفظ تلقائياً عند عودة الاتصال';
         }
         if (isSyncing) {
             return queueState.count > 0
-                ? `جاري رفع ومزامنة ${queueState.count} صورة مع السيرفر...`
+                ? `جاري مزامنة (${queueState.count}) عملية وصورة مع السيرفر...`
                 : 'جاري مزامنة البيانات مع السيرفر...';
         }
         if (syncStatus === 'success') {
-            return 'تمت مزامنة جميع البيانات والصور بنجاح! ✅';
+            return 'تمت مزامنة جميع البيانات والافتقاد والصور بنجاح! ✅';
         }
         if (syncStatus === 'error') {
             return 'فشلت المزامنة أو انتهت المهلة. حاول مجدداً';
         }
         if (queueState.count > 0) {
-            return `يوجد ${queueState.count} صورة بانتظار الرفع (اضغط للمزامنة)`;
+            return `يوجد (${queueState.count}) عملية/صورة بانتظار المزامنة (اضغط للرفع)`;
         }
-        return 'تحقق من مزامنة البيانات والصور مع السيرفر';
+        return 'مزامنة البيانات والحضور والافتقاد والصور مع السيرفر';
     };
 
     return (

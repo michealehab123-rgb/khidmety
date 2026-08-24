@@ -117,12 +117,28 @@ function filterStudentsForServant(list, servantData) {
     if (!servantData) return list;
     const roleNorm = servantData.role ? normalizeArabic(servantData.role) : '';
     if (roleNorm.includes('مرحله')) {
-        const managed = servantData.managedClasses || [];
+        const managed = Array.isArray(servantData.managedClasses) && servantData.managedClasses.length > 0
+            ? servantData.managedClasses
+            : [];
         if (managed.length > 0) {
             return list.filter(s => managed.includes(s.assignedClass));
         }
-        const stage = servantData.assignedStage || servantData.grade || '';
-        return list.filter(s => s.schoolGrade === stage);
+        
+        let servantStages = [];
+        if (Array.isArray(servantData.assignedStages) && servantData.assignedStages.length > 0) {
+            servantStages = servantData.assignedStages;
+        } else {
+            const rawStage = servantData.assignedStage || servantData.grade || '';
+            if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) servantStages.push('ابتدائي');
+            if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) servantStages.push('اعدادي');
+            if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) servantStages.push('ثانوي');
+        }
+        
+        if (servantStages.length > 0) {
+            const allAllowedClasses = servantStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+            return list.filter(s => servantStages.includes(s.schoolGrade) || allAllowedClasses.includes(s.assignedClass));
+        }
+        return list;
     }
     
     // Class Servant multi-class support
@@ -212,53 +228,66 @@ export default function ServantProfile() {
         return () => unsub();
     }, []);
 
-    const myClassesList = useMemo(() => {
+    const allowedStages = useMemo(() => {
+        if (!servant) return [];
+        if (Array.isArray(servant.assignedStages) && servant.assignedStages.length > 0) {
+            const stages = servant.assignedStages.filter(st => Object.keys(STAGE_CLASS_MAP).includes(st));
+            if (stages.length > 0) return stages;
+        }
+        const rawStage = servant.assignedStage || servant.grade || '';
+        const stages = [];
+        if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) stages.push('ابتدائي');
+        if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) stages.push('اعدادي');
+        if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) stages.push('ثانوي');
+        
+        const allClasses = [
+            ...(Array.isArray(servant.managedClasses) ? servant.managedClasses : []),
+            ...(Array.isArray(servant.myClasses) ? servant.myClasses : []),
+            servant.assignedClass,
+            servant.assignment
+        ].filter(Boolean);
+        
+        if (stages.length === 0 && allClasses.length > 0) {
+            Object.entries(STAGE_CLASS_MAP).forEach(([st, clses]) => {
+                if (clses.some(c => allClasses.includes(c))) stages.push(st);
+            });
+        }
+        
+        return stages.length > 0 ? stages : Object.keys(STAGE_CLASS_MAP);
+    }, [servant]);
+
+    const myStage = allowedStages[0] || '';
+
+    const allAuthorizedClasses = useMemo(() => {
         if (!servant) return [];
         const roleNorm = servant.role ? normalizeArabic(servant.role) : '';
         if (roleNorm.includes('مرحله')) {
-            // Restrict stage admin selection strictly to their managed classes
-            const managed = Array.isArray(servant.managedClasses) ? servant.managedClasses : [];
+            const managed = Array.isArray(servant.managedClasses) && servant.managedClasses.length > 0 
+                ? servant.managedClasses 
+                : [];
             if (managed.length > 0) return managed;
-            
-            // Fallback for stage servant if managedClasses is empty
-            const rawStage = servant.assignedStage || servant.grade || '';
-            let tempStage = '';
-            if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) {
-                tempStage = 'ابتدائي';
-            } else if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) {
-                tempStage = 'اعدادي';
-            } else if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) {
-                tempStage = 'ثانوي';
-            }
-            return STAGE_CLASS_MAP[tempStage] || [];
+            return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
         }
         
-        // Class servant support for myClasses
-        return servant.myClasses && servant.myClasses.length > 0
+        const myClasses = servant.myClasses && servant.myClasses.length > 0
             ? servant.myClasses
             : (servant.assignedClass || servant.assignment ? [servant.assignedClass || servant.assignment] : []);
-    }, [servant]);
+        if (myClasses.length > 0) return myClasses;
+        return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+    }, [servant, allowedStages]);
 
-    const myStage = useMemo(() => {
-        if (!servant) return 'الكل';
-        const rawStage = servant.assignedStage || servant.grade || '';
-        if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) {
-            return 'ابتدائي';
-        } else if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) {
-            return 'اعدادي';
-        } else if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) {
-            return 'ثانوي';
-        }
-        return 'الكل';
-    }, [servant]);
+    const myClassesList = allAuthorizedClasses;
 
-    const streakAvailableClasses = useMemo(() => {
-        if (selectedStage === 'الكل') {
-            return myClassesList;
+    const stageClassesForDropdown = useMemo(() => {
+        if (!selectedStage || selectedStage === 'الكل') {
+            return allAuthorizedClasses;
         }
-        const stageClasses = STAGE_CLASS_MAP[selectedStage] || [];
-        return myClassesList.filter(cls => stageClasses.includes(cls));
-    }, [selectedStage, myClassesList]);
+        const stageCls = STAGE_CLASS_MAP[selectedStage] || [];
+        const filtered = allAuthorizedClasses.filter(c => stageCls.includes(c));
+        return filtered.length > 0 ? filtered : stageCls;
+    }, [selectedStage, allAuthorizedClasses]);
+
+    const streakAvailableClasses = stageClassesForDropdown;
 
     // Initialize/Sync filters based on servant role and stage on load
     useEffect(() => {
@@ -266,25 +295,32 @@ export default function ServantProfile() {
             const storedStage = localStorage.getItem('selectedStageFilter');
             const storedClass = localStorage.getItem('selectedClassFilter');
 
-            setSelectedStage(storedStage || myStage || '');
+            const stageToUse = (storedStage && allowedStages.includes(storedStage))
+                ? storedStage
+                : (allowedStages.length === 1 ? allowedStages[0] : (storedStage || allowedStages[0] || ''));
 
-            if (myClassesList.includes(storedClass)) {
+            setSelectedStage(stageToUse);
+
+            const stageCls = stageToUse ? (STAGE_CLASS_MAP[stageToUse] || []) : allAuthorizedClasses;
+            const validClasses = allAuthorizedClasses.filter(c => !stageToUse || stageCls.includes(c));
+
+            if (storedClass && validClasses.includes(storedClass)) {
                 setSelectedClass(storedClass);
-            } else if (myClassesList.length === 1) {
-                setSelectedClass(myClassesList[0]);
-                localStorage.setItem('selectedClassFilter', myClassesList[0]);
+            } else if (validClasses.length === 1) {
+                setSelectedClass(validClasses[0]);
+                localStorage.setItem('selectedClassFilter', validClasses[0]);
             } else {
                 setSelectedClass('');
             }
         }
-    }, [servant, myStage, myClassesList]);
+    }, [servant, allowedStages, allAuthorizedClasses]);
 
     const handleStageFilterChange = (newStage) => {
         setSelectedStage(newStage);
         localStorage.setItem('selectedStageFilter', newStage);
-        if (newStage === 'الكل') return;
+        if (!newStage || newStage === 'الكل') return;
         const stageClasses = STAGE_CLASS_MAP[newStage] || [];
-        if (!stageClasses.includes(selectedClass)) {
+        if (selectedClass && !stageClasses.includes(selectedClass)) {
             setSelectedClass('');
             localStorage.removeItem('selectedClassFilter');
         }
@@ -325,9 +361,18 @@ export default function ServantProfile() {
     };
 
     const calculateStats = () => {
-        const classFilteredStudents = selectedClass
-            ? students.filter(s => s.assignedClass === selectedClass)
-            : students;
+        let classFilteredStudents = students;
+
+        if (selectedStage && selectedStage !== 'الكل') {
+            const stageClasses = STAGE_CLASS_MAP[selectedStage] || [];
+            classFilteredStudents = classFilteredStudents.filter(s => 
+                s.schoolGrade === selectedStage || stageClasses.includes(s.assignedClass)
+            );
+        }
+
+        if (selectedClass) {
+            classFilteredStudents = classFilteredStudents.filter(s => s.assignedClass === selectedClass);
+        }
 
         if (!classFilteredStudents || classFilteredStudents.length === 0) return { total: 0, attended: 0, attendedLiturgy: 0, totalStudentsForAttendance: 0, visitedRatio: 0, visitedCount: 0, homeRate: 0, phoneRate: 100 };
         const lastFriday = getLastFridayStr();
@@ -491,12 +536,15 @@ export default function ServantProfile() {
                                 value={selectedStage}
                                 onChange={(e) => {
                                     const val = e.target.value;
-                                    setSelectedStage(val);
-                                    localStorage.setItem('selectedStageFilter', val);
+                                    handleStageFilterChange(val);
                                 }}
-                                className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-805 text-slate-805 dark:text-white rounded-xl p-2.5 text-sm focus:ring-2 focus:ring-blue-500 cursor-pointer outline-none font-bold shadow-sm"
+                                disabled={allowedStages.length <= 1}
+                                className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-white rounded-xl p-2.5 text-sm focus:ring-2 focus:ring-blue-500 cursor-pointer outline-none font-bold shadow-sm disabled:opacity-75 disabled:cursor-not-allowed"
                             >
-                                <option value={myStage}>{myStage}</option>
+                                {allowedStages.length > 1 && <option value="">كل المراحل</option>}
+                                {allowedStages.map(stg => (
+                                    <option key={stg} value={stg}>{stg}</option>
+                                ))}
                             </select>
                             <select
                                 value={selectedClass}
@@ -505,11 +553,11 @@ export default function ServantProfile() {
                                     setSelectedClass(val);
                                     localStorage.setItem('selectedClassFilter', val);
                                 }}
-                                className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-805 text-slate-805 dark:text-white rounded-xl p-2.5 text-sm focus:ring-2 focus:ring-blue-500 cursor-pointer outline-none font-bold shadow-sm"
-                                disabled={myClassesList.length <= 1}
+                                className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-white rounded-xl p-2.5 text-sm focus:ring-2 focus:ring-blue-500 cursor-pointer outline-none font-bold shadow-sm disabled:opacity-75 disabled:cursor-not-allowed"
+                                disabled={stageClassesForDropdown.length <= 1}
                             >
-                                {myClassesList.length > 1 && <option value="">كل الفصول</option>}
-                                {myClassesList.map(cls => (
+                                {stageClassesForDropdown.length > 1 && <option value="">كل الفصول</option>}
+                                {stageClassesForDropdown.map(cls => (
                                     <option key={cls} value={cls}>{cls}</option>
                                 ))}
                             </select>

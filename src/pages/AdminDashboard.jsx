@@ -3249,7 +3249,7 @@ export default function AdminDashboard() {
 
 
 
-        if (!user || loading) return;
+        if ((!user && !servant && !isGeneralAdmin) || loading) return;
 
 
 
@@ -3409,7 +3409,7 @@ export default function AdminDashboard() {
 
 
 
-    }, [user, loading, isGeneralAdmin, myStage]);
+    }, [user, servant, loading, isGeneralAdmin, myStage]);
 
 
 
@@ -4666,11 +4666,8 @@ export default function AdminDashboard() {
 
 
 
-        if (selectedStageTab1 !== 'الكل' && s.schoolGrade !== selectedStageTab1) return false;
-
-
-
-        if (selectedClassTab1 !== 'الكل' && s.assignedClass !== selectedClassTab1) return false;
+        if (selectedStageTab1 !== 'الكل' && normalizeArabic(s.schoolGrade || '') !== normalizeArabic(selectedStageTab1)) return false;
+        if (selectedClassTab1 !== 'الكل' && normalizeArabic(s.assignedClass || '') !== normalizeArabic(selectedClassTab1)) return false;
 
 
 
@@ -4701,11 +4698,8 @@ export default function AdminDashboard() {
 
 
 
-        if (selectedStageTab2 !== 'الكل' && s.schoolGrade !== selectedStageTab2) return false;
-
-
-
-        if (selectedClassTab2 !== 'الكل' && s.assignedClass !== selectedClassTab2) return false;
+        if (selectedStageTab2 !== 'الكل' && normalizeArabic(s.schoolGrade || '') !== normalizeArabic(selectedStageTab2)) return false;
+        if (selectedClassTab2 !== 'الكل' && normalizeArabic(s.assignedClass || '') !== normalizeArabic(selectedClassTab2)) return false;
 
 
 
@@ -4725,11 +4719,8 @@ export default function AdminDashboard() {
 
 
 
-        if (selectedStagePrint !== 'الكل' && s.schoolGrade !== selectedStagePrint) return false;
-
-
-
-        if (selectedClassPrint !== 'الكل' && s.assignedClass !== selectedClassPrint) return false;
+        if (selectedStagePrint !== 'الكل' && normalizeArabic(s.schoolGrade || '') !== normalizeArabic(selectedStagePrint)) return false;
+        if (selectedClassPrint !== 'الكل' && normalizeArabic(s.assignedClass || '') !== normalizeArabic(selectedClassPrint)) return false;
 
 
 

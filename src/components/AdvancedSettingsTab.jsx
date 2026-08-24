@@ -17,6 +17,7 @@ import {
   deleteField
 } from '../firebase';
 import { EmailAuthProvider, reauthenticateWithCredential } from 'firebase/auth';
+import { logAuditEvent, AUDIT_CATEGORIES } from '../services/auditLogger';
 import { 
   Settings, 
   Trash2, 
@@ -35,6 +36,8 @@ import {
   Clock
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import GeneralInfoSettingsTab from './GeneralInfoSettingsTab';
+import PageLocksSettingsTab from './PageLocksSettingsTab';
 
 const STAGE_CLASS_MAP = {
   'ابتدائي': [
@@ -57,20 +60,6 @@ const STAGE_CLASS_MAP = {
     'تالته ثانوي'
   ]
 };
-
-const LOCKABLE_PAGES = [
-  { path: '/student/dashboard', name: 'لوحة تحكم الطالب (المخدومين)' },
-  { path: '/student/store', name: 'معرض الهدايا (المخدومين)' },
-  { path: '/student/cart', name: 'سلة المشتريات (المخدومين)' },
-  { path: '/servant/dashboard', name: 'لوحة تحكم الخادم' },
-  { path: '/servant/attendance', name: 'تسجيل الحضور والغياب (الخدام)' },
-  { path: '/servant/visitation', name: 'لوحة الافتقاد والمتابعة (الخدام)' },
-  { path: '/servant/orders', name: 'طلبات المعرض (الخدام)' },
-  { path: '/servant/scanner', name: 'ماسح الـ QR لحضور الطلاب (الخدام)' },
-  { path: '/servant/send-reports', name: 'إرسال التقارير (الخدام)' },
-  { path: '/my-class', name: 'صفحة فصلي (الخدام)' },
-  { path: '/class-servants', name: 'خدام فصلي (الخدام)' }
-];
 
 const normalizeArabic = (str) => {
   if (!str) return '';
@@ -148,14 +137,8 @@ const resolvePeriod = (mode, year, month, customStart, customEnd) => {
     };
   }
 };
-export default function AdvancedSettingsTab() {
+export default function AdvancedSettingsTab({ activeTab = 'all' }) {
   const { user, isGeneralAdmin, refreshPageLocks } = useAuth();
-  
-  // States for Page Locks
-  const [selectedLockPath, setSelectedLockPath] = useState(LOCKABLE_PAGES[0].path);
-  const [lockMessageText, setLockMessageText] = useState('الصفحة تحت الإنشاء وتحديث البيانات حالياً...');
-  const [localPageLocks, setLocalPageLocks] = useState({});
-  const [pageLocksLoading, setPageLocksLoading] = useState(true);
   
   // States for Soft Deletes History
   const [pendingDeletes, setPendingDeletes] = useState([]);
@@ -218,103 +201,6 @@ export default function AdvancedSettingsTab() {
   useEffect(() => {
     setSectorClass('all');
   }, [sectorStage]);
-
-  // ── Fetch Page Locks (One-time on mount to save reads) ──
-  useEffect(() => {
-    const fetchPageLocks = async () => {
-      try {
-        const docRef = doc(db, 'settings', 'page_locks');
-        const docSnap = await getDoc(docRef);
-        if (docSnap.exists()) {
-          setLocalPageLocks(docSnap.data() || {});
-        }
-      } catch (err) {
-        console.error("Error loading page locks:", err);
-      } finally {
-        setPageLocksLoading(false);
-      }
-    };
-    fetchPageLocks();
-  }, []);
-
-  const handleLockPage = async () => {
-    if (actionLoading) return;
-    if (!lockMessageText.trim()) {
-      setActionMessage({ type: 'error', text: 'يرجى إدخال رسالة الحظر للصفحة.' });
-      return;
-    }
-
-    setActionLoading(true);
-    try {
-      const pageName = LOCKABLE_PAGES.find(p => p.path === selectedLockPath)?.name || selectedLockPath;
-      const safeKey = selectedLockPath.replace(/\//g, '_');
-      const newLockData = {
-        isLocked: true,
-        message: lockMessageText.trim(),
-        lockedAt: new Date().toISOString(),
-        lockedBy: auth.currentUser?.email || 'الأمين العام',
-        pageName,
-        path: selectedLockPath
-      };
-
-      await setDoc(doc(db, 'settings', 'page_locks'), {
-        [safeKey]: newLockData
-      }, { merge: true });
-
-      // Update local state and context state to avoid extra reads
-      setLocalPageLocks(prev => ({
-        ...prev,
-        [safeKey]: newLockData
-      }));
-      if (refreshPageLocks) {
-        await refreshPageLocks();
-      }
-
-      setActionMessage({ type: 'success', text: `تم قفل صفحة (${pageName}) بنجاح! 🔒` });
-      setLockMessageText('الصفحة تحت الإنشاء وتحديث البيانات حالياً...');
-    } catch (err) {
-      console.error("Lock page error:", err);
-      setActionMessage({ type: 'error', text: `فشل قفل الصفحة: ${err.message}` });
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const handleUnlockPage = async (pathKey) => {
-    if (actionLoading) return;
-    const pageName = localPageLocks[pathKey]?.pageName || localPageLocks[pathKey]?.path || pathKey;
-    const confirmUnlock = window.confirm(`هل أنت متأكد من إلغاء قفل صفحة (${pageName})؟`);
-    if (!confirmUnlock) return;
-
-    setActionLoading(true);
-    try {
-      // لتفادي قيود علامة المائل (/) في updateDoc، نقوم بجلب المستند كاملاً وحذف المفتاح يدوياً بالـ JS ثم إعادة حفظه
-      const docRef = doc(db, 'settings', 'page_locks');
-      const docSnap = await getDoc(docRef);
-      if (docSnap.exists()) {
-        const currentData = docSnap.data() || {};
-        delete currentData[pathKey];
-        await setDoc(docRef, currentData); // كتابة البيانات بعد الحذف بنجاح
-      }
-
-      // Update local state and context state to avoid extra reads
-      setLocalPageLocks(prev => {
-        const next = { ...prev };
-        delete next[pathKey];
-        return next;
-      });
-      if (refreshPageLocks) {
-        await refreshPageLocks();
-      }
-
-      setActionMessage({ type: 'success', text: `تم إلغاء قفل صفحة (${pageName}) بنجاح وإعادة تفعيلها! 🔓` });
-    } catch (err) {
-      console.error("Unlock page error:", err);
-      setActionMessage({ type: 'error', text: `فشل إلغاء قفل الصفحة: ${err.message}` });
-    } finally {
-      setActionLoading(false);
-    }
-  };
 
   // ── 1. Fetch Soft Deletes History ──────────────────────────────────────────
   useEffect(() => {
@@ -447,29 +333,31 @@ export default function AdvancedSettingsTab() {
     }
   };
 
-  // ── 3. Granular Reset: LOGS ────────────────────────────────────────────────
-  const handleLogsReset = async () => {
+  // ── 3. Granular Reset: LOGS ──────────────────────────────────────────────────
+  const handleResetLogs = async () => {
     if (actionLoading) return;
-    
-    // Resolve date bounds
-    const { start, end } = resolvePeriod(logFilterMode, logYear, logMonth, logStartDate, logEndDate);
 
-    if (start && end && new Date(start) > new Date(end)) {
-      setActionMessage({ type: 'error', text: 'تاريخ البدء لا يمكن أن يكون بعد تاريخ الانتهاء.' });
-      return;
-    }
+    const { start, end } = resolvePeriod(logFilterMode, logYear, logMonth, logStartDate, logEndDate);
 
     const periodDesc = start || end 
       ? `الفترة من ${start || 'البداية'} إلى ${end || 'النهاية'}`
       : 'جميع التواريخ';
 
-    const confirmAction = window.confirm(`هل أنت متأكد من مسح سجلات (${
-      logType === 'attendance' ? 'الحضور والغياب' : 
-      logType === 'visitation' ? 'الافتقاد' : 
-      logType === 'notifications' ? 'الإشعارات' : 
-      logType === 'orders' ? 'طلبات المعرض' : 
-      logType === 'servants_followup' ? 'متابعة الخدام' : 'رصيد وسجل الصفات'
-    }) المحددة خلال: ${periodDesc}؟ (يمكنك التراجع خلال 24 ساعة)`);
+    const getLogTypeName = (type) => {
+      switch (type) {
+        case 'all_logs': return 'كافة سجلات الخدمة بالكامل (حضور، افتقاد، إشعارات، نقاط، صفات، طلبات، متابعة)';
+        case 'attendance': return 'حضور الخدمة والقداس الأسبوعي';
+        case 'visitation': return 'سجلات الافتقاد التليفوني والمنزلي';
+        case 'points_history': return 'سجل حركات وتاريخ النقاط (pointsHistory)';
+        case 'traits': return 'سجل الصفات والأوسمة المكتسبة للطلاب';
+        case 'orders': return 'سجلات طلبات معرض الصفات والجوائز';
+        case 'notifications': return 'سجل الإشعارات والتنبيهات المرسلة والمجدولة';
+        case 'servants_followup': return 'سجلات متابعة خدام مدارس الأحد الأسبوعية';
+        default: return 'سجلات الخدمة';
+      }
+    };
+
+    const confirmAction = window.confirm(`هل أنت متأكد من مسح (${getLogTypeName(logType)}) المحددة خلال: ${periodDesc}؟\n(تدعم هذه العملية التراجع خلال 24 ساعة)`);
     
     if (!confirmAction) return;
 
@@ -481,10 +369,10 @@ export default function AdvancedSettingsTab() {
       const originalDeletionsAndUpdates = [];
 
       const isFilteredRange = !!start || !!end;
+      const shouldProcess = (targetType) => logType === 'all_logs' || logType === targetType;
 
-      if (logType === 'attendance') {
-        // Attendance logs reset
-        // 1. Fetch students to update their attendance arrays
+      // ── 1. Attendance Logs ──
+      if (shouldProcess('attendance')) {
         const studentsSnap = await getDocs(collection(db, 'students'));
         studentsSnap.docs.forEach(docSnap => {
           const st = docSnap.data();
@@ -511,11 +399,10 @@ export default function AdvancedSettingsTab() {
           }
         });
 
-        // 2. Fetch and delete from attendance collection
         const attDocsSnap = await getDocs(collection(db, 'attendance'));
         attDocsSnap.docs.forEach(docSnap => {
           const id = docSnap.id;
-          const dateStr = id.split('_')[1] || ''; // ID is: `${studentId}_YYYY-MM-DD`
+          const dateStr = id.split('_')[1] || '';
           
           if (isDateInRange(dateStr, start, end)) {
             itemsToRestore.push({
@@ -527,9 +414,10 @@ export default function AdvancedSettingsTab() {
             originalDeletionsAndUpdates.push((b) => b.delete(docSnap.ref));
           }
         });
+      }
 
-      } else if (logType === 'visitation') {
-        // Home and Phone Visitations reset (stored in students doc)
+      // ── 2. Visitation Logs ──
+      if (shouldProcess('visitation')) {
         const studentsSnap = await getDocs(collection(db, 'students'));
         studentsSnap.docs.forEach(docSnap => {
           const st = docSnap.data();
@@ -540,16 +428,15 @@ export default function AdvancedSettingsTab() {
           let newPv = { ...pv };
           let changed = false;
 
-          // Delete home visitations keys matching YYYY-MM
           Object.keys(hv).forEach(k => {
             if (isMonthInRange(k, start, end)) {
               delete newHv[k];
               changed = true;
             }
           });
-          // Delete phone visitations keys matching YYYY-MM-DD
+
           Object.keys(pv).forEach(k => {
-            if (isDateInRange(k, start, end)) {
+            if (isMonthInRange(k, start, end)) {
               delete newPv[k];
               changed = true;
             }
@@ -571,9 +458,39 @@ export default function AdvancedSettingsTab() {
             }));
           }
         });
+      }
 
-      } else if (logType === 'notifications') {
-        // Reset Sent and Scheduled Notifications
+      // ── 3. Traits & Badges Reset ──
+      if (shouldProcess('traits')) {
+        const studentsSnap = await getDocs(collection(db, 'students'));
+        studentsSnap.docs.forEach(docSnap => {
+          const st = docSnap.data();
+          const traits = st.traits || [];
+          const badges = st.badges || [];
+          const qualities = st.qualities || [];
+
+          if (traits.length > 0 || badges.length > 0 || qualities.length > 0) {
+            itemsToRestore.push({
+              collection: 'students',
+              docId: docSnap.id,
+              type: 'update',
+              previousData: {
+                traits: traits,
+                badges: badges,
+                qualities: qualities
+              }
+            });
+            originalDeletionsAndUpdates.push((b) => b.update(docSnap.ref, {
+              traits: [],
+              badges: [],
+              qualities: []
+            }));
+          }
+        });
+      }
+
+      // ── 4. Notifications Logs ──
+      if (shouldProcess('notifications')) {
         const notifSnap = await getDocs(collection(db, 'notifications'));
         notifSnap.docs.forEach(docSnap => {
           const data = docSnap.data();
@@ -590,11 +507,10 @@ export default function AdvancedSettingsTab() {
           }
         });
 
-        // Scheduled notifications
         const schedSnap = await getDocs(collection(db, 'scheduled_notifications'));
         schedSnap.docs.forEach(docSnap => {
           const data = docSnap.data();
-          const dateStr = data.scheduledAtLocal || ''; // YYYY-MM-DD HH:MM
+          const dateStr = data.scheduledAtLocal || '';
           const dateOnly = dateStr.split(' ')[0] || '';
           
           if (isDateInRange(dateOnly, start, end)) {
@@ -607,9 +523,10 @@ export default function AdvancedSettingsTab() {
             originalDeletionsAndUpdates.push((b) => b.delete(docSnap.ref));
           }
         });
+      }
 
-      } else if (logType === 'orders') {
-        // Reset orders
+      // ── 5. Store Orders Logs ──
+      if (shouldProcess('orders')) {
         const ordersSnap = await getDocs(collection(db, 'orders'));
         ordersSnap.docs.forEach(docSnap => {
           const data = docSnap.data();
@@ -625,8 +542,10 @@ export default function AdvancedSettingsTab() {
             originalDeletionsAndUpdates.push((b) => b.delete(docSnap.ref));
           }
         });
-      } else if (logType === 'servants_followup') {
-        // Reset weekly followup for servants (stored inside servants doc)
+      }
+
+      // ── 6. Servants Weekly Follow-Up Logs ──
+      if (shouldProcess('servants_followup')) {
         const servantsSnap = await getDocs(collection(db, 'servants'));
         servantsSnap.docs.forEach(docSnap => {
           const s = docSnap.data();
@@ -635,7 +554,6 @@ export default function AdvancedSettingsTab() {
           let newWfu = { ...wfu };
           let changed = false;
 
-          // Delete weekly follow-up keys matching YYYY-MM-DD falling within range
           Object.keys(wfu).forEach(k => {
             if (isDateInRange(k, start, end)) {
               delete newWfu[k];
@@ -657,10 +575,12 @@ export default function AdvancedSettingsTab() {
             }));
           }
         });
-      } else if (logType === 'points_history') {
-        // Reset points log (pointsHistory) and adjust student points accordingly
+      }
+
+      // ── 7. Points History & Points Balance ──
+      if (shouldProcess('points_history')) {
         const pointsHistorySnap = await getDocs(collection(db, 'pointsHistory'));
-        const studentAdjustments = {}; // studentId -> sum of points changes
+        const studentAdjustments = {};
 
         pointsHistorySnap.docs.forEach(docSnap => {
           const data = docSnap.data();
@@ -683,7 +603,6 @@ export default function AdvancedSettingsTab() {
           }
         });
 
-        // Update student points balances
         const studentsSnap = await getDocs(collection(db, 'students'));
         studentsSnap.docs.forEach(docSnap => {
           const st = docSnap.data();
@@ -727,16 +646,15 @@ export default function AdvancedSettingsTab() {
         return;
       }
 
-      const desc = `مسح سجلات (${
-        logType === 'attendance' ? 'الحضور والغياب' : 
-        logType === 'visitation' ? 'الافتقاد' : 
-        logType === 'notifications' ? 'الإشعارات' : 
-        logType === 'orders' ? 'طلبات المعرض' : 
-        logType === 'servants_followup' ? 'متابعة الخدام الأسبوعية' : 'رصيد وسجل الصفات للطلاب'
-      }) خلال (${periodDesc})`;
+      const desc = `مسح سجلات (${getLogTypeName(logType)}) خلال (${periodDesc})`;
 
       await initiateSoftDelete(desc, 'granular_logs', itemsToRestore, originalDeletionsAndUpdates);
-      setActionMessage({ type: 'success', text: 'تمت عملية المسح بنجاح! تذكر أنك تستطيع التراجع عنها من التاريخ أعلاه خلال 24 ساعة. 🚀🗑️' });
+      logAuditEvent({
+        action: 'تصفير سجلات نوعية',
+        category: AUDIT_CATEGORIES.SETTINGS,
+        details: desc
+      });
+      setActionMessage({ type: 'success', text: 'تمت عملية مسح السجلات بنجاح! تذكر أنك تستطيع التراجع عنها من التاريخ أعلاه خلال 24 ساعة. 🚀🗑️' });
     } catch (err) {
       console.error(err);
       setActionMessage({ type: 'error', text: `حدث خطأ أثناء المسح: ${err.message}` });
@@ -827,6 +745,11 @@ export default function AdvancedSettingsTab() {
       const desc = `مسح قطاع (${sectorType === 'students' ? 'المخدومين' : 'الخدام'}) لمرحلة (${sectorStage}) فصل (${sectorClass})`;
 
       await initiateSoftDelete(desc, 'granular_servants_students', itemsToRestore, originalDeletionsAndUpdates);
+      logAuditEvent({
+        action: 'مسح قطاع كامل',
+        category: AUDIT_CATEGORIES.SETTINGS,
+        details: desc
+      });
       setActionMessage({ type: 'success', text: 'تم مسح القطاع بنجاح! متاح للتراجع خلال 24 ساعة. 🚀🗑️' });
     } catch (err) {
       console.error(err);
@@ -874,6 +797,11 @@ export default function AdvancedSettingsTab() {
       const desc = `تصفير (${storeResetType === 'products' ? 'هدايا ومنتجات المعرض' : 'طلبات شراء معرض الصفات'}) بالكامل`;
 
       await initiateSoftDelete(desc, 'store_reset', itemsToRestore, originalDeletionsAndUpdates);
+      logAuditEvent({
+        action: 'تصفير بيانات المعرض',
+        category: AUDIT_CATEGORIES.SETTINGS,
+        details: desc
+      });
       setActionMessage({ type: 'success', text: 'تم تصفير معرض الصفات بنجاح ومتاح للتراجع. 🛍️✅' });
     } catch (err) {
       console.error(err);
@@ -1164,6 +1092,11 @@ export default function AdvancedSettingsTab() {
 
       const desc = `ضبط المصنع للمنصة ${periodDesc} (مع حماية الحسابات الأساسية)`;
       await initiateSoftDelete(desc, 'total_reset', itemsToRestore, originalDeletionsAndUpdates);
+      logAuditEvent({
+        action: 'ضبط المصنع الكلي للمنصة',
+        category: AUDIT_CATEGORIES.SETTINGS,
+        details: desc
+      });
 
       setShowTotalResetModal(false);
       setConfirmText('');
@@ -1233,456 +1166,378 @@ export default function AdvancedSettingsTab() {
         </div>
       )}
 
-      {/* ── 1. Soft Delete & Recovery Console (تاريخ عمليات الحذف والتراجع) ── */}
-      <div className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 p-6 rounded-2xl shadow-sm">
-        <div className="flex items-center gap-2 mb-6 border-b border-slate-100 dark:border-slate-800 pb-3">
-          <RotateCcw className="text-teal-500" size={22} />
-          <h2 className="text-lg font-black text-slate-900 dark:text-white">سجل العمليات المعلقة للتراجع (آخر 24 ساعة)</h2>
-        </div>
-
-        {loadingHistory ? (
-          <div className="flex items-center justify-center gap-2 py-8 text-slate-550 dark:text-slate-400">
-            <Loader2 size={20} className="animate-spin text-blue-500" />
-            <span className="text-sm font-bold">جاري تحميل سجل عمليات ضبط البيانات...</span>
+      {/* ── 1. Soft Delete & Recovery Console (يظهر فقط في تصفير السجلات وضبط المصنع الكلي) ── */}
+      {(activeTab === 'all' || activeTab === 'cleanup' || activeTab === 'danger') && (
+        <div className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 p-6 rounded-2xl shadow-sm">
+          <div className="flex items-center gap-2 mb-6 border-b border-slate-100 dark:border-slate-800 pb-3">
+            <RotateCcw className="text-teal-500" size={22} />
+            <h2 className="text-lg font-black text-slate-900 dark:text-white">سجل العمليات المعلقة للتراجع (آخر 24 ساعة) ↩️</h2>
           </div>
-        ) : pendingDeletes.length === 0 ? (
-          <div className="text-center py-8 text-slate-400 dark:text-slate-500 text-sm font-medium border border-dashed border-slate-250 dark:border-slate-800 rounded-xl bg-slate-50/50 dark:bg-slate-950/20">
-            لا توجد عمليات حذف أو ضبط معلقة للتراجع حالياً. جميع البيانات مستقرة ومؤمنة.
-          </div>
-        ) : (
-          <div className="space-y-4">
-            {pendingDeletes.map((item) => {
-              const isExpired = new Date(item.expiresAt).getTime() <= Date.now();
-              return (
-                <div 
-                  key={item.id}
-                  className="bg-slate-50 dark:bg-[#0f172a]/60 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-col md:flex-row justify-between items-start md:items-center gap-4 transition-all"
-                >
-                  <div className="space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="px-2 py-0.5 rounded-full text-[11px] font-black bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20">
-                        {item.type === 'total_reset' ? 'ضبط مصنع كلي' : 'ضبط جزئي'}
-                      </span>
-                      <p className="text-sm font-bold text-slate-900 dark:text-white">{item.description}</p>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-4 text-xs text-slate-500 dark:text-slate-400 font-bold">
-                      <span className="flex items-center gap-1"><Clock size={14} />{getRemainingTime(item.expiresAt)}</span>
-                      <span>بواسطة: {item.deletedBy}</span>
-                    </div>
-                  </div>
 
-                  <button
-                    onClick={() => handleUndo(item.id)}
-                    disabled={actionLoading || isExpired}
-                    className="flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 text-white font-bold text-xs rounded-xl shadow-sm hover:shadow transition-all disabled:opacity-50 cursor-pointer shrink-0 border-none"
+          {loadingHistory ? (
+            <div className="flex items-center justify-center gap-2 py-8 text-slate-550 dark:text-slate-400">
+              <Loader2 size={20} className="animate-spin text-blue-500" />
+              <span className="text-sm font-bold">جاري تحميل سجل عمليات ضبط البيانات...</span>
+            </div>
+          ) : pendingDeletes.length === 0 ? (
+            <div className="text-center py-8 text-slate-400 dark:text-slate-500 text-sm font-medium border border-dashed border-slate-250 dark:border-slate-800 rounded-xl bg-slate-50/50 dark:bg-slate-950/20">
+              لا توجد عمليات حذف أو ضبط معلقة للتراجع حالياً. جميع البيانات مستقرة ومؤمنة. ✨
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {pendingDeletes.map((item) => {
+                const isExpired = new Date(item.expiresAt).getTime() <= Date.now();
+                return (
+                  <div 
+                    key={item.id}
+                    className="bg-slate-50 dark:bg-[#0f172a]/60 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-col md:flex-row justify-between items-start md:items-center gap-4 transition-all"
                   >
-                    <RotateCcw size={14} />
-                    <span>تراجع واستعادة البيانات ↩️</span>
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-black bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20">
+                          {item.type === 'total_reset' ? 'ضبط مصنع كلي' : 'ضبط جزئي'}
+                        </span>
+                        <p className="text-sm font-bold text-slate-900 dark:text-white">{item.description}</p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-4 text-xs text-slate-500 dark:text-slate-400 font-bold">
+                        <span className="flex items-center gap-1"><Clock size={14} />{getRemainingTime(item.expiresAt)}</span>
+                        <span>بواسطة: {item.deletedBy}</span>
+                      </div>
+                    </div>
+
+                    <button
+                      onClick={() => handleUndo(item.id)}
+                      disabled={actionLoading || isExpired}
+                      className="flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 text-white font-bold text-xs rounded-xl shadow-sm hover:shadow transition-all disabled:opacity-50 cursor-pointer shrink-0 border-none"
+                    >
+                      <RotateCcw size={14} />
+                      <span>تراجع واستعادة البيانات ↩️</span>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ── 2. General Info Tab Content ── */}
+      {activeTab === 'general' && (
+        <GeneralInfoSettingsTab />
+      )}
 
       {/* ── 2. Page Locks Management Console (إدارة قفل وحظر الصفحات المؤقت) ── */}
-      <div className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 p-6 rounded-2xl shadow-sm space-y-6">
-        <div className="flex items-center gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
-          <Lock className="text-amber-500" size={22} />
-          <h2 className="text-lg font-black text-slate-900 dark:text-white">إدارة قفل وحظر الصفحات المؤقت 🔒</h2>
-        </div>
+      {(activeTab === 'all' || activeTab === 'locks') && (
+        <PageLocksSettingsTab />
+      )}
 
-        <p className="text-xs text-slate-500 dark:text-slate-400 font-bold leading-relaxed">
-          يمكنك قفل صفحات معينة مؤقتاً لعرض شاشة "تحت الإنشاء أو الإصلاح" للخدام والمخدومين عند تصفحهم لها، مع السماح للأمين العام فقط بتخطي الحجب ومتابعة العمل على الصفحة لإصلاحها.
-        </p>
-
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {/* Form to Lock a Page */}
-          <div className="bg-slate-50 dark:bg-[#0f172a]/40 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
-            <h3 className="text-sm font-black text-slate-800 dark:text-slate-200 border-b border-slate-150 dark:border-slate-850 pb-2">
-              قفل صفحة جديدة 🔒
-            </h3>
-
-            <div className="space-y-1.5">
-              <label className="block text-xs font-bold text-slate-500 dark:text-slate-400">اختر الصفحة المراد قفلها</label>
-              <select
-                value={selectedLockPath}
-                onChange={(e) => setSelectedLockPath(e.target.value)}
-                className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-xs font-bold"
-              >
-                {LOCKABLE_PAGES.map(page => (
-                  <option key={page.path} value={page.path}>{page.name}</option>
-                ))}
-              </select>
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="block text-xs font-bold text-slate-500 dark:text-slate-400">رسالة الحظر (تظهر للمستخدمين)</label>
-              <textarea
-                value={lockMessageText}
-                onChange={(e) => setLockMessageText(e.target.value)}
-                rows={3}
-                placeholder="مثال: الصفحة في وضع الإصلاح لتحديث البيانات..."
-                className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white rounded-xl p-3 outline-none focus:border-blue-500 text-xs font-bold resize-none"
-              />
-            </div>
-
-            <button
-              onClick={handleLockPage}
-              disabled={actionLoading}
-              className="w-full py-3 bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs rounded-xl shadow-md hover:shadow-amber-500/10 transition-all cursor-pointer flex items-center justify-center gap-1.5 border-none"
-            >
-              <Lock size={14} />
-              <span>تأكيد قفل الصفحة وحجبها 🔒</span>
-            </button>
+      {/* ── 3. Granular Reset (تصفير ومسح السجلات والقطاعات والمعرض) ── */}
+      {(activeTab === 'all' || activeTab === 'cleanup') && (
+        <div className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 p-6 rounded-2xl shadow-sm space-y-6">
+          <div className="flex items-center gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
+            <Trash2 className="text-rose-500" size={22} />
+            <h2 className="text-lg font-black text-slate-900 dark:text-white">المسح والتصفير الجزئي للبيانات 🗑️</h2>
           </div>
 
-          {/* List of Locked Pages */}
-          <div className="bg-slate-50 dark:bg-[#0f172a]/40 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
-            <h3 className="text-sm font-black text-slate-800 dark:text-slate-200 border-b border-slate-150 dark:border-slate-850 pb-2">
-              الصفحات المغلقة حالياً 📋
-            </h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400 font-bold leading-relaxed -mt-3">
+            يمكنك مسح وتصفير سجلات معينة (حضور، افتقاد، إشعارات، نقاط) أو مسح كشوف مرحلة/فصل محدد دون المساس بباقي المنصة. تدعم جميع العمليات التراجع خلال 24 ساعة.
+          </p>
 
-            {pageLocksLoading ? (
-              <div className="flex items-center justify-center gap-2 py-8 text-slate-550 dark:text-slate-400">
-                <Loader2 size={16} className="animate-spin text-blue-500" />
-                <span className="text-xs font-bold">جاري تحميل حالة قفل الصفحات...</span>
-              </div>
-            ) : Object.keys(localPageLocks).length === 0 ? (
-              <div className="text-center py-12 text-slate-400 dark:text-slate-500 text-xs font-bold border border-dashed border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-[#1e293b]/20">
-                لا توجد أي صفحات مغلقة حالياً. جميع صفحات المنصة مفتوحة للجميع. 🔓✨
-              </div>
-            ) : (
-              <div className="space-y-3 max-h-[250px] overflow-y-auto pr-1">
-                {Object.keys(localPageLocks).map(pathKey => {
-                  const lock = localPageLocks[pathKey];
-                  return (
-                    <div
-                      key={pathKey}
-                      className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 shadow-sm"
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+
+            {/* 3.1 Granular Reset - Logs */}
+            <div className="bg-slate-50 dark:bg-[#0f172a]/40 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4 flex flex-col justify-between">
+              <div className="space-y-4">
+                <div className="flex items-center gap-2 text-slate-800 dark:text-slate-200 border-b border-slate-200 dark:border-slate-800 pb-2">
+                  <Calendar size={18} className="text-blue-500" />
+                  <h3 className="font-black text-sm">تصفير سجلات الخدمة</h3>
+                </div>
+
+                {/* Log Type */}
+                <div className="space-y-1">
+                  <label className="block text-xs font-bold text-slate-500 dark:text-slate-400">نوع السجل المطلوب مسحه</label>
+                  <select 
+                    value={logType} 
+                    onChange={(e) => setLogType(e.target.value)}
+                    className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-850 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-xs font-bold"
+                  >
+                    <option value="all_logs">💥 مسح وتصفير كافة سجلات الخدمة معاً (مسح شامل للسجلات)</option>
+                    <option value="attendance">📋 سجلات حضور الخدمة والقداس الأسبوعي (المخدومين)</option>
+                    <option value="visitation">📞 سجلات الافتقاد والمتابعة (تليفوني ومنزلي)</option>
+                    <option value="points_history">🌟 رصيد النقاط وسجل حركات النقاط للطلاب (pointsHistory)</option>
+                    <option value="traits">🏅 سجل الصفات والأوسمة الإيمانية المكتسبة (Badges & Traits)</option>
+                    <option value="orders">📦 سجلات طلبات استبدال النقاط ومعرض الجوائز (Orders)</option>
+                    <option value="notifications">🔔 سجل الإشعارات والتنبيهات المرسلة والمجدولة</option>
+                    <option value="servants_followup">👨‍🏫 سجلات متابعة خدام مدارس الأحد (التحضير والاجتماع)</option>
+                  </select>
+                </div>
+
+                {/* Dynamic Description Box */}
+                <div className="p-3 bg-blue-500/5 dark:bg-blue-500/10 border border-blue-500/20 rounded-xl space-y-1">
+                  <h4 className="text-xs font-black text-blue-600 dark:text-blue-400 flex items-center gap-1">💡 تفاصيل ما سيتم حذفه:</h4>
+                  <p className="text-[11px] font-bold text-slate-600 dark:text-slate-300 leading-relaxed">
+                    {logType === 'all_logs' && "سيتم مسح وتصفير جميع سجلات الخدمة المذكورة أدناه دفعة واحدة (حضور، افتقاد، إشعارات، نقاط، صفات، طلبات، متابعة الخدام) خلال الفترة الزمنية المحددة. (كشوف وحسابات الطلاب والخدام والمنتجات آمنة تماماً ولن تُحذف)."}
+                    {logType === 'attendance' && "سيتم مسح تواريخ حضور القداس والخدمة الأسبوعية للفترة المحددة من ملفات المخدومين، وحذف وثائق الحضور من جدول الحضور العام (attendance). (كشوف وبيانات الطلاب وفصولهم آمنة تماماً ولن تُحذف)."}
+                    {logType === 'visitation' && "سيتم مسح كافة سجلات الافتقاد التليفوني والزيارات المنزلية وملاحظات المتابعة المسجلة للطلاب خلال النطاق الزمني المحدد. (بيانات المخدومين الشخصية وأرقام هواتفهم آمنة تماماً)."}
+                    {logType === 'points_history' && "سيتم مسح سجل تاريخ حركات كسب وخصم النقاط (pointsHistory) للفترة المحددة وتعديل أرصدة الطلاب تلقائياً. في حال عدم تحديد تواريخ، سيتم تصفير رصيد النقاط لجميع الطلاب ليصبح 0."}
+                    {logType === 'traits' && "سيتم تصفير ومسح كافة الصفات والأوسمة المكتسبة (الأمانة، المحبة، حفظ الألحان...) من بروفايل جميع الطلاب ليتم البدء في منحها من جديد."}
+                    {logType === 'orders' && "سيتم مسح سجلات طلبات استبدال النقاط والجوائز المسجلة في جدول الطلبات (orders) للفترة المحددة. (كتالوج المنتجات والجوائز ورصيد المخزن آمن تماماً)."}
+                    {logType === 'notifications' && "سيتم مسح تاريخ الإشعارات المرسلة سابقاً لهواتف أولياء الأمور والخدام للفترة المحددة، وحذف جميع الإشعارات المجدولة مستقبلاً."}
+                    {logType === 'servants_followup' && "سيتم مسح سجلات تحضير الدروس الأسبوعية وحضور اجتماع الخدمة المسجلة بداخل وثائق الخدام للفترة المحددة. (حسابات الخدام وصلاحياتهم آمنة تماماً)."} 
+                  </p>
+                </div>
+
+                {/* Filter Mode Switcher */}
+                <div className="space-y-1">
+                  <label className="block text-xs font-bold text-slate-500 dark:text-slate-400">نوع التحديد الزمني</label>
+                  <div className="flex bg-white dark:bg-[#1e293b] p-1 rounded-xl gap-1 border border-slate-200 dark:border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => setLogFilterMode('quick')}
+                      className={`flex-1 py-1.5 px-2 rounded-lg font-bold text-xs transition-all cursor-pointer border-none ${logFilterMode === 'quick' ? 'bg-slate-100 dark:bg-[#0f172a] text-blue-600 dark:text-blue-400 shadow-sm' : 'text-slate-505 dark:text-slate-400 hover:text-slate-700'}`}
                     >
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>
-                          <span className="text-xs font-black text-slate-800 dark:text-white">
-                            {lock.pageName || pathKey}
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400 font-bold">
-                          الرسالة: {lock.message}
-                        </p>
-                      </div>
+                      السنة والشهر 📅
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLogFilterMode('custom')}
+                      className={`flex-1 py-1.5 px-2 rounded-lg font-bold text-xs transition-all cursor-pointer border-none ${logFilterMode === 'custom' ? 'bg-slate-100 dark:bg-[#0f172a] text-blue-600 dark:text-blue-400 shadow-sm' : 'text-slate-505 dark:text-slate-400 hover:text-slate-700'}`}
+                    >
+                      فترة مخصصة ⏱️
+                    </button>
+                  </div>
+                </div>
 
-                      <button
-                        onClick={() => handleUnlockPage(pathKey)}
-                        disabled={actionLoading}
-                        className="flex items-center gap-1 px-3 py-1.5 bg-emerald-500/10 hover:bg-emerald-600 text-emerald-600 hover:text-white border border-emerald-500/20 hover:border-transparent font-bold text-[11px] rounded-lg transition-all cursor-pointer disabled:opacity-50 shrink-0"
+                {logFilterMode === 'quick' ? (
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-bold text-slate-400">السنة</label>
+                      <select 
+                        value={logYear} 
+                        onChange={(e) => setLogYear(e.target.value)}
+                        className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-855 dark:text-white rounded-xl p-2 outline-none focus:border-blue-500 text-xs font-bold"
                       >
-                        <span>إلغاء الحجب 🔓</span>
-                      </button>
+                        <option value="all">كل السنين</option>
+                        {yearsOptions.map(y => (
+                          <option key={y} value={String(y)}>{y}</option>
+                        ))}
+                      </select>
                     </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* ── 3. Danger Zone (منطقة الخطر والضبط الجزئي/الكلي للبيانات) ── */}
-      <div className="bg-rose-500/[0.02] border-2 border-rose-500/30 p-6 rounded-3xl shadow-sm space-y-8">
-        
-        <div className="flex items-center gap-2 pb-3 border-b border-rose-500/20">
-          <ShieldAlert className="text-rose-600 dark:text-rose-500 animate-pulse" size={26} />
-          <h2 className="text-xl font-black text-rose-600 dark:text-rose-500">منطقة الخطر: إدارة وتصفير البيانات</h2>
-        </div>
-
-        <p className="text-sm text-slate-550 dark:text-slate-405 font-bold leading-relaxed">
-          ⚠️ **تنبيه هام جداً للأمين العام:** جميع العمليات في هذه المنطقة تؤثر بشكل مباشر وكبير على قاعدة البيانات والمنصة. تم تصميم هذه الواجهة لمسح وتصفير السجلات والبيانات بشكل آمن. أي عملية مسح هنا سيتم حفظها في لوحة التراجع أعلاه لمدة 24 ساعة كحظر مؤقت قبل الحذف النهائي والتام عبر السيرفر.
-        </p>
-
-        {/* Option cards grid */}
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-
-          {/* 2.1 Granular Reset - Logs (تصفير السجلات والافتقاد) */}
-          <div className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4 flex flex-col justify-between">
-            <div className="space-y-4">
-              <div className="flex items-center gap-2 text-slate-800 dark:text-slate-200 border-b border-slate-100 dark:border-slate-800 pb-2">
-                <Calendar size={18} className="text-blue-500" />
-                <h3 className="font-black text-sm">تصفير سجلات الخدمة</h3>
-              </div>
-
-              {/* Log Type */}
-              <div className="space-y-1">
-                <label className="block text-sm font-bold text-black dark:text-white">نوع السجل المطلوب مسحه</label>
-                <select 
-                  value={logType} 
-                  onChange={(e) => setLogType(e.target.value)}
-                  className="w-full bg-slate-50 dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 text-slate-850 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-xs font-bold"
-                >
-                  <option value="attendance">حضور الخدمة والقداس والصفات (المخدومين)</option>
-                  <option value="visitation">سجلات الافتقاد (تليفوني ومنزلي)</option>
-                  <option value="notifications">سجل الإشعارات المرسلة والمجدولة</option>
-                  <option value="servants_followup">سجلات متابعة خدام مدارس الأحد (التحضير والاجتماع)</option>
-                  <option value="points_history">رصيد الصفات وسجل النقاط للطلاب 🌟</option>
-                </select>
-              </div>
-
-              {/* Dynamic Description Box */}
-              <div className="p-3 bg-blue-500/5 dark:bg-blue-500/10 border border-blue-500/20 rounded-xl space-y-1">
-                <h4 className="text-xs font-black text-blue-600 dark:text-blue-400 flex items-center gap-1">💡 تفاصيل ما سيتم حذفه:</h4>
-                <p className="text-[11px] font-bold text-slate-600 dark:text-slate-300 leading-relaxed">
-                  {logType === 'attendance' && "سيتم مسح تواريخ حضور القداس والإفتقاد الأسبوعي بالكامل للفترة المحددة من ملفات المخدومين، وحذف مستندات الغياب والحضور التفصيلية المسجلة بجدول الحضور العام (attendance) لهذه الفترة. (كشوف وبيانات الطلاب والخدام وحساباتهم آمنة تماماً ولن تُحذف)."}
-                  {logType === 'visitation' && "سيتم مسح كافه لوجات الافتقاد التليفوني والمنزلي المسجلة للطلاب خلال النطاق الزمني المحدد. (بيانات المخدومين الشخصية وهواتفهم وفصولهم آمنة تماماً ولن تُحذف)."}
-                  {logType === 'notifications' && "سيتم مسح تاريخ وحقيبة الإشعارات المرسلة سابقاً لهواتف أولياء الأمور والخدام للفترة المحددة، وحذف جميع الإشعارات المجدولة مستقبلاً المندرجة في هذه الفترة."}
-                  {/* Option moved to Store Reset Panel */}
-                  {logType === 'servants_followup' && "سيتم مسح سجلات تحضير الدروس الأسبوعية وحضور اجتماع الخدمة المسجلة بداخل وثائق الخدام للفترة المحددة. (حسابات الخدام وصلاحيات دخولهم وفصولهم آمنة تماماً ولن تتأثر)."}
-                  {logType === 'points_history' && "سيتم مسح وحذف سجل تاريخ كسب وخصم النقاط بالكامل (pointsHistory) للفترة المحددة. في حال عدم تحديد تواريخ، سيتم تصفير أرصدة الصفات/النقاط لجميع الطلاب لتصبح 0. وفي حال تحديد تواريخ، سيتم إرجاع/خصم التعديلات المسجلة في هذه الفترة من رصيدهم الحالي تلقائياً."}
-                </p>
-              </div>
-
-              {/* Filter Mode Switcher */}
-              <div className="space-y-1">
-                <label className="block text-xs font-bold text-black font-black dark:text-white">نوع التحديد الزمني</label>
-                <div className="flex bg-slate-100 dark:bg-[#0f172a] p-1 rounded-xl gap-1">
-                  <button
-                    type="button"
-                    onClick={() => setLogFilterMode('quick')}
-                    className={`flex-1 py-1.5 px-2 rounded-lg font-bold text-xs transition-all cursor-pointer border-none ${logFilterMode === 'quick' ? 'bg-white dark:bg-[#1e293b] text-blue-600 dark:text-blue-400 shadow-sm' : 'text-slate-505 dark:text-slate-400 hover:text-slate-700'}`}
-                  >
-                    السنة والشهر 📅
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setLogFilterMode('custom')}
-                    className={`flex-1 py-1.5 px-2 rounded-lg font-bold text-xs transition-all cursor-pointer border-none ${logFilterMode === 'custom' ? 'bg-white dark:bg-[#1e293b] text-blue-600 dark:text-blue-400 shadow-sm' : 'text-slate-505 dark:text-slate-400 hover:text-slate-700'}`}
-                  >
-                    فترة مخصصة ⏱️
-                  </button>
-                </div>
-              </div>
-
-              {logFilterMode === 'quick' ? (
-                /* Year / Month Selector */
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-bold text-slate-400">السنة</label>
-                    <select 
-                      value={logYear} 
-                      onChange={(e) => setLogYear(e.target.value)}
-                      className="w-full bg-slate-50 dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 text-slate-855 dark:text-white rounded-xl p-2 outline-none focus:border-blue-500 text-xs font-bold"
-                    >
-                      <option value="all">كل السنين</option>
-                      {yearsOptions.map(y => (
-                        <option key={y} value={String(y)}>{y}</option>
-                      ))}
-                    </select>
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-bold text-slate-400">الشهر</label>
+                      <select 
+                        value={logMonth} 
+                        disabled={logYear === 'all'}
+                        onChange={(e) => setLogMonth(e.target.value)}
+                        className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-855 dark:text-white rounded-xl p-2 outline-none focus:border-blue-500 text-xs font-bold disabled:opacity-50"
+                      >
+                        <option value="all">كل الشهور</option>
+                        {Array.from({ length: 12 }, (_, i) => i + 1).map(m => (
+                          <option key={m} value={m}>{m} ({new Date(2000, m - 1).toLocaleString('ar-EG', { month: 'long' })})</option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-bold text-slate-400">الشهر</label>
-                    <select 
-                      value={logMonth} 
-                      disabled={logYear === 'all'}
-                      onChange={(e) => setLogMonth(e.target.value)}
-                      className="w-full bg-slate-50 dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 text-slate-855 dark:text-white rounded-xl p-2 outline-none focus:border-blue-500 text-xs font-bold disabled:opacity-50"
-                    >
-                      <option value="all">كل الشهور</option>
-                      {Array.from({ length: 12 }, (_, i) => i + 1).map(m => (
-                        <option key={m} value={m}>{m} ({new Date(2000, m - 1).toLocaleString('ar-EG', { month: 'long' })})</option>
-                      ))}
-                    </select>
+                ) : (
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-bold text-slate-400">من تاريخ</label>
+                      <input
+                        type="date"
+                        value={logStartDate}
+                        onChange={(e) => setLogStartDate(e.target.value)}
+                        className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-855 dark:text-white rounded-xl p-2 outline-none focus:border-blue-500 text-xs font-bold"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-bold text-slate-400">إلى تاريخ</label>
+                      <input
+                        type="date"
+                        value={logEndDate}
+                        onChange={(e) => setLogEndDate(e.target.value)}
+                        className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-855 dark:text-white rounded-xl p-2 outline-none focus:border-blue-500 text-xs font-bold"
+                      />
+                    </div>
                   </div>
-                </div>
-              ) : (
-                /* Date Range Selector */
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-bold text-slate-400">من تاريخ</label>
-                    <input
-                      type="date"
-                      value={logStartDate}
-                      onChange={(e) => setLogStartDate(e.target.value)}
-                      className="w-full bg-slate-50 dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 text-slate-855 dark:text-white rounded-xl p-2 outline-none focus:border-blue-500 text-xs font-bold"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-bold text-slate-400">إلى تاريخ</label>
-                    <input
-                      type="date"
-                      value={logEndDate}
-                      onChange={(e) => setLogEndDate(e.target.value)}
-                      className="w-full bg-slate-50 dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 text-slate-855 dark:text-white rounded-xl p-2 outline-none focus:border-blue-500 text-xs font-bold"
-                    />
-                  </div>
-                </div>
-              )}
+                )}
+              </div>
+
+              <button
+                onClick={handleResetLogs}
+                disabled={actionLoading}
+                className="w-full py-3 bg-rose-600/10 hover:bg-rose-600 text-rose-650 dark:text-rose-455 hover:text-white border border-rose-500/20 hover:border-transparent font-bold text-xs rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5"
+              >
+                <Trash2 size={14} />
+                <span>مسح السجلات المحددة 🗑️</span>
+              </button>
             </div>
 
-            <button
-              onClick={handleLogsReset}
-              disabled={actionLoading}
-              className="w-full py-3 bg-rose-600/10 hover:bg-rose-600 text-rose-650 dark:text-rose-455 hover:text-white border border-rose-500/20 hover:border-transparent font-bold text-xs rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5"
-            >
-              <Trash2 size={14} />
-              <span>مسح السجلات المحددة 🗑️</span>
-            </button>
-          </div>
+            {/* 3.2 Granular Reset - Servants and Students */}
+            <div className="bg-slate-50 dark:bg-[#0f172a]/40 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4 flex flex-col justify-between">
+              <div className="space-y-4">
+                <div className="flex items-center gap-2 text-slate-800 dark:text-slate-200 border-b border-slate-200 dark:border-slate-800 pb-2">
+                  <Users size={18} className="text-teal-500" />
+                  <h3 className="font-black text-sm">مسح الخدام والمخدومين قطاعياً</h3>
+                </div>
 
-          {/* 2.2 Granular Reset - Servants and Students (حذف الخدام والمخدومين) */}
-          <div className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4 flex flex-col justify-between">
-            <div className="space-y-4">
-              <div className="flex items-center gap-2 text-slate-800 dark:text-slate-200 border-b border-slate-100 dark:border-slate-800 pb-2">
-                <Users size={18} className="text-teal-500" />
-                <h3 className="font-black text-sm">مسح الخدام والمخدومين قطاعياً</h3>
-              </div>
-
-              {/* Servants or Students Toggle */}
-              <div className="space-y-1">
-                <label className="block text-xs font-bold text-slate-400">الفئة المستهدفة بالمسح</label>
-                <select 
-                  value={sectorType} 
-                  onChange={(e) => setSectorType(e.target.value)}
-                  className="w-full bg-slate-50 dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 text-slate-850 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-xs font-bold"
-                >
-                  <option value="students">المخدومين (كشوف الطلاب بالكامل)</option>
-                  <option value="servants">الخدام (ما عدا الأمناء العموم)</option>
-                </select>
-              </div>
-
-              {sectorType === 'servants' && (
-                <label className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-355 cursor-pointer pt-1">
-                  <input
-                    type="checkbox"
-                    checked={sectorDeleteStageAdmins}
-                    onChange={(e) => setSectorDeleteStageAdmins(e.target.checked)}
-                    className="rounded border-slate-300 text-rose-600 focus:ring-rose-500 w-4 h-4 cursor-pointer"
-                  />
-                  <span>حذف أمناء المراحل أيضاً 🏫</span>
-                </label>
-              )}
-
-              {/* Dynamic Description Box */}
-              <div className="p-3 bg-blue-500/5 dark:bg-blue-500/10 border border-blue-500/20 rounded-xl space-y-1">
-                <h4 className="text-xs font-black text-blue-600 dark:text-blue-400 flex items-center gap-1">💡 تفاصيل ما سيتم حذفه:</h4>
-                <p className="text-[11px] font-bold text-slate-600 dark:text-slate-300 leading-relaxed">
-                  {sectorType === 'students' && "سيتم مسح وحذف وثائق وملفات المخدومين (الطلاب) بالكامل من الفصول والمراحل المحددة، وسيتعين عليهم إعادة تسجيل بياناتهم مجدداً أو إضافتهم يدوياً من جديد. (يمكنك التراجع واستعادتهم بالكامل خلال 24 ساعة)."}
-                  {sectorType === 'servants' && `سيتم مسح وحذف وثائق وحسابات الخدام بالكامل للمرحلة أو الفصل الدراسي المحدد، وحذف حسابات دخولهم من المنصة. ${sectorDeleteStageAdmins ? '(تم تضمين أمناء المراحل في عملية الحذف).' : '(أمناء المراحل محصنون ومحفوظون تلقائياً من الحذف لحماية هيكلية الخدمة).'}`}
-                </p>
-              </div>
-
-
-
-              {/* Stage Filter */}
-              <div className="grid grid-cols-2 gap-3">
+                {/* Servants or Students Toggle */}
                 <div className="space-y-1">
-                  <label className="block text-xs font-bold text-slate-400">المرحلة الدراسية</label>
+                  <label className="block text-xs font-bold text-slate-500 dark:text-slate-400">الفئة المستهدفة بالمسح</label>
                   <select 
-                    value={sectorStage} 
-                    onChange={(e) => setSectorStage(e.target.value)}
-                    className="w-full bg-slate-50 dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 text-slate-850 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-xs font-bold"
+                    value={sectorType} 
+                    onChange={(e) => setSectorType(e.target.value)}
+                    className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-850 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-xs font-bold"
                   >
-                    <option value="all">كل المراحل</option>
-                    <option value="ابتدائي">ابتدائي</option>
-                    <option value="اعدادي">اعدادي</option>
-                    <option value="ثانوي">ثانوي</option>
+                    <option value="students">المخدومين (كشوف الطلاب بالكامل)</option>
+                    <option value="servants">الخدام (ما عدا الأمناء العموم)</option>
                   </select>
                 </div>
 
-                {/* Class Filter */}
-                <div className="space-y-1">
-                  <label className="block text-xs font-bold text-slate-400">الفصل</label>
-                  <select 
-                    value={sectorClass} 
-                    disabled={sectorStage === 'all'}
-                    onChange={(e) => setSectorClass(e.target.value)}
-                    className="w-full bg-slate-50 dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 text-slate-850 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-xs font-bold disabled:opacity-50"
-                  >
-                    <option value="all">كل الفصول</option>
-                    {classesOptions.map(cls => (
-                      <option key={cls} value={cls}>{cls}</option>
-                    ))}
-                  </select>
+                {sectorType === 'servants' && (
+                  <label className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-355 cursor-pointer pt-1">
+                    <input
+                      type="checkbox"
+                      checked={sectorDeleteStageAdmins}
+                      onChange={(e) => setSectorDeleteStageAdmins(e.target.checked)}
+                      className="rounded border-slate-300 text-rose-600 focus:ring-rose-500 w-4 h-4 cursor-pointer"
+                    />
+                    <span>حذف أمناء المراحل أيضاً 🏫</span>
+                  </label>
+                )}
+
+                {/* Dynamic Description Box */}
+                <div className="p-3 bg-blue-500/5 dark:bg-blue-500/10 border border-blue-500/20 rounded-xl space-y-1">
+                  <h4 className="text-xs font-black text-blue-600 dark:text-blue-400 flex items-center gap-1">💡 تفاصيل ما سيتم حذفه:</h4>
+                  <p className="text-[11px] font-bold text-slate-600 dark:text-slate-300 leading-relaxed">
+                    {sectorType === 'students' && "سيتم مسح وحذف وثائق وملفات المخدومين (الطلاب) بالكامل من الفصول والمراحل المحددة، وسيتعين عليهم إعادة تسجيل بياناتهم مجدداً أو إضافتهم يدوياً من جديد. (يمكنك التراجع واستعادتهم بالكامل خلال 24 ساعة)."}
+                    {sectorType === 'servants' && `سيتم مسح وحذف وثائق وحسابات الخدام بالكامل للمرحلة أو الفصل الدراسي المحدد، وحذف حسابات دخولهم من المنصة. ${sectorDeleteStageAdmins ? '(تم تضمين أمناء المراحل في عملية الحذف).' : '(أمناء المراحل محصنون ومحفوظون تلقائياً من الحذف لحماية هيكلية الخدمة).'}`}
+                  </p>
+                </div>
+
+                {/* Stage Filter */}
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="block text-xs font-bold text-slate-500 dark:text-slate-400">المرحلة الدراسية</label>
+                    <select 
+                      value={sectorStage} 
+                      onChange={(e) => setSectorStage(e.target.value)}
+                      className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-850 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-xs font-bold"
+                    >
+                      <option value="all">كل المراحل</option>
+                      <option value="ابتدائي">ابتدائي</option>
+                      <option value="اعدادي">اعدادي</option>
+                      <option value="ثانوي">ثانوي</option>
+                    </select>
+                  </div>
+
+                  {/* Class Filter */}
+                  <div className="space-y-1">
+                    <label className="block text-xs font-bold text-slate-500 dark:text-slate-400">الفصل</label>
+                    <select 
+                      value={sectorClass} 
+                      disabled={sectorStage === 'all'}
+                      onChange={(e) => setSectorClass(e.target.value)}
+                      className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-850 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-xs font-bold disabled:opacity-50"
+                    >
+                      <option value="all">كل الفصول</option>
+                      {classesOptions.map(cls => (
+                        <option key={cls} value={cls}>{cls}</option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
               </div>
+
+              <button
+                onClick={handleSectorReset}
+                disabled={actionLoading}
+                className="w-full py-3 bg-rose-600/10 hover:bg-rose-600 text-rose-650 dark:text-rose-455 hover:text-white border border-rose-500/20 hover:border-transparent font-bold text-xs rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5"
+              >
+                <Trash2 size={14} />
+                <span>مسح الفئة المحددة 🗑️</span>
+              </button>
             </div>
 
-            <button
-              onClick={handleSectorReset}
-              disabled={actionLoading}
-              className="w-full py-3 bg-rose-600/10 hover:bg-rose-600 text-rose-650 dark:text-rose-455 hover:text-white border border-rose-500/20 hover:border-transparent font-bold text-xs rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5"
-            >
-              <Trash2 size={14} />
-              <span>مسح الفئة المحددة 🗑️</span>
-            </button>
-          </div>
+            {/* 3.3 Granular Reset - Store */}
+            <div className="bg-slate-50 dark:bg-[#0f172a]/40 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4 flex flex-col justify-between">
+              <div className="space-y-4">
+                <div className="flex items-center gap-2 text-slate-800 dark:text-slate-200 border-b border-slate-200 dark:border-slate-800 pb-2">
+                  <ShoppingBag size={18} className="text-amber-500" />
+                  <h3 className="font-black text-sm">تصفير معرض الصفات والهدايا</h3>
+                </div>
 
-          {/* 2.3 Granular Reset - Store (تصفير المعرض والطلبات) */}
-          <div className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4 flex flex-col justify-between">
-            <div className="space-y-4">
-              <div className="flex items-center gap-2 text-slate-800 dark:text-slate-200 border-b border-slate-100 dark:border-slate-800 pb-2">
-                <ShoppingBag size={18} className="text-amber-500" />
-                <h3 className="font-black text-sm">تصفير معرض الصفات والهدايا</h3>
+                {/* Store reset option */}
+                <div className="space-y-1">
+                  <label className="block text-xs font-bold text-slate-500 dark:text-slate-400">قسم المعرض المطلوب تصفيره</label>
+                  <select 
+                    value={storeResetType} 
+                    onChange={(e) => setStoreResetType(e.target.value)}
+                    className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-850 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-xs font-bold"
+                  >
+                    <option value="products">تصفير الهدايا والمنتجات المعروضة بالكامل</option>
+                    <option value="orders">تصفير وحذف جميع طلبات شراء الهدايا</option>
+                  </select>
+                </div>
+
+                {/* Dynamic Description Box */}
+                <div className="p-3 bg-blue-500/5 dark:bg-blue-500/10 border border-blue-500/20 rounded-xl space-y-1">
+                  <h4 className="text-xs font-black text-blue-600 dark:text-blue-400 flex items-center gap-1">💡 تفاصيل ما سيتم حذفه:</h4>
+                  <p className="text-[11px] font-bold text-slate-600 dark:text-slate-300 leading-relaxed">
+                    {storeResetType === 'products' && "سيتم مسح وحذف كافة المنتجات والهدايا المعروضة للبيع بداخل معرض الصفات بالكامل، وسيصبح المعرض خالياً تماماً من الألعاب والهدايا."}
+                    {storeResetType === 'orders' && "سيتم تصفير وحذف جميع وثائق طلبات شراء الهدايا (قيد الانتظار، تم الاستلام، الأرشيف) بالكامل. (لن يتم تعديل أرصدة نقاط المخدومين الحالية أو إرجاع نقاط هذه الطلبات لهم)."}
+                  </p>
+                </div>
               </div>
 
-              {/* Store reset option */}
-              <div className="space-y-1">
-                <label className="block text-xs font-bold text-slate-400">قسم المعرض المطلوب تصفيره</label>
-                <select 
-                  value={storeResetType} 
-                  onChange={(e) => setStoreResetType(e.target.value)}
-                  className="w-full bg-slate-50 dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 text-slate-850 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-xs font-bold"
-                >
-                  <option value="products">تصفير الهدايا والمنتجات المعروضة بالكامل</option>
-                  <option value="orders">تصفير وحذف جميع طلبات شراء الهدايا</option>
-                </select>
-              </div>
-
-              {/* Dynamic Description Box */}
-              <div className="p-3 bg-blue-500/5 dark:bg-blue-500/10 border border-blue-500/20 rounded-xl space-y-1">
-                <h4 className="text-xs font-black text-blue-600 dark:text-blue-400 flex items-center gap-1">💡 تفاصيل ما سيتم حذفه:</h4>
-                <p className="text-[11px] font-bold text-slate-600 dark:text-slate-300 leading-relaxed">
-                  {storeResetType === 'products' && "سيتم مسح وحذف كافة المنتجات والهدايا المعروضة للبيع بداخل معرض الصفات بالكامل، وسيصبح المعرض خالياً تماماً من الألعاب والهدايا."}
-                  {storeResetType === 'orders' && "سيتم تصفير وحذف جميع وثائق طلبات شراء الهدايا (قيد الانتظار، تم الاستلام، الأرشيف) بالكامل. (لن يتم تعديل أرصدة نقاط المخدومين الحالية أو إرجاع نقاط هذه الطلبات لهم)."}
-                </p>
-              </div>
+              <button
+                onClick={handleStoreReset}
+                disabled={actionLoading}
+                className="w-full py-3 bg-rose-600/10 hover:bg-rose-600 text-rose-650 dark:text-rose-455 hover:text-white border border-rose-500/20 hover:border-transparent font-bold text-xs rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5"
+              >
+                <Trash2 size={14} />
+                <span>تصفير المعرض المالي 🗑️</span>
+              </button>
             </div>
 
-            <button
-              onClick={handleStoreReset}
-              disabled={actionLoading}
-              className="w-full py-3 bg-rose-600/10 hover:bg-rose-600 text-rose-650 dark:text-rose-455 hover:text-white border border-rose-500/20 hover:border-transparent font-bold text-xs rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5"
-            >
-              <Trash2 size={14} />
-              <span>تصفير المعرض المالي 🗑️</span>
-            </button>
           </div>
-
         </div>
+      )}
 
-        {/* 2.4 Total Factory Reset Button (ضبط المصنع الكلي) */}
-        <div className="pt-6 border-t border-rose-500/20 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-          <div className="space-y-1">
-            <h3 className="text-base font-black text-rose-600 dark:text-rose-500 flex items-center gap-1.5">
+      {/* ── 4. Total Factory Reset (Danger Zone) ── */}
+      {(activeTab === 'all' || activeTab === 'danger') && (
+        <div className="bg-rose-500/[0.03] border-2 border-rose-500/30 p-6 md:p-8 rounded-3xl shadow-sm space-y-6">
+          <div className="flex items-center gap-3 pb-4 border-b border-rose-500/20">
+            <div className="p-2.5 bg-rose-500/10 rounded-2xl">
+              <ShieldAlert className="text-rose-600 dark:text-rose-500 animate-pulse" size={28} />
+            </div>
+            <div>
+              <h2 className="text-xl font-black text-rose-600 dark:text-rose-500">منطقة الخطر: الضبط الشامل للمنصة (Factory Reset) 🚨</h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 font-bold mt-0.5">تصفير وإعادة تعيين كامل قاعدة البيانات إلى نقطة الصفر</p>
+            </div>
+          </div>
+
+          <div className="p-4 bg-rose-500/10 border border-rose-500/20 rounded-2xl text-xs font-bold text-rose-700 dark:text-rose-300 leading-relaxed space-y-2">
+            <p>⚠️ <strong>تحذير أمني فائق الأهمية للأمين العام:</strong></p>
+            <p>سيقوم هذا الإجراء بمسح شامل لكافة سجلات النشاط والغياب والحضور والافتقاد والإشعارات وطلبات المتجر ونقاط الطلاب والإعدادات. تظل كشوف المخدومين والخدام محفوظة تلقائياً لحمايتها (مع خيار حذفها إن رغبت). تُحفظ نسخة احتياطية صالحة للتراجع خلال 24 ساعة.</p>
+          </div>
+
+          <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 pt-2">
+            <div className="space-y-1">
+              <h4 className="text-sm font-black text-slate-800 dark:text-white">جاهز لبدء التصفير الشامل؟</h4>
+              <p className="text-xs text-slate-400 font-bold">سيتطلب منك كتابة نص تأكيدي وإدخال كلمة المرور لحساب الأدمن للتحقق.</p>
+            </div>
+
+            <button
+              onClick={() => setShowTotalResetModal(true)}
+              disabled={actionLoading}
+              className="px-7 py-3.5 bg-rose-600 hover:bg-rose-700 text-white font-black text-sm rounded-2xl shadow-xl hover:shadow-rose-600/25 transition-all active:scale-95 cursor-pointer shrink-0 border-none flex items-center gap-2"
+            >
               <ShieldAlert size={18} />
-              <span>الضبط الشامل للمنصة (Total Factory Reset)</span>
-            </h3>
-            <p className="text-xs text-slate-505 dark:text-slate-400 font-bold">
-              سيقوم هذا الإجراء بتصفير ومسح كافة لوجات النشاط والبيانات والإعدادات (مع إتاحة خيار حذف الكشوف احتياطياً).
-            </p>
+              <span>بدء تصفير المنصة بالكامل 🚨</span>
+            </button>
           </div>
-
-          <button
-            onClick={() => setShowTotalResetModal(true)}
-            disabled={actionLoading}
-            className="px-6 py-3.5 bg-rose-600 hover:bg-rose-700 text-white font-black text-sm rounded-xl shadow-lg hover:shadow-rose-600/20 transition-all active:scale-95 cursor-pointer shrink-0 border-none flex items-center gap-2"
-          >
-            <ShieldAlert size={18} />
-            <span>بدء تصفير المنصة بالكامل 🚨</span>
-          </button>
         </div>
-
-      </div>
+      )}
 
       {/* ── 3. Total Factory Reset Confirmation Modal ── */}
       {showTotalResetModal && (

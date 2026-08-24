@@ -3,7 +3,8 @@ import { useParams, Link, useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { isStoreVisibleForStudent } from '../utils/storeConfig';
 import { doc, onSnapshot, updateDoc, setDoc, addDoc, increment, arrayUnion, arrayRemove, collection, query, where, getDocs, serverTimestamp, db, runTransaction, getDoc, deleteDoc, writeBatch, deleteField } from '../firebase';
-import { ArrowRight, Edit, Save, X, Plus, Check, CalendarDays, Key, Smartphone, MapPin, User, Hash, Info, Star, Trash2, Activity, Heart, BookOpen, Award, ShoppingCart, PhoneCall, Clock, Home, AlertCircle, AlertTriangle, CheckCircle, XCircle } from 'lucide-react';
+import { ArrowRight, Edit, Save, X, Plus, Check, CalendarDays, Key, Smartphone, MapPin, User, Hash, Info, Star, Trash2, Activity, Heart, BookOpen, Award, ShoppingCart, PhoneCall, Clock, Home, AlertCircle, AlertTriangle, CheckCircle, XCircle, Copy, MessageSquare, Users, Sparkles } from 'lucide-react';
+import { logAuditEvent, AUDIT_CATEGORIES } from '../services/auditLogger';
 
 const compressImage = (file, maxWidth = 400, maxHeight = 400) => {
     return new Promise((resolve, reject) => {
@@ -108,13 +109,16 @@ export default function AdminStudentProfile() {
         }
         
         if (isStageServant) {
+            if (Array.isArray(servant?.assignedStages) && servant.assignedStages.length > 0) {
+                return servant.assignedStages.filter(st => Object.keys(STAGE_CLASS_MAP).includes(st));
+            }
             const rawStage = servant?.assignedStage || servant?.grade || '';
             const normalizedRawStage = normalizeArabic(rawStage);
-            let myStage = '';
-            if (normalizedRawStage.includes('ابتدائي')) myStage = 'ابتدائي';
-            else if (normalizedRawStage.includes('اعدادي')) myStage = 'اعدادي';
-            else if (normalizedRawStage.includes('ثانوي')) myStage = 'ثانوي';
-            return myStage ? [myStage] : [];
+            const stages = [];
+            if (normalizedRawStage.includes('ابتدائي')) stages.push('ابتدائي');
+            if (normalizedRawStage.includes('اعدادي')) stages.push('اعدادي');
+            if (normalizedRawStage.includes('ثانوي')) stages.push('ثانوي');
+            return stages.length > 0 ? stages : [];
         }
         
         if (isClassServant) {
@@ -133,7 +137,7 @@ export default function AdminStudentProfile() {
     };
 
     const allowedStages = getStagesForServant();
-    const shouldDisableStageDropdown = isStageServant || (isClassServant && allowedStages.length <= 1);
+    const shouldDisableStageDropdown = !isGeneralAdmin && allowedStages.length <= 1;
 
     const [student, setStudent] = useState(null);
     const [loading, setLoading] = useState(true);
@@ -174,6 +178,7 @@ export default function AdminStudentProfile() {
         ? /^\d*$/.test(attendancePointsInput)
         : /^\d+$/.test(attendancePointsInput);
     const [toast, setToast] = useState({ show: false, message: '', type: 'success' });
+    const [copiedParentPin, setCopiedParentPin] = useState(false);
     const showToast = (message, type = 'success') => {
         setToast({ show: true, message, type });
         setTimeout(() => {
@@ -328,6 +333,11 @@ export default function AdminStudentProfile() {
                         return [''];
                     };
 
+                    let resolvedParentPassword = data.parentPassword || '';
+                    if (!resolvedParentPassword) {
+                        resolvedParentPassword = Math.floor(10000 + Math.random() * 90000).toString();
+                    }
+
                     setFormData({
                         name: data.name || '',
                         code: data.code || '',
@@ -339,6 +349,7 @@ export default function AdminStudentProfile() {
                         assignedClass: data.assignedClass || '',
                         notes: data.notes || '',
                         password: data.password || data.code || '',
+                        parentPassword: resolvedParentPassword,
                         phone: data.phone || '',
                         address: data.address || '',
                         parentsContacts: data.parentsContacts || [],
@@ -387,6 +398,7 @@ export default function AdminStudentProfile() {
 
             const finalData = {
                 ...formData,
+                parentPassword: formData.parentPassword || '',
                 phones: (formData.phones || []).filter(p => p.trim() !== ''),
                 addresses: (formData.addresses || []).filter(a => a.trim() !== ''),
                 parentsContacts: (formData.parentsContacts || []).filter(c => c.phone && c.phone.trim() !== ''),
@@ -432,6 +444,13 @@ export default function AdminStudentProfile() {
                 reason: 'إضافة عامة من صفحة الملف الشخصي',
                 createdAt: serverTimestamp()
             });
+            logAuditEvent({
+                action: 'إضافة نقاط لطالب',
+                category: AUDIT_CATEGORIES.POINTS,
+                details: `تمت إضافة (${pointAmount}) نقطة للمخدوم "${student?.name || id}" يدوياً من بروفايل الطالب`,
+                targetName: student?.name || id,
+                targetId: id
+            });
             setPointAmount(0);
             showToast('تم إضافة الصفات بنجاح ✅', 'success');
         } catch (error) {
@@ -459,6 +478,13 @@ export default function AdminStudentProfile() {
                 points: -Number(pointAmount),
                 reason: 'خصم عام من صفحة الملف الشخصي',
                 createdAt: serverTimestamp()
+            });
+            logAuditEvent({
+                action: 'خصم نقاط من طالب',
+                category: AUDIT_CATEGORIES.POINTS,
+                details: `تم خصم (${pointAmount}) نقطة من المخدوم "${student?.name || id}" يدوياً من بروفايل الطالب`,
+                targetName: student?.name || id,
+                targetId: id
             });
             setPointAmount(0);
             showToast('تم خصم الصفات بنجاح ✅', 'success');
@@ -1059,7 +1085,85 @@ export default function AdminStudentProfile() {
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                                 {renderInput('الاسم', 'name', <User size={16}/>)}
                                 {renderInput('الكود', 'code', <Hash size={16}/>)}
-                                {renderInput('كلمة المرور', 'password', <Key size={16}/>)}
+                                {renderInput('كلمة المرور (المخدوم)', 'password', <Key size={16}/>)}
+
+                                {/* ── كلمة سر ولي الأمر ── */}
+                                <div className="space-y-2">
+                                    <label className="text-slate-500 dark:text-slate-400 text-sm font-semibold tracking-wide mb-1.5 flex items-center justify-between">
+                                        <span className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-bold">
+                                            <Users size={16}/> كلمة سر ولي الأمر
+                                        </span>
+                                        {editMode && (
+                                            <button
+                                                type="button"
+                                                onClick={() => setFormData({ ...formData, parentPassword: Math.floor(10000 + Math.random() * 90000).toString() })}
+                                                className="text-xs font-bold text-emerald-600 dark:text-emerald-400 hover:underline flex items-center gap-1 cursor-pointer"
+                                            >
+                                                <span>توليد تلقائي 🎲</span>
+                                            </button>
+                                        )}
+                                    </label>
+                                    {editMode ? (
+                                        <div className="flex items-center gap-2">
+                                            <input
+                                                className="w-full px-5 py-3 bg-slate-50 border border-slate-200 dark:border-slate-700 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 rounded-xl font-bold text-slate-800 dark:text-slate-100 outline-none transition-all dark:bg-[#0f172a] text-center tracking-wider text-base"
+                                                type="text"
+                                                value={formData.parentPassword || ''}
+                                                onChange={e => setFormData({ ...formData, parentPassword: e.target.value })}
+                                                placeholder="أدخل كلمة سر ولي الأمر"
+                                            />
+                                        </div>
+                                    ) : (
+                                        <div className="bg-emerald-50/60 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-800/60 rounded-xl p-2.5 flex items-center justify-between gap-3 shadow-inner">
+                                            <div className="flex items-center gap-2 min-w-0 pr-2">
+                                                <span className="text-base font-black text-emerald-700 dark:text-emerald-300 tracking-wider" dir="ltr">
+                                                    {student.parentPassword || formData.parentPassword || 'غير مسجل'}
+                                                </span>
+                                            </div>
+                                            <div className="flex items-center gap-1.5 shrink-0">
+                                                {/* Copy Button */}
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        const pin = student.parentPassword || formData.parentPassword;
+                                                        if (pin) {
+                                                            navigator.clipboard.writeText(pin);
+                                                            setCopiedParentPin(true);
+                                                            showToast('تم نسخ كلمة سر ولي الأمر 📋', 'success');
+                                                            setTimeout(() => setCopiedParentPin(false), 2000);
+                                                        }
+                                                    }}
+                                                    title="نسخ كلمة سر ولي الأمر"
+                                                    className="p-2 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg border border-slate-200 dark:border-slate-700 transition-all cursor-pointer shadow-xs"
+                                                >
+                                                    {copiedParentPin ? <Check size={15} className="text-emerald-500" /> : <Copy size={15} />}
+                                                </button>
+
+                                                {/* Send to Parent via WhatsApp */}
+                                                {(() => {
+                                                    const parentPhone = (student.parentsContacts && student.parentsContacts[0]?.phone) || student.parentPhone || student.phone || (student.phones && student.phones[0]);
+                                                    if (!parentPhone) return null;
+                                                    let cleanP = parentPhone.replace(/\D/g, '');
+                                                    if (cleanP.startsWith('01')) cleanP = '20' + cleanP.substring(1);
+                                                    const pin = student.parentPassword || formData.parentPassword;
+                                                    const msg = `سلام ونعمة يا فندم 🌸\nكلمة سر ولي الأمر الخاصة بمتابعة ابنكم/ابنتكم ${student.name} على تطبيق خدمتي هي:\n\n🔑 كلمة السر (اضغط عليها لنسخها):\n\`${pin}\`\n\n📱 رابط تسجيل الدخول:\n${window.location.origin}/parent/login`;
+                                                    return (
+                                                        <a
+                                                            href={`https://api.whatsapp.com/send?phone=${cleanP}&text=${encodeURIComponent(msg)}`}
+                                                            target="_blank"
+                                                            rel="noopener noreferrer"
+                                                            title="إرسال الباسورد لولي الأمر على واتساب"
+                                                            className="py-1.5 px-3 bg-[#25D366] hover:bg-[#20bd5a] text-white rounded-lg shadow-xs transition-all cursor-pointer flex items-center gap-1 text-xs font-bold"
+                                                        >
+                                                            <MessageSquare size={14} />
+                                                            <span className="hidden sm:inline">إرسال لواتساب</span>
+                                                        </a>
+                                                    );
+                                                })()}
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
                                 <div className="space-y-2">
                                     <label className="text-slate-500 dark:text-slate-400 text-sm font-semibold tracking-wide mb-1.5 flex items-center gap-1.5 justify-start">
                                         <Info size={16}/> المرحلة الدراسية

@@ -127,19 +127,57 @@ export default function AdminAttendance() {
     const isFilterInitialized = useRef(false);
     const prevUserIdRef = useRef(null);
 
-    let myStage = 'ابتدائي';
-    const rawStage = servant ? (servant.assignedStage || servant.grade || '') : '';
-    if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) {
-        myStage = 'ابتدائي';
-    } else if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) {
-        myStage = 'اعدادي';
-    } else if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) {
-        myStage = 'ثانوي';
-    }
+    const allowedStages = useMemo(() => {
+        if (isGeneralAdmin) return Object.keys(STAGE_CLASS_MAP);
+        if (!servant) return [];
+        if (Array.isArray(servant.assignedStages) && servant.assignedStages.length > 0) {
+            const stages = servant.assignedStages.filter(st => Object.keys(STAGE_CLASS_MAP).includes(st));
+            if (stages.length > 0) return stages;
+        }
+        const rawStage = servant.assignedStage || servant.grade || '';
+        const stages = [];
+        if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) stages.push('ابتدائي');
+        if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) stages.push('اعدادي');
+        if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) stages.push('ثانوي');
+        
+        const allClasses = [
+            ...(Array.isArray(servant.managedClasses) ? servant.managedClasses : []),
+            ...(Array.isArray(servant.myClasses) ? servant.myClasses : []),
+            servant.assignedClass,
+            servant.assignment,
+            ...(authorizedClasses || [])
+        ].filter(Boolean);
+        
+        if (stages.length === 0 && allClasses.length > 0) {
+            Object.entries(STAGE_CLASS_MAP).forEach(([st, classes]) => {
+                if (classes.some(c => allClasses.includes(c))) stages.push(st);
+            });
+        }
+        return stages.length > 0 ? stages : Object.keys(STAGE_CLASS_MAP);
+    }, [isGeneralAdmin, servant, authorizedClasses]);
 
-    const myClass = servant ? (servant.assignedClass || servant.assignment || '') : '';
-    const myClasses = authorizedClasses || [];
+    let myStage = allowedStages[0] || 'ابتدائي';
 
+    const allAuthorizedClasses = useMemo(() => {
+        if (isGeneralAdmin) return Object.values(STAGE_CLASS_MAP).flat();
+        if (!servant) return [];
+        if (isStageServant) {
+            const managed = Array.isArray(servant.managedClasses) && servant.managedClasses.length > 0
+                ? servant.managedClasses
+                : [];
+            if (managed.length > 0) return managed;
+            return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+        }
+        const myClasses = authorizedClasses && authorizedClasses.length > 0
+            ? authorizedClasses
+            : (servant.myClasses && servant.myClasses.length > 0
+                ? servant.myClasses
+                : (servant.assignedClass || servant.assignment ? [servant.assignedClass || servant.assignment] : []));
+        if (myClasses.length > 0) return myClasses;
+        return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+    }, [isGeneralAdmin, servant, isStageServant, allowedStages, authorizedClasses]);
+
+    const myClasses = allAuthorizedClasses;
     const myClassesKey = useMemo(() => myClasses.join(','), [myClasses]);
 
     const initialFriday = String(getClosestFridayInMonth(todayDate.getFullYear(), todayDate.getMonth() + 1, todayDate.getDate()));
@@ -177,12 +215,15 @@ export default function AdminAttendance() {
             const visibleStudents = isGeneralAdmin
                 ? list
                 : list.filter(st => {
-                    const studentClass = st.assignedClass || '';
+                    const studentClass = normalizeArabic(st.assignedClass || '');
+                    const studentGrade = normalizeArabic(st.schoolGrade || '');
                     if (isStageServant) {
-                        const allowedClasses = STAGE_CLASS_MAP[myStage] || [];
-                        return allowedClasses.includes(studentClass);
+                        const allowedStageClasses = allowedStages.flatMap(stg => STAGE_CLASS_MAP[stg] || []).map(normalizeArabic);
+                        const normAllowedStages = allowedStages.map(normalizeArabic);
+                        return normAllowedStages.includes(studentGrade) || allowedStageClasses.includes(studentClass);
                     } else {
-                        return myClasses.includes(studentClass);
+                        const normAuthClasses = allAuthorizedClasses.map(normalizeArabic);
+                        return normAuthClasses.includes(studentClass);
                     }
                 });
 
@@ -194,7 +235,7 @@ export default function AdminAttendance() {
         });
 
         return () => unsub();
-    }, [isGeneralAdmin, isServant, isStageServant, myStage, myClassesKey, authLoading, navigate]);
+    }, [isGeneralAdmin, isServant, isStageServant, allowedStages, allAuthorizedClasses, authLoading, navigate]);
 
     // عسكري حراسة ذكي لتصفير وتثبيت فلاتر الصفحة بأمان ومنع اللووب الدائري
     useEffect(() => {
@@ -214,87 +255,36 @@ export default function AdminAttendance() {
         const storedStage = localStorage.getItem('selectedStageFilter');
         const storedClass = localStorage.getItem('selectedClassFilter');
 
-        if (prefilledStage && prefilledClass) {
-            setSelectedStage(prefilledStage);
-            setSelectedClass(prefilledClass);
-            setFilters(prev => ({
-                ...prev,
-                grade: prefilledClass
-            }));
-            setAppliedFilters({
-                day: String(todayDate.getDate()),
-                month: String(todayDate.getMonth() + 1),
-                year: String(todayDate.getFullYear()),
-                status: 'attended',
-                grade: prefilledClass,
-                searchMode: 'single',
-                startDay: String(oneMonthAgo.getDate()),
-                startMonth: String(oneMonthAgo.getMonth() + 1),
-                startYear: String(oneMonthAgo.getFullYear()),
-                endDay: String(todayDate.getDate()),
-                endMonth: String(todayDate.getMonth() + 1),
-                endYear: String(todayDate.getFullYear())
-            });
-            isFilterInitialized.current = true;
-            window.history.replaceState({}, document.title);
-            return;
-        } else if (storedStage || storedClass) {
-            let stageToUse = storedStage || 'ابتدائي';
-            let classToUse = storedClass || '';
+        const stageToUse = (prefilledStage && (prefilledStage === '' || allowedStages.includes(prefilledStage)))
+            ? prefilledStage
+            : ((storedStage && (storedStage === '' || allowedStages.includes(storedStage)))
+                ? storedStage
+                : (allowedStages.length > 1 ? '' : (allowedStages[0] || '')));
 
-            if (!isGeneralAdmin) {
-                stageToUse = myStage;
-                if (classToUse !== '' && !myClasses.includes(classToUse)) {
-                    classToUse = myClasses[0] || '';
-                }
-            }
+        const stageCls = stageToUse ? (STAGE_CLASS_MAP[stageToUse] || []) : allAuthorizedClasses;
+        const validClasses = allAuthorizedClasses.filter(c => !stageToUse || stageCls.includes(c));
 
-            setSelectedStage(stageToUse);
-            setSelectedClass(classToUse);
-            setFilters(prev => ({
-                ...prev,
-                grade: classToUse
-            }));
-            setAppliedFilters({
-                day: String(todayDate.getDate()),
-                month: String(todayDate.getMonth() + 1),
-                year: String(todayDate.getFullYear()),
-                status: 'attended',
-                grade: classToUse,
-                searchMode: 'single',
-                startDay: String(oneMonthAgo.getDate()),
-                startMonth: String(oneMonthAgo.getMonth() + 1),
-                startYear: String(oneMonthAgo.getFullYear()),
-                endDay: String(todayDate.getDate()),
-                endMonth: String(todayDate.getMonth() + 1),
-                endYear: String(todayDate.getFullYear())
-            });
-            isFilterInitialized.current = true;
-            return;
+        let classToUse = '';
+        if (prefilledClass && (prefilledClass === '' || validClasses.includes(prefilledClass))) {
+            classToUse = prefilledClass;
+        } else if (storedClass && (storedClass === '' || validClasses.includes(storedClass))) {
+            classToUse = storedClass;
+        } else if (validClasses.length === 1 && !isGeneralAdmin && !isStageServant) {
+            classToUse = validClasses[0];
         }
 
-        let resolvedStage = 'ابتدائي';
-        let resolvedClass = '';
-
-        if (!isGeneralAdmin) {
-            resolvedStage = myStage;
-            resolvedClass = myClasses.length > 1 ? '' : (myClasses[0] || '');
-        }
-
-        setSelectedStage(resolvedStage);
-        setSelectedClass(resolvedClass);
-
+        setSelectedStage(stageToUse);
+        setSelectedClass(classToUse);
         setFilters(prev => ({
             ...prev,
-            grade: resolvedClass
+            grade: classToUse
         }));
-
         setAppliedFilters({
             day: initialFriday,
             month: String(todayDate.getMonth() + 1),
             year: String(todayDate.getFullYear()),
             status: 'attended',
-            grade: resolvedClass,
+            grade: classToUse,
             searchMode: 'single',
             startDay: initialStartFriday,
             startMonth: String(oneMonthAgo.getMonth() + 1),
@@ -305,21 +295,12 @@ export default function AdminAttendance() {
         });
 
         isFilterInitialized.current = true;
-    }, [isServant, servant, isGeneralAdmin, authLoading, user, myStage, isStageServant, myClassesKey, location]);
+    }, [isServant, servant, isGeneralAdmin, authLoading, user, allowedStages, allAuthorizedClasses, isStageServant, location]);
 
     // ربط الفصل المختار بحقل التصفية الداخلي بشكل مستقر
     useEffect(() => {
         setFilters(prev => ({ ...prev, grade: selectedClass }));
     }, [selectedClass]);
-
-    useEffect(() => {
-        if (!isGeneralAdmin && myClasses.length > 0) {
-            if (selectedClass !== '' && !myClasses.includes(selectedClass)) {
-                setSelectedClass(myClasses[0]);
-                localStorage.setItem('selectedClassFilter', myClasses[0]);
-            }
-        }
-    }, [isGeneralAdmin, myClassesKey, selectedClass]);
 
     useEffect(() => {
         const originalTitle = document.title;
@@ -526,8 +507,9 @@ export default function AdminAttendance() {
                 return false;
             }
 
-            if (isGeneralAdmin && selectedStage) {
-                if (student.schoolGrade !== selectedStage) return false;
+            if (selectedStage) {
+                const stageClasses = STAGE_CLASS_MAP[selectedStage] || [];
+                if (student.schoolGrade !== selectedStage && !stageClasses.includes(student.assignedClass)) return false;
             }
 
             const studentClass = student.assignedClass || '';
@@ -757,72 +739,56 @@ export default function AdminAttendance() {
                     {/* Stage Selector */}
                     <div className="space-y-2 border-r border-slate-100 dark:border-slate-800 pr-4">
                         <label className="text-xs font-bold text-slate-500 dark:text-slate-400">المرحلة الدراسية</label>
-                        {isGeneralAdmin ? (
-                            <select
-                                className="w-full p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
-                                value={selectedStage}
-                                onChange={(e) => {
-                                    const nextStage = e.target.value;
-                                    setSelectedStage(nextStage);
-                                    localStorage.setItem('selectedStageFilter', nextStage);
-                                    setSelectedClass('');
-                                    localStorage.setItem('selectedClassFilter', '');
-                                }}
-                            >
-                                {Object.keys(STAGE_CLASS_MAP).map(stage => (
-                                    <option key={stage} value={stage}>{stage}</option>
-                                ))}
-                            </select>
-                        ) : (
-                            <div className="w-full bg-slate-50 dark:bg-[#0f172a]/60 border border-slate-200 dark:border-slate-800 rounded-xl p-3 text-slate-900 dark:text-slate-100 font-bold">
-                                {selectedStage || 'غير محدد'}
-                            </div>
-                        )}
+                        <select
+                            className="w-full p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer disabled:opacity-75 disabled:cursor-not-allowed"
+                            value={selectedStage}
+                            onChange={(e) => {
+                                const nextStage = e.target.value;
+                                setSelectedStage(nextStage);
+                                localStorage.setItem('selectedStageFilter', nextStage);
+                                setSelectedClass('');
+                                localStorage.setItem('selectedClassFilter', '');
+                            }}
+                            disabled={!isGeneralAdmin && allowedStages.length <= 1}
+                        >
+                            {allowedStages.length > 1 && <option value="">كل المراحل</option>}
+                            {allowedStages.map(stage => (
+                                <option key={stage} value={stage}>{stage}</option>
+                            ))}
+                        </select>
                     </div>
 
                     {/* Class Selector */}
                     <div className="space-y-2 border-r border-slate-100 dark:border-slate-800 pr-4">
                         <label className="text-xs font-bold text-slate-500 dark:text-slate-400 font-semibold text-sm mb-1.5 block">الفصل</label>
-                        {isGeneralAdmin ? (
-                            <select
-                                className="w-full p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
-                                value={selectedClass}
-                                onChange={(e) => {
-                                    const nextClass = e.target.value;
-                                    setSelectedClass(nextClass);
-                                    localStorage.setItem('selectedClassFilter', nextClass);
-                                }}
-                            >
-                                <option value="">كل الفصول</option>
-                                {(STAGE_CLASS_MAP[selectedStage] || []).map(cls => (
-                                    <option key={cls} value={cls}>{cls}</option>
-                                ))}
-                            </select>
-                        ) : (
-                            <select
-                                className="w-full p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
-                                value={selectedClass}
-                                onChange={(e) => {
-                                    const nextClass = e.target.value;
-                                    setSelectedClass(nextClass);
-                                    localStorage.setItem('selectedClassFilter', nextClass);
-                                }}
-                            >
-                                {myClasses.length > 1 && <option value="">كل الفصول</option>}
-                                {myClasses.map(cls => (
-                                    <option key={cls} value={cls}>{cls}</option>
-                                ))}
-                            </select>
-                        )}
+                        <select
+                            className="w-full p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer disabled:opacity-75 disabled:cursor-not-allowed"
+                            value={selectedClass}
+                            onChange={(e) => {
+                                const nextClass = e.target.value;
+                                setSelectedClass(nextClass);
+                                localStorage.setItem('selectedClassFilter', nextClass);
+                            }}
+                            disabled={!isGeneralAdmin && ((selectedStage ? (STAGE_CLASS_MAP[selectedStage] || []).filter(cls => isGeneralAdmin || isStageServant || allAuthorizedClasses.includes(cls)) : allAuthorizedClasses).length <= 1)}
+                        >
+                            <option value="">{selectedStage ? 'كل فصول المرحلة' : 'كل الفصول'}</option>
+                            {(
+                                selectedStage 
+                                    ? (STAGE_CLASS_MAP[selectedStage] || []).filter(cls => isGeneralAdmin || isStageServant || allAuthorizedClasses.includes(cls))
+                                    : allAuthorizedClasses
+                            ).map(cls => (
+                                <option key={cls} value={cls}>{cls}</option>
+                            ))}
+                        </select>
                     </div>
 
                     {/* Date Filters */}
                     {filters.searchMode === 'single' ? (
-                        <div className="space-y-2 border-r border-slate-100 dark:border-slate-800 pr-4 lg:col-span-2">
+                        <div className="space-y-2 border-r border-slate-100 dark:border-slate-800 pr-4 sm:col-span-2 lg:col-span-2">
                             <label className="text-xs font-bold text-slate-500 dark:text-slate-400 block mb-2">التاريخ (أيام الجمعة)</label>
-                            <div className="flex gap-2">
+                            <div className="flex gap-1.5 sm:gap-2">
                                 <select 
-                                    className="w-1/3 p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-center text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                                    className="flex-1 min-w-0 px-1 sm:px-3 py-2.5 sm:py-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-center text-xs sm:text-sm text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
                                     value={filters.day}
                                     onChange={(e) => setFilters({ ...filters, day: e.target.value })}
                                 >
@@ -832,7 +798,7 @@ export default function AdminAttendance() {
                                 </select>
                                 
                                 <select 
-                                    className="w-1/3 p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-center text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                                    className="flex-1 min-w-0 px-1 sm:px-3 py-2.5 sm:py-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-center text-xs sm:text-sm text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
                                     value={filters.month}
                                     onChange={(e) => {
                                         const newMonth = e.target.value;
@@ -844,7 +810,7 @@ export default function AdminAttendance() {
                                 </select>
                                 
                                 <select 
-                                    className="w-1/3 p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-center text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                                    className="flex-1 min-w-0 px-1 sm:px-3 py-2.5 sm:py-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-center text-xs sm:text-sm text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
                                     value={filters.year}
                                     onChange={(e) => {
                                         const newYear = e.target.value;
@@ -858,11 +824,11 @@ export default function AdminAttendance() {
                         </div>
                     ) : (
                         <>
-                            <div className="space-y-2 border-r border-slate-100 dark:border-slate-800 pr-4 lg:col-span-2">
+                            <div className="space-y-2 border-r border-slate-100 dark:border-slate-800 pr-4 sm:col-span-2 lg:col-span-2">
                                 <label className="text-xs font-bold text-slate-500 dark:text-slate-400 block mb-2">من تاريخ (الجمعة)</label>
-                                <div className="flex gap-2">
+                                <div className="flex gap-1.5 sm:gap-2">
                                     <select 
-                                        className="w-1/3 p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-center text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                                        className="flex-1 min-w-0 px-1 sm:px-3 py-2.5 sm:py-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-center text-xs sm:text-sm text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
                                         value={filters.startDay}
                                         onChange={(e) => setFilters({ ...filters, startDay: e.target.value })}
                                     >
@@ -871,7 +837,7 @@ export default function AdminAttendance() {
                                         ))}
                                     </select>
                                     <select 
-                                        className="w-1/3 p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-center text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                                        className="flex-1 min-w-0 px-1 sm:px-3 py-2.5 sm:py-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-center text-xs sm:text-sm text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
                                         value={filters.startMonth}
                                         onChange={(e) => {
                                             const newMonth = e.target.value;
@@ -882,7 +848,7 @@ export default function AdminAttendance() {
                                         {months.map(m => <option key={m} value={m}>شهر {m}</option>)}
                                     </select>
                                     <select 
-                                        className="w-1/3 p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-center text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                                        className="flex-1 min-w-0 px-1 sm:px-3 py-2.5 sm:py-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-center text-xs sm:text-sm text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
                                         value={filters.startYear}
                                         onChange={(e) => {
                                             const newYear = e.target.value;
@@ -894,11 +860,11 @@ export default function AdminAttendance() {
                                     </select>
                                 </div>
                             </div>
-                            <div className="space-y-2 border-r border-slate-100 dark:border-slate-800 pr-4 lg:col-span-2">
+                            <div className="space-y-2 border-r border-slate-100 dark:border-slate-800 pr-4 sm:col-span-2 lg:col-span-2">
                                 <label className="text-xs font-bold text-slate-500 dark:text-slate-400 block mb-2">إلى تاريخ (الجمعة)</label>
-                                <div className="flex gap-2">
+                                <div className="flex gap-1.5 sm:gap-2">
                                     <select 
-                                        className="w-1/3 p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-center text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                                        className="flex-1 min-w-0 px-1 sm:px-3 py-2.5 sm:py-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-center text-xs sm:text-sm text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
                                         value={filters.endDay}
                                         onChange={(e) => setFilters({ ...filters, endDay: e.target.value })}
                                     >
@@ -907,7 +873,7 @@ export default function AdminAttendance() {
                                         ))}
                                     </select>
                                     <select 
-                                        className="w-1/3 p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-center text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                                        className="flex-1 min-w-0 px-1 sm:px-3 py-2.5 sm:py-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-center text-xs sm:text-sm text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
                                         value={filters.endMonth}
                                         onChange={(e) => {
                                             const newMonth = e.target.value;
@@ -918,7 +884,7 @@ export default function AdminAttendance() {
                                         {months.map(m => <option key={m} value={m}>شهر {m}</option>)}
                                     </select>
                                     <select 
-                                        className="w-1/3 p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-center text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                                        className="flex-1 min-w-0 px-1 sm:px-3 py-2.5 sm:py-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-center text-xs sm:text-sm text-slate-700 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
                                         value={filters.endYear}
                                         onChange={(e) => {
                                             const newYear = e.target.value;

@@ -11,13 +11,14 @@ import { useAuth } from '../context/AuthContext';
  * /admin/* → الخادم العام وأمين المرحلة (حيث يعرض كل منهما لوحته المخصصة)
  */
 const ProtectedRoute = ({ children }) => {
-  const { isGeneralAdmin, isStageServant, isServant, isStudent, servant, student, servantIdState, studentId, loading, logout, pageLocks } = useAuth();
+  const { isGeneralAdmin, isStageServant, isServant, isStudent, isParent, servant, student, parent, servantIdState, studentId, parentId, loading, logout, pageLocks } = useAuth();
   const location = useLocation();
 
   // حارس التحميل الصارم - انتشال حالة جاري التحميل لمنع طرد الحساب أثناء جلب بيانات الفايرستور
   const isAccountLoading = loading || 
     (!!servantIdState && !servant) || 
     (!!studentId && !student) ||
+    (!!parentId && !parent) ||
     servant === undefined;
 
   if (isAccountLoading) {
@@ -31,8 +32,49 @@ const ProtectedRoute = ({ children }) => {
 
   const path = location.pathname;
 
-  // ── اعتراض الصفحات المغلقة مؤقتاً للخدام والمخدومين (مع تخطي الأدمن العام) ──
+  // ── اعتراض الصفحات المغلقة مؤقتاً للخدام والمخدومين وأولياء الأمور (مع تخطي الأدمن العام) ──
   if (!isGeneralAdmin && pageLocks) {
+    // 1. Full Platform Maintenance Mode
+    if (pageLocks.maintenance_mode && pageLocks.maintenance_mode.isLocked) {
+      const lockInfo = pageLocks.maintenance_mode;
+      return (
+        <div className="min-h-[70vh] flex items-center justify-center bg-slate-50 dark:bg-[#0f172a] p-4 text-slate-800 dark:text-slate-200" dir="rtl">
+          <div className="w-full max-w-lg bg-white dark:bg-[#1e293b] p-8 rounded-3xl shadow-2xl border border-amber-500/30 text-center space-y-6 animate-in fade-in zoom-in-95 duration-300">
+            <div className="bg-amber-100 dark:bg-amber-500/10 w-20 h-20 rounded-2xl flex items-center justify-center mx-auto shadow-inner text-amber-500 animate-pulse">
+              <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-10 h-10">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M11.42 15.17 17.25 21A2.67 2.67 0 0 0 21 17.25l-5.877-5.877M11.42 15.17l2.496-3.03c.317-.384.74-.626 1.208-.766M11.42 15.17l-4.655 5.653a2.548 2.548 0 1 1-3.586-3.586l6.837-5.63m5.108-.233c.55-.164 1.163-.188 1.743-.07a4.5 4.5 0 0 0 4.486-6.336l-3.276 3.277a3.004 3.004 0 0 1-2.25-2.25l3.276-3.276a4.5 4.5 0 0 0-6.336 4.486c.091.442.26 1.05.657 1.743Z" />
+              </svg>
+            </div>
+            
+            <div className="space-y-3">
+              <span className="inline-block px-3 py-1 bg-amber-500/10 text-amber-600 dark:text-amber-400 text-xs font-black rounded-full border border-amber-500/20">
+                🚨 وضع الصيانة والتحديث الشامل
+              </span>
+              <h1 className="text-xl font-black text-slate-900 dark:text-white">المنصة في وضع الصيانة والتحديث المؤقت</h1>
+              <div className="p-4 bg-slate-50 dark:bg-[#0f172a] rounded-2xl border border-slate-150 dark:border-slate-800">
+                <p className="text-slate-600 dark:text-slate-300 font-bold leading-relaxed text-sm">
+                  {lockInfo.message || 'المنصة تخضع لعمليات صيانة وتحديث دورية لتقديم خدمة أفضل. سنعود للعمل قريباً جداً.'}
+                </p>
+              </div>
+              <p className="text-[11px] text-slate-400 dark:text-slate-500 font-medium">
+                شكراً لتفهمكم ومحبتكم! 🛠️✨
+              </p>
+            </div>
+
+            <div className="pt-4 border-t border-slate-100 dark:border-slate-800 flex justify-center">
+              <button
+                onClick={() => window.location.reload()}
+                className="py-2.5 px-6 bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs rounded-xl shadow-lg transition-all active:scale-[0.98] cursor-pointer"
+              >
+                إعادة المحاولة 🔄
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // 2. Individual Page Locks
     const matchedLockInfo = Object.values(pageLocks).find(lockInfo => {
       if (!lockInfo || !lockInfo.isLocked || !lockInfo.path) return false;
       return path === lockInfo.path || path.startsWith(lockInfo.path + '/');
@@ -139,7 +181,13 @@ const ProtectedRoute = ({ children }) => {
       </div>
     );
   }
-  console.log("Route Guard Check -> User:", servant?.name || "خادم عام/مجهول", "isGeneralAdmin:", isGeneralAdmin, "isStageServant:", isStageServant, "Path:", path);
+  console.log("Route Guard Check -> User:", servant?.name || "خادم عام/مجهول", "isGeneralAdmin:", isGeneralAdmin, "isStageServant:", isStageServant, "isParent:", isParent, "Path:", path);
+
+  // ── 0.5. مسارات أولياء الأمور (/parent/*) ───────────────────────────────────────
+  if (path.startsWith('/parent')) {
+    if (!isParent && !isGeneralAdmin) return <Navigate to="/parent/login" replace />;
+    return children;
+  }
 
   // ── 1. مسارات المخدومين / الطلاب ──────────────────────────────────────────────
   if (path.startsWith('/student')) {
@@ -167,7 +215,7 @@ const ProtectedRoute = ({ children }) => {
   }
 
   // ── 5. حماية التراجع لأي مسار آخر غير معرف ──────────────────────────────────────
-  if (!isGeneralAdmin && !isServant && !isStudent) {
+  if (!isGeneralAdmin && !isServant && !isStudent && !isParent) {
     return <Navigate to="/login" replace />;
   }
 

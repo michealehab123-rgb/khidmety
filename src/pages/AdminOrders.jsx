@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { collection, query, orderBy, onSnapshot, doc, updateDoc, deleteDoc, runTransaction, serverTimestamp, db } from '../firebase';
 import { ShoppingCart, Check, Clock, Package, Printer, Undo, RotateCcw } from 'lucide-react';
 import { Navigate } from 'react-router-dom';
@@ -30,6 +30,55 @@ export default function AdminOrders() {
     const [classFilter, setClassFilter] = useState('all');
     const [initializedForId, setInitializedForId] = useState(null);
 
+    const allowedStages = useMemo(() => {
+        if (isGeneralAdmin) return Object.keys(STAGE_CLASS_MAP);
+        if (!servant) return [];
+        if (Array.isArray(servant.assignedStages) && servant.assignedStages.length > 0) {
+            const stages = servant.assignedStages.filter(st => Object.keys(STAGE_CLASS_MAP).includes(st));
+            if (stages.length > 0) return stages;
+        }
+        const rawStage = servant.assignedStage || servant.grade || '';
+        const stages = [];
+        if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) stages.push('ابتدائي');
+        if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) stages.push('اعدادي');
+        if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) stages.push('ثانوي');
+        
+        const allClasses = [
+            ...(Array.isArray(servant.managedClasses) ? servant.managedClasses : []),
+            ...(Array.isArray(servant.myClasses) ? servant.myClasses : []),
+            servant.assignedClass,
+            servant.assignment,
+            ...(authorizedClasses || [])
+        ].filter(Boolean);
+        
+        if (stages.length === 0 && allClasses.length > 0) {
+            Object.entries(STAGE_CLASS_MAP).forEach(([st, classes]) => {
+                if (classes.some(c => allClasses.includes(c))) stages.push(st);
+            });
+        }
+        return stages.length > 0 ? stages : Object.keys(STAGE_CLASS_MAP);
+    }, [isGeneralAdmin, servant, authorizedClasses]);
+
+    const allAuthorizedClasses = useMemo(() => {
+        if (isGeneralAdmin) return Object.values(STAGE_CLASS_MAP).flat();
+        if (!servant) return [];
+        const roleNorm = servant?.role ? normalizeArabic(servant.role) : '';
+        if (roleNorm === 'امين مرحله') {
+            const managed = Array.isArray(servant.managedClasses) && servant.managedClasses.length > 0
+                ? servant.managedClasses
+                : [];
+            if (managed.length > 0) return managed;
+            return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+        }
+        const myClassesList = authorizedClasses && authorizedClasses.length > 0
+            ? authorizedClasses
+            : (servant.myClasses && servant.myClasses.length > 0
+                ? servant.myClasses
+                : (servant.assignedClass || servant.assignment ? [servant.assignedClass || servant.assignment] : []));
+        if (myClassesList.length > 0) return myClassesList;
+        return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+    }, [isGeneralAdmin, servant, allowedStages, authorizedClasses]);
+
     useEffect(() => {
         if (authLoading) return;
 
@@ -39,37 +88,26 @@ export default function AdminOrders() {
         const storedStage = localStorage.getItem('selectedStageFilter');
         const storedClass = localStorage.getItem('selectedClassFilter');
 
-        let stageToUse = storedStage || '';
-        let classToUse = storedClass || 'all';
+        const stageToUse = (storedStage && (storedStage === '' || allowedStages.includes(storedStage)))
+            ? storedStage
+            : (allowedStages.length > 1 ? '' : (allowedStages[0] || ''));
 
-        if (isServant && servant) {
-            const servantStage = servant.assignedStage || servant.grade || '';
-            stageToUse = servantStage;
-            
-            if (classToUse !== 'all' && !authorizedClasses.includes(classToUse)) {
-                classToUse = authorizedClasses.length > 1 ? 'all' : (authorizedClasses[0] || 'all');
-            }
-        } else if (isGeneralAdmin) {
-            if (!stageToUse) {
-                stageToUse = 'ابتدائي';
-            }
+        const stageCls = stageToUse ? (STAGE_CLASS_MAP[stageToUse] || []) : allAuthorizedClasses;
+        const validClasses = allAuthorizedClasses.filter(c => !stageToUse || stageCls.includes(c));
+
+        let classToUse = 'all';
+        if (storedClass && (storedClass === 'all' || storedClass === '' || validClasses.includes(storedClass))) {
+            classToUse = storedClass === '' ? 'all' : storedClass;
+        } else if (validClasses.length === 1 && !isGeneralAdmin) {
+            classToUse = validClasses[0];
         }
 
         setStageFilter(stageToUse);
         setClassFilter(classToUse);
         setInitializedForId(currentUserId);
-    }, [isServant, servant, isGeneralAdmin, authLoading, user, initializedForId]);
+    }, [isServant, servant, isGeneralAdmin, authLoading, user, initializedForId, allowedStages, allAuthorizedClasses]);
 
-    const classesJoin = (authorizedClasses || []).join(',');
-    useEffect(() => {
-        if (!isGeneralAdmin && authorizedClasses && authorizedClasses.length > 0) {
-            if (classFilter !== 'all' && !authorizedClasses.includes(classFilter)) {
-                const defaultClass = authorizedClasses.length > 1 ? 'all' : authorizedClasses[0];
-                setClassFilter(defaultClass);
-                localStorage.setItem('selectedClassFilter', defaultClass === 'all' ? '' : defaultClass);
-            }
-        }
-    }, [isGeneralAdmin, classesJoin, classFilter]);
+
 
     useEffect(() => {
         if ((!user && !isServant) || authLoading) return;
@@ -289,7 +327,7 @@ export default function AdminOrders() {
 
     const isGradeManaged = (gradeName) => {
         if (isGeneralAdmin) return true;
-        return (authorizedClasses || []).includes(gradeName);
+        return allAuthorizedClasses.includes(gradeName);
     };
 
     const getRepresentativeImage = (order) => {
@@ -318,7 +356,7 @@ export default function AdminOrders() {
         const orderClass = getEffectiveClass(o);
         if (!isGradeManaged(orderClass)) return false;
 
-        if (isGeneralAdmin && stageFilter) {
+        if (stageFilter) {
             const allowedClasses = STAGE_CLASS_MAP[stageFilter] || [];
             if (!allowedClasses.includes(orderClass)) return false;
         }
@@ -401,63 +439,45 @@ export default function AdminOrders() {
                         <label className="font-bold text-slate-600 dark:text-slate-400 pt-2.5">تصفية طلبات معرض الصفات:</label>
                         <div className="flex flex-col sm:flex-row gap-3 flex-1 w-full">
                             {/* Stage Selector */}
-                            {isGeneralAdmin ? (
-                                <select
-                                    value={stageFilter}
-                                    onChange={e => {
-                                        const nextStage = e.target.value;
-                                        setStageFilter(nextStage);
-                                        localStorage.setItem('selectedStageFilter', nextStage);
-                                        setClassFilter('all');
-                                        localStorage.setItem('selectedClassFilter', '');
-                                    }}
-                                    className="w-full sm:w-44 p-2 bg-white dark:bg-[#1e293b] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg font-bold outline-none focus:ring-2 focus:ring-blue-500"
-                                >
-                                    <option value="">كل المراحل</option>
-                                    {Object.keys(STAGE_CLASS_MAP).map(s => (
-                                        <option key={s} value={s}>{s}</option>
-                                    ))}
-                                </select>
-                            ) : (
-                                <div className="w-full sm:w-44 p-2 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-slate-700 dark:text-slate-200">
-                                    المرحلة: {stageFilter || 'غير محدد'}
-                                </div>
-                            )}
+                            {/* Stage Selector */}
+                            <select
+                                value={stageFilter}
+                                onChange={e => {
+                                    const nextStage = e.target.value;
+                                    setStageFilter(nextStage);
+                                    localStorage.setItem('selectedStageFilter', nextStage);
+                                    setClassFilter('all');
+                                    localStorage.setItem('selectedClassFilter', '');
+                                }}
+                                disabled={!isGeneralAdmin && allowedStages.length <= 1}
+                                className="w-full sm:w-44 p-2 bg-white dark:bg-[#1e293b] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg font-bold outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-75 disabled:cursor-not-allowed"
+                            >
+                                {allowedStages.length > 1 && <option value="">كل المراحل</option>}
+                                {allowedStages.map(s => (
+                                    <option key={s} value={s}>{s}</option>
+                                ))}
+                            </select>
 
                             {/* Class Selector */}
-                            {isGeneralAdmin ? (
-                                <select
-                                    value={classFilter}
-                                    onChange={e => {
-                                        const nextClass = e.target.value;
-                                        setClassFilter(nextClass);
-                                        localStorage.setItem('selectedClassFilter', nextClass === 'all' ? '' : nextClass);
-                                    }}
-                                    className="w-full sm:w-56 p-2 bg-white dark:bg-[#1e293b] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg font-bold outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
-                                    disabled={!stageFilter}
-                                >
-                                    <option value="all">{stageFilter ? 'كل فصول المرحلة' : 'اختر المرحلة أولاً'}</option>
-                                    {(STAGE_CLASS_MAP[stageFilter] || []).map(cls => (
-                                        <option key={cls} value={cls}>{cls}</option>
-                                    ))}
-                                </select>
-                            ) : (
-                                <select
-                                    value={classFilter}
-                                    onChange={e => {
-                                        const nextClass = e.target.value;
-                                        setClassFilter(nextClass);
-                                        localStorage.setItem('selectedClassFilter', nextClass === 'all' ? '' : nextClass);
-                                    }}
-                                    className="w-full sm:w-56 p-2 bg-white dark:bg-[#1e293b] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg font-bold outline-none focus:ring-2 focus:ring-blue-500"
-                                    disabled={authorizedClasses.length <= 1}
-                                >
-                                    {authorizedClasses.length > 1 && <option value="all">كل الفصول</option>}
-                                    {(authorizedClasses || []).map(cls => (
-                                        <option key={cls} value={cls}>{cls}</option>
-                                    ))}
-                                </select>
-                            )}
+                            <select
+                                value={classFilter}
+                                onChange={e => {
+                                    const nextClass = e.target.value;
+                                    setClassFilter(nextClass);
+                                    localStorage.setItem('selectedClassFilter', nextClass === 'all' ? '' : nextClass);
+                                }}
+                                disabled={!isGeneralAdmin && ((stageFilter ? (STAGE_CLASS_MAP[stageFilter] || []).filter(cls => isGeneralAdmin || allAuthorizedClasses.includes(cls)) : allAuthorizedClasses).length <= 1)}
+                                className="w-full sm:w-56 p-2 bg-white dark:bg-[#1e293b] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg font-bold outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-75 disabled:cursor-not-allowed"
+                            >
+                                <option value="all">{stageFilter ? 'كل فصول المرحلة' : 'كل الفصول'}</option>
+                                {(
+                                    stageFilter 
+                                        ? (STAGE_CLASS_MAP[stageFilter] || []).filter(cls => isGeneralAdmin || allAuthorizedClasses.includes(cls))
+                                        : allAuthorizedClasses
+                                ).map(cls => (
+                                    <option key={cls} value={cls}>{cls}</option>
+                                ))}
+                            </select>
                         </div>
                     </div>
                 ) : null}

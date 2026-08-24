@@ -214,10 +214,56 @@ export default function AdminServants() {
     // Resolve Stage Admin's stage scope
     const rawStage = servant ? (servant.assignedStage || servant.grade || '') : '';
     const normalizedRawStage = normalizeArabic(rawStage);
-    let myStage = 'الكل';
-    if (normalizedRawStage.includes('ابتدائي')) myStage = 'ابتدائي';
-    else if (normalizedRawStage.includes('اعدادي')) myStage = 'اعدادي';
-    else if (normalizedRawStage.includes('ثانوي')) myStage = 'ثانوي';
+
+    const allowedStages = useMemo(() => {
+        if (isGeneralAdmin) return Object.keys(STAGE_CLASS_MAP);
+        if (!servant) return [];
+        if (Array.isArray(servant.assignedStages) && servant.assignedStages.length > 0) {
+            const stages = servant.assignedStages.filter(st => Object.keys(STAGE_CLASS_MAP).includes(st));
+            if (stages.length > 0) return stages;
+        }
+        const rawStage = servant.assignedStage || servant.grade || '';
+        const stages = [];
+        if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) stages.push('ابتدائي');
+        if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) stages.push('اعدادي');
+        if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) stages.push('ثانوي');
+        
+        const allClasses = [
+            ...(Array.isArray(servant.managedClasses) ? servant.managedClasses : []),
+            ...(Array.isArray(servant.myClasses) ? servant.myClasses : []),
+            servant.assignedClass,
+            servant.assignment,
+            ...(authorizedClasses || [])
+        ].filter(Boolean);
+        
+        if (stages.length === 0 && allClasses.length > 0) {
+            Object.entries(STAGE_CLASS_MAP).forEach(([st, classes]) => {
+                if (classes.some(c => allClasses.includes(c))) stages.push(st);
+            });
+        }
+        return stages.length > 0 ? stages : Object.keys(STAGE_CLASS_MAP);
+    }, [isGeneralAdmin, servant, authorizedClasses]);
+
+    let myStage = allowedStages[0] || 'الكل';
+
+    const allAuthorizedClasses = useMemo(() => {
+        if (isGeneralAdmin) return Object.values(STAGE_CLASS_MAP).flat();
+        if (!servant) return [];
+        if (isStageServant) {
+            const managed = Array.isArray(servant.managedClasses) && servant.managedClasses.length > 0
+                ? servant.managedClasses
+                : [];
+            if (managed.length > 0) return managed;
+            return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+        }
+        const myClassesList = authorizedClasses && authorizedClasses.length > 0
+            ? authorizedClasses
+            : (servant.myClasses && servant.myClasses.length > 0
+                ? servant.myClasses
+                : (servant.assignedClass || servant.assignment ? [servant.assignedClass || servant.assignment] : []));
+        if (myClassesList.length > 0) return myClassesList;
+        return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+    }, [isGeneralAdmin, servant, isStageServant, allowedStages, authorizedClasses]);
     
     const [formData, setFormData] = useState({
         name: '',
@@ -228,6 +274,7 @@ export default function AdminServants() {
         password: '',
         role: 'امين فصل',
         assignedStage: '',
+        assignedStages: [],
         assignedClass: '',
         managedClasses: [],
         myClasses: []
@@ -235,14 +282,17 @@ export default function AdminServants() {
 
     // Auto-populate stage for Stage Servant
     useEffect(() => {
-        if (isStageServant && myStage && myStage !== 'الكل') {
+        if (isStageServant && allowedStages.length > 0) {
             setFormData(prev => ({
                 ...prev,
-                assignedStage: myStage
+                assignedStage: allowedStages.join(' - '),
+                assignedStages: allowedStages
             }));
-            setSelectedStage(myStage);
+            if (!selectedStage) {
+                setSelectedStage(allowedStages.length === 1 ? allowedStages[0] : '');
+            }
         }
-    }, [isStageServant, myStage]);
+    }, [isStageServant, allowedStages]);
 
     useEffect(() => {
         const prefilledStage = location.state?.prefilledStage;
@@ -257,16 +307,7 @@ export default function AdminServants() {
 
     const authorizedClassesStr = (authorizedClasses || []).join(',');
     
-    // Default selectedClass for non-general admin
-    useEffect(() => {
-        if (!isGeneralAdmin && authorizedClasses && authorizedClasses.length > 0) {
-            if (authorizedClasses.length === 1) {
-                setSelectedClass(authorizedClasses[0]);
-            } else if (selectedClass !== '' && !authorizedClasses.includes(selectedClass)) {
-                setSelectedClass(authorizedClasses[0]);
-            }
-        }
-    }, [isGeneralAdmin, authorizedClassesStr, selectedClass]);
+
 
     useEffect(() => {
         // Gate 1: Check Auth loading
@@ -307,32 +348,35 @@ export default function AdminServants() {
 
             // Client-Side Scoped Filtering for Stage/Class Admins
             if (!isGeneralAdmin) {
-                const myAuthorizedNorm = (authorizedClasses || []).map(c => normalizeArabic(c));
+                const myAuthorizedNorm = allAuthorizedClasses.map(c => normalizeArabic(c));
+                const allowedStagesNorm = allowedStages.map(s => normalizeArabic(s));
                 list = list.filter(s => {
                     const sRoleNorm = normalizeArabic(s.role || '');
-                    
-                    // Strictly exclude other Stage Admins
                     if (sRoleNorm.includes('مرحله')) return false;
+
+                    const sStage = s.assignedStage || s.grade || '';
+                    const sStages = Array.isArray(s.assignedStages) ? s.assignedStages : (sStage ? sStage.split(/[-–—,،]/).map(x => x.trim()) : []);
+                    const stageMatch = sStages.some(st => allowedStagesNorm.includes(normalizeArabic(st)));
 
                     const sClasses = s.myClasses || (s.assignedClass ? [s.assignedClass] : []);
                     const sClassesNorm = sClasses.map(c => normalizeArabic(c));
                     const sManagedNorm = (s.managedClasses || []).map(c => normalizeArabic(c));
                     const allServantClassesNorm = [...sClassesNorm, ...sManagedNorm];
                     
-                    return allServantClassesNorm.some(cls => myAuthorizedNorm.includes(cls));
+                    return stageMatch || allServantClassesNorm.some(cls => myAuthorizedNorm.includes(cls));
                 });
             }
 
             setServants(list);
             
             // Auto code assignment
-            const targetStage = isStageServant ? myStage : (formData.assignedStage || '');
-            const nextCode = calculateFirstAvailableCode(allList, targetStage);
+            const nextCode = calculateFirstAvailableCode(allList);
             setFormData(prev => ({ 
                 ...prev, 
                 code: nextCode, 
                 password: nextCode,
-                assignedStage: isStageServant ? myStage : prev.assignedStage
+                assignedStage: isStageServant && myStage !== 'الكل' ? myStage : prev.assignedStage,
+                assignedStages: isStageServant && myStage !== 'الكل' ? [myStage] : (prev.assignedStages || (prev.assignedStage ? [prev.assignedStage] : []))
             }));
 
             setServantsLoading(false);
@@ -369,16 +413,22 @@ export default function AdminServants() {
             });
             // Client-Side Scoped Filtering for Stage Admins
             if (!isGeneralAdmin) {
-                const myAuthorizedNorm = (authorizedClasses || []).map(c => normalizeArabic(c));
+                const myAuthorizedNorm = allAuthorizedClasses.map(c => normalizeArabic(c));
+                const allowedStagesNorm = allowedStages.map(s => normalizeArabic(s));
                 list = list.filter(s => {
                     const sRoleNorm = normalizeArabic(s.role || '');
                     if (sRoleNorm.includes('مرحله')) return false;
+
+                    const sStage = s.assignedStage || s.grade || '';
+                    const sStages = Array.isArray(s.assignedStages) ? s.assignedStages : (sStage ? sStage.split(/[-–—,،]/).map(x => x.trim()) : []);
+                    const stageMatch = sStages.some(st => allowedStagesNorm.includes(normalizeArabic(st)));
 
                     const sClasses = s.myClasses || (s.assignedClass ? [s.assignedClass] : []);
                     const sClassesNorm = sClasses.map(c => normalizeArabic(c));
                     const sManagedNorm = (s.managedClasses || []).map(c => normalizeArabic(c));
                     const allServantClassesNorm = [...sClassesNorm, ...sManagedNorm];
-                    return allServantClassesNorm.some(cls => myAuthorizedNorm.includes(cls));
+                    
+                    return stageMatch || allServantClassesNorm.some(cls => myAuthorizedNorm.includes(cls));
                 });
             }
             setPendingServants(list);
@@ -426,12 +476,14 @@ export default function AdminServants() {
     }
 
     const handleRoleChange = (newRole) => {
-        const nextStage = isStageServant ? myStage : '';
-        const nextCode = calculateFirstAvailableCode(allServants, nextStage);
+        const nextStages = isStageServant && myStage && myStage !== 'الكل' ? [myStage] : (formData.assignedStages || []);
+        const nextStage = nextStages.join(' - ');
+        const nextCode = calculateFirstAvailableCode(allServants);
         setFormData(prev => ({
             ...prev,
             role: newRole,
-            assignedStage: nextStage,
+            assignedStage: isStageServant ? nextStage : prev.assignedStage,
+            assignedStages: isStageServant ? nextStages : prev.assignedStages,
             code: nextCode,
             password: nextCode,
             assignedClass: '',
@@ -440,17 +492,28 @@ export default function AdminServants() {
         }));
     };
 
-    const handleStageChange = (newStage) => {
-        const nextCode = calculateFirstAvailableCode(allServants, newStage);
-        setFormData(prev => ({
-            ...prev,
-            assignedStage: newStage,
-            code: nextCode,
-            password: nextCode,
-            assignedClass: '',
-            managedClasses: [],
-            myClasses: []
-        }));
+    const handleStageToggle = (stage) => {
+        setFormData(prev => {
+            const currentStages = prev.assignedStages || (prev.assignedStage ? [prev.assignedStage] : []);
+            const newStages = currentStages.includes(stage)
+                ? currentStages.filter(item => item !== stage)
+                : [...currentStages, stage];
+
+            const stageString = newStages.join(' - ');
+
+            // Calculate valid classes for the remaining selected stages
+            const validClasses = newStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+            const updatedMyClasses = (prev.myClasses || []).filter(c => validClasses.includes(c));
+            const updatedManagedClasses = (prev.managedClasses || []).filter(c => validClasses.includes(c));
+
+            return {
+                ...prev,
+                assignedStages: newStages,
+                assignedStage: stageString,
+                myClasses: updatedMyClasses,
+                managedClasses: updatedManagedClasses
+            };
+        });
     };
 
     const handleCheckboxToggle = (className) => {
@@ -480,19 +543,26 @@ export default function AdminServants() {
         e.preventDefault();
         
         // Basic Validation
-        const finalStage = isGeneralAdmin ? formData.assignedStage : myStage;
-        if (!formData.name || !formData.password || !finalStage || finalStage === 'الكل') {
+        const selectedStagesList = isGeneralAdmin 
+            ? ((formData.assignedStages && formData.assignedStages.length > 0) 
+                ? formData.assignedStages 
+                : (formData.assignedStage ? [formData.assignedStage] : []))
+            : (myStage && myStage !== 'الكل' ? [myStage] : []);
+
+        if (!formData.name || !formData.password || selectedStagesList.length === 0) {
             alert('برجاء ملء الحقول الأساسية وتحديد المرحلة الدراسية بشكل صحيح (الاسم، كلمة المرور، المرحلة)');
             return;
         }
+
+        const finalStage = selectedStagesList.join(' - ');
 
         try {
             // Fetch all existing servants to guarantee fresh gap check
             const servantsSnap = await getDocs(collection(db, 'servants'));
             const servantsList = servantsSnap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
 
-            // Dynamically calculate the first available code for the stage
-            const finalCode = calculateFirstAvailableCode(servantsList, finalStage);
+            // Dynamically calculate the first available code
+            const finalCode = calculateFirstAvailableCode(servantsList);
 
             // Check if there is an existing rejected or deleted servant with this code
             const rejectedServant = servantsList.find(s => 
@@ -525,6 +595,7 @@ export default function AdminServants() {
                 password: finalPassword,
                 role: formData.role,
                 assignedStage: finalStage,
+                assignedStages: selectedStagesList,
                 grade: finalStage, // Backward compatibility
                 status: 'approved',
                 createdAt: new Date().toISOString()
@@ -542,7 +613,7 @@ export default function AdminServants() {
                 payload.managedClasses = [];
             }
 
-            await setDoc(doc(db, 'servants', finalCode), payload);
+            await setDoc(doc(db, 'servants', String(finalCode)), payload);
 
             setFormData({
                 name: '',
@@ -552,7 +623,8 @@ export default function AdminServants() {
                 code: '',
                 password: '',
                 role: 'امين فصل',
-                assignedStage: isStageServant ? myStage : '',
+                assignedStage: isStageServant && myStage !== 'الكل' ? myStage : '',
+                assignedStages: isStageServant && myStage !== 'الكل' ? [myStage] : [],
                 assignedClass: '',
                 managedClasses: [],
                 myClasses: []
@@ -734,7 +806,12 @@ export default function AdminServants() {
             if (!matchArabicText(searchTerm, combinedText)) return false;
         }
 
-        if (selectedStage && s.assignedStage !== selectedStage) return false;
+        if (selectedStage) {
+            const sStage = s.assignedStage || s.grade || '';
+            const sStages = Array.isArray(s.assignedStages) ? s.assignedStages : (sStage ? sStage.split(/[-–—,،]/).map(x => x.trim()) : []);
+            const match = sStages.some(st => normalizeArabic(st).includes(normalizeArabic(selectedStage))) || normalizeArabic(sStage).includes(normalizeArabic(selectedStage));
+            if (!match) return false;
+        }
         if (selectedClass) {
             const sClasses = s.myClasses || (s.assignedClass ? [s.assignedClass] : []);
             const isManaged = s.managedClasses?.includes(selectedClass);
@@ -884,9 +961,18 @@ export default function AdminServants() {
         }
     }, [followUpActiveServants, selectedWeekKey, reportType, currentFridaysOfMonth]);
 
-    const availableClasses = isGeneralAdmin
-        ? (formData.assignedStage ? (STAGE_CLASS_MAP[formData.assignedStage] || []) : [])
-        : (authorizedClasses || []);
+    const availableClasses = useMemo(() => {
+        const formStages = (formData.assignedStages && formData.assignedStages.length > 0)
+            ? formData.assignedStages
+            : (formData.assignedStage ? [formData.assignedStage] : (isGeneralAdmin ? [] : allowedStages));
+        
+        if (formStages.length > 0) {
+            const stageClasses = formStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+            if (isGeneralAdmin) return stageClasses;
+            return stageClasses.filter(c => allAuthorizedClasses.includes(c));
+        }
+        return isGeneralAdmin ? Object.values(STAGE_CLASS_MAP).flat() : allAuthorizedClasses;
+    }, [isGeneralAdmin, formData.assignedStages, formData.assignedStage, allowedStages, allAuthorizedClasses]);
 
     return (
         <div className="w-full max-w-7xl mx-auto p-4 md:p-8" dir="rtl">
@@ -1000,38 +1086,29 @@ export default function AdminServants() {
                                 value={selectedStage}
                                 onChange={e => { setSelectedStage(e.target.value); setSelectedClass(''); }}
                                 className="w-full sm:w-44 p-3 bg-slate-50 dark:bg-[#0f172a] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-800 rounded-xl font-bold outline-none focus:ring-2 focus:ring-blue-500 transition-colors duration-300 disabled:opacity-50 disabled:cursor-not-allowed"
-                                disabled={isStageServant}
+                                disabled={!isGeneralAdmin && allowedStages.length <= 1}
                             >
-                                <option value="">كل المراحل</option>
-                                {Object.keys(STAGE_CLASS_MAP).map(stage => (
+                                {allowedStages.length > 1 && <option value="">كل المراحل</option>}
+                                {allowedStages.map(stage => (
                                     <option key={stage} value={stage}>{stage}</option>
                                 ))}
                             </select>
 
-                            {isGeneralAdmin ? (
-                                <select
-                                    value={selectedClass}
-                                    onChange={e => setSelectedClass(e.target.value)}
-                                    className="w-full sm:w-48 p-3 bg-slate-50 dark:bg-[#0f172a] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-800 rounded-xl font-bold outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50 disabled:cursor-not-allowed transition-colors duration-300"
-                                    disabled={!selectedStage}
-                                >
-                                    <option value="">{!selectedStage ? 'كل الفصول' : 'كل فصول المرحلة'}</option>
-                                    {(STAGE_CLASS_MAP[selectedStage] || []).map(cls => (
-                                        <option key={cls} value={cls}>{cls}</option>
-                                    ))}
-                                </select>
-                            ) : (
-                                <select
-                                    value={selectedClass}
-                                    onChange={e => setSelectedClass(e.target.value)}
-                                    className="w-full sm:w-48 p-3 bg-slate-50 dark:bg-[#0f172a] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-800 rounded-xl font-bold outline-none focus:ring-2 focus:ring-blue-500 transition-colors duration-300"
-                                >
-                                    {authorizedClasses.length > 1 && <option value="">كل الفصول</option>}
-                                    {(authorizedClasses || []).map(cls => (
-                                        <option key={cls} value={cls}>{cls}</option>
-                                    ))}
-                                </select>
-                            )}
+                            <select
+                                value={selectedClass}
+                                onChange={e => setSelectedClass(e.target.value)}
+                                disabled={!isGeneralAdmin && ((selectedStage ? (STAGE_CLASS_MAP[selectedStage] || []).filter(cls => isGeneralAdmin || allAuthorizedClasses.includes(cls)) : allAuthorizedClasses).length <= 1)}
+                                className="w-full sm:w-48 p-3 bg-slate-50 dark:bg-[#0f172a] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-800 rounded-xl font-bold outline-none focus:ring-2 focus:ring-blue-500 transition-colors duration-300 disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                                <option value="">{selectedStage ? 'كل فصول المرحلة' : 'كل الفصول'}</option>
+                                {(
+                                    selectedStage 
+                                        ? (STAGE_CLASS_MAP[selectedStage] || []).filter(cls => isGeneralAdmin || allAuthorizedClasses.includes(cls))
+                                        : allAuthorizedClasses
+                                ).map(cls => (
+                                    <option key={cls} value={cls}>{cls}</option>
+                                ))}
+                            </select>
                         </div>
                     </div>
 
@@ -1179,35 +1256,57 @@ export default function AdminServants() {
                                     </div>
                                 </div>
 
-                                <div className="space-y-2">
-                                    <label className="text-sm font-bold text-slate-600 dark:text-slate-400 mr-1 italic">المرحلة الدراسية المسؤول عنها</label>
-                                    <div className="relative">
-                                        <Shield className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-slate-400" size={18} />
-                                        <select
-                                            className="w-full pr-10 pl-4 py-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl focus:ring-2 focus:ring-blue-500 focus:bg-white dark:focus:bg-slate-900 outline-none transition-all appearance-none cursor-pointer font-bold text-slate-700 dark:text-slate-200 disabled:opacity-75 disabled:cursor-not-allowed"
-                                            value={formData.assignedStage}
-                                            onChange={e => handleStageChange(e.target.value)}
-                                            disabled={isStageServant}
-                                        >
-                                            <option value="">اختر المرحلة</option>
-                                            {Object.keys(STAGE_CLASS_MAP).map(stage => (
-                                                <option key={stage} value={stage}>{stage}</option>
-                                            ))}
-                                        </select>
+                                <div className="space-y-2 lg:col-span-2">
+                                    <div className="flex items-center justify-between">
+                                        <label className="text-sm font-bold text-slate-600 dark:text-slate-400 mr-1 italic">المرحلة الدراسية المسؤول عنها</label>
+                                        {isGeneralAdmin && (
+                                            <span className="text-xs font-semibold text-blue-600 dark:text-blue-400">(يمكنك اختيار أكثر من مرحلة)</span>
+                                        )}
+                                    </div>
+                                    <div className="grid grid-cols-3 gap-2.5">
+                                        {Object.keys(STAGE_CLASS_MAP).map(stage => {
+                                            const isChecked = (formData.assignedStages || []).includes(stage);
+                                            const isDisabled = !isGeneralAdmin && !allowedStages.includes(stage);
+                                            return (
+                                                <label
+                                                    key={stage}
+                                                    className={`flex items-center gap-2.5 p-3 rounded-xl border transition-all select-none font-bold text-sm ${
+                                                        isDisabled ? 'opacity-75 cursor-not-allowed' : 'cursor-pointer hover:border-blue-400 dark:hover:border-blue-600'
+                                                    } ${
+                                                        isChecked
+                                                            ? 'bg-blue-50/80 dark:bg-blue-900/30 border-blue-500 text-blue-700 dark:text-blue-300 shadow-sm'
+                                                            : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+                                                    }`}
+                                                >
+                                                    <input
+                                                        type="checkbox"
+                                                        className="accent-blue-600 rounded w-4 h-4 cursor-pointer"
+                                                        checked={isChecked}
+                                                        onChange={() => !isDisabled && handleStageToggle(stage)}
+                                                        disabled={isDisabled}
+                                                    />
+                                                    <span>{stage}</span>
+                                                </label>
+                                            );
+                                        })}
                                     </div>
                                 </div>
 
                                 {formData.role === 'امين فصل' && (
                                     <div className="space-y-3 lg:col-span-3">
                                         <label className="text-sm font-bold text-slate-600 dark:text-slate-400 mr-1 italic">الفصول المسؤول عنها </label>
-                                        {formData.assignedStage || !isGeneralAdmin ? (
+                                        {(formData.assignedStages?.length > 0 || !isGeneralAdmin) ? (
                                             <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
                                                 {availableClasses.map(cls => {
                                                     const isChecked = (formData.myClasses || []).includes(cls);
                                                     return (
                                                         <label
                                                             key={cls}
-                                                            className="flex items-center gap-3 p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors font-bold text-slate-700 dark:text-slate-200"
+                                                            className={`flex items-center gap-3 p-3 rounded-xl border transition-colors font-bold text-slate-700 dark:text-slate-200 cursor-pointer ${
+                                                                isChecked 
+                                                                    ? 'bg-blue-50 dark:bg-blue-900/20 border-blue-500 text-blue-700 dark:text-blue-300' 
+                                                                    : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                                            }`}
                                                         >
                                                             <input
                                                                 type="checkbox"
@@ -1231,14 +1330,18 @@ export default function AdminServants() {
                                 {formData.role === 'امين مرحله' && (
                                     <div className="space-y-3 lg:col-span-3">
                                         <label className="text-sm font-bold text-slate-600 dark:text-slate-400 mr-1 italic">الفصول المسؤول عنها (managedClasses)</label>
-                                        {formData.assignedStage || !isGeneralAdmin ? (
+                                        {(formData.assignedStages?.length > 0 || !isGeneralAdmin) ? (
                                             <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
                                                 {availableClasses.map(cls => {
                                                     const isChecked = (formData.managedClasses || []).includes(cls);
                                                     return (
                                                         <label
                                                             key={cls}
-                                                            className="flex items-center gap-3 p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors font-bold text-slate-700 dark:text-slate-200"
+                                                            className={`flex items-center gap-3 p-3 rounded-xl border transition-colors font-bold text-slate-700 dark:text-slate-200 cursor-pointer ${
+                                                                isChecked 
+                                                                    ? 'bg-blue-50 dark:bg-blue-900/20 border-blue-500 text-blue-700 dark:text-blue-300' 
+                                                                    : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                                            }`}
                                                         >
                                                             <input
                                                                 type="checkbox"
@@ -1252,7 +1355,7 @@ export default function AdminServants() {
                                                 })}
                                             </div>
                                         ) : (
-                                            <div className="p-4 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-400 dark:text-slate-550 text-center">
+                                            <div className="p-4 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-400 dark:text-slate-500 text-center">
                                                 برجاء اختيار المرحلة أولاً لعرض الفصول
                                             </div>
                                         )}

@@ -3,6 +3,7 @@ import { collection, onSnapshot, doc, getDoc, db } from '../firebase';
 import { useNavigate } from 'react-router-dom';
 import { Phone, PhoneCall, Users, Shield, ArrowRight, FileSpreadsheet } from 'lucide-react';
 import { exportServantsToExcel } from '../utils/excelExport';
+import { normalizeArabic } from '../utils/dashboardHelpers';
 
 export default function ClassServants({ isEmbedded = false, embeddedClass = '' }) {
     const navigate = useNavigate();
@@ -50,19 +51,33 @@ export default function ClassServants({ isEmbedded = false, embeddedClass = '' }
                 if (s.id === servant.id) return false; // exclude self
                 if (s.isActive === false || s.status !== 'approved') return false; // exclude deactivated/non-approved
                 
+                const sStages = (Array.isArray(s.assignedStages) && s.assignedStages.length > 0
+                    ? s.assignedStages 
+                    : (s.assignedStage ? s.assignedStage.split(/[-–—,،]/).map(x => x.trim()) : [])).map(normalizeArabic);
+                const myStages = (Array.isArray(servant.assignedStages) && servant.assignedStages.length > 0
+                    ? servant.assignedStages 
+                    : (servant.assignedStage ? servant.assignedStage.split(/[-–—,،]/).map(x => x.trim()) : [])).map(normalizeArabic);
+                const sharesStage = sStages.some(st => myStages.includes(st));
+
+                const sClassNorm = normalizeArabic(s.assignedClass || '');
+                const myClassNorm = normalizeArabic(servant.assignedClass || '');
+
                 // Check if embedded and filter accordingly
                 if (isEmbedded && embeddedClass) {
                     if (embeddedClass === 'الكل') {
-                        return s.assignedStage === servant.assignedStage;
+                        return sharesStage || sStages.includes(normalizeArabic(servant.assignedStage || ''));
                     }
-                    return s.myClasses?.includes(embeddedClass) || s.assignedClass === embeddedClass;
+                    const embNorm = normalizeArabic(embeddedClass);
+                    const sMyClassesNorm = (s.myClasses || []).map(normalizeArabic);
+                    return sMyClassesNorm.includes(embNorm) || sClassNorm === embNorm;
                 }
 
-                if (servant.role === 'أمين مرحلة') {
+                const myRoleNorm = normalizeArabic(servant.role || '');
+                if (myRoleNorm.includes('مرحله')) {
                     // Stage admin sees servants in their stage
-                    return s.assignedStage === servant.assignedStage || s.assignedClass === servant.assignedClass;
+                    return sharesStage || sStages.includes(normalizeArabic(servant.assignedStage || '')) || sClassNorm === myClassNorm;
                 }
-                return s.assignedClass === servant.assignedClass;
+                return sClassNorm === myClassNorm;
             });
             
             setClassServants(filtered);

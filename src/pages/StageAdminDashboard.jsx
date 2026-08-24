@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { collection, onSnapshot, doc, updateDoc, setDoc, db, query, where, getDocs } from '../firebase';
 import { useNavigate } from 'react-router-dom';
 import { 
@@ -21,7 +21,25 @@ export default function StageAdminDashboard({ servant, formData }) {
     const [allStudents, setAllStudents] = useState([]);
     const [allServants, setAllServants] = useState([]);
     
-    const [selectedStage, setSelectedStage] = useState(() => localStorage.getItem('selectedStageFilter') || servant.assignedStage || '');
+    const allowedStages = useMemo(() => {
+        if (!servant) return ['ابتدائي'];
+        if (Array.isArray(servant.assignedStages) && servant.assignedStages.length > 0) {
+            const stages = servant.assignedStages.filter(st => Object.keys(STAGE_CLASS_MAP).includes(st));
+            if (stages.length > 0) return stages;
+        }
+        const rawStage = servant.assignedStage || servant.grade || '';
+        const stages = [];
+        if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) stages.push('ابتدائي');
+        if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) stages.push('اعدادي');
+        if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) stages.push('ثانوي');
+        return stages.length > 0 ? stages : ['ابتدائي'];
+    }, [servant]);
+
+    const [selectedStage, setSelectedStage] = useState(() => {
+        const stored = localStorage.getItem('selectedStageFilter');
+        return (stored && allowedStages.includes(stored)) ? stored : (allowedStages[0] || 'ابتدائي');
+    });
+
     // Classes Tab State
     const [selectedClass, setSelectedClass] = useState(() => localStorage.getItem('selectedClassFilter') || '');
     const [attendanceConfigs, setAttendanceConfigs] = useState({});
@@ -33,18 +51,19 @@ export default function StageAdminDashboard({ servant, formData }) {
         name: '', code: '', phone: '', address: '', role: 'خادم فصل', assignedClass: ''
     });
 
-    const stageClasses = STAGE_CLASS_MAP[servant.assignedStage] || [];
+    const stageClasses = STAGE_CLASS_MAP[selectedStage] || [];
 
     // 🛠️ الخطوة الثانية: جلب الخدام مرة واحدة فقط وتحديثهم عند الأكشنز المحلية
     const fetchServants = async () => {
-        if (!servant.assignedStage) return;
+        if (!selectedStage) return;
         try {
             const snap = await getDocs(collection(db, 'servants'));
             const list = snap.docs.map(d => ({id: d.id, ...d.data()}));
             const stageServs = list.filter(s => {
                 if (s.id === servant.id) return false;
                 if (s.status !== 'approved' || s.isActive === false) return false;
-                return stageClasses.includes(s.assignedClass) || s.assignedStage === servant.assignedStage;
+                const sStages = Array.isArray(s.assignedStages) && s.assignedStages.length > 0 ? s.assignedStages : [s.assignedStage || ''];
+                return stageClasses.includes(s.assignedClass) || sStages.includes(selectedStage) || (s.assignedStage && s.assignedStage.includes(selectedStage));
             });
             setAllServants(stageServs);
         } catch (err) {
@@ -53,13 +72,16 @@ export default function StageAdminDashboard({ servant, formData }) {
     };
 
     useEffect(() => {
-        if (!servant.assignedStage) return;
+        if (!selectedStage) return;
 
-        // 🛠️ الخطوة الأولى: الفلترة من السيرفر (Server-side Filtering) للطلاب
-        const gradesToFilter = [servant.assignedStage, ...stageClasses].filter(Boolean);
-        const qStudents = query(collection(db, 'students'), where('schoolGrade', 'in', gradesToFilter));
-        const unsubStudents = onSnapshot(qStudents, (snap) => {
-            const stageStudents = snap.docs.map(d => ({id: d.id, ...d.data()}));
+        // 🛠️ جلب وتصفية الطلاب بدقة مع تطبيع الحروف
+        const unsubStudents = onSnapshot(collection(db, 'students'), (snap) => {
+            const list = snap.docs.map(d => ({id: d.id, ...d.data()}));
+            const normStage = normalizeArabic(selectedStage);
+            const normClasses = stageClasses.map(normalizeArabic);
+            const stageStudents = list.filter(st => 
+                normalizeArabic(st.schoolGrade || '') === normStage || normClasses.includes(normalizeArabic(st.assignedClass || ''))
+            );
             setAllStudents(stageStudents);
         });
 
@@ -69,7 +91,7 @@ export default function StageAdminDashboard({ servant, formData }) {
         return () => {
             unsubStudents();
         };
-    }, [servant.assignedStage, servant.id]);
+    }, [selectedStage, servant.id]);
 
     useEffect(() => {
         const unsub = onSnapshot(collection(db, 'attendance_config'), (snapshot) => {
@@ -245,10 +267,14 @@ export default function StageAdminDashboard({ servant, formData }) {
                             const val = e.target.value;
                             setSelectedStage(val);
                             localStorage.setItem('selectedStageFilter', val);
+                            setSelectedClass('');
                         }}
-                        className="bg-slate-800 border border-slate-700 text-white rounded-xl p-2.5 text-sm focus:ring-2 focus:ring-blue-500 cursor-pointer outline-none font-bold"
+                        disabled={allowedStages.length <= 1}
+                        className="bg-slate-800 border border-slate-700 text-white rounded-xl p-2.5 text-sm focus:ring-2 focus:ring-blue-500 cursor-pointer outline-none font-bold disabled:opacity-75 disabled:cursor-not-allowed"
                     >
-                        <option value={servant.assignedStage}>{servant.assignedStage}</option>
+                        {allowedStages.map(stage => (
+                            <option key={stage} value={stage}>{stage}</option>
+                        ))}
                     </select>
                     <select
                         value={selectedClass}
