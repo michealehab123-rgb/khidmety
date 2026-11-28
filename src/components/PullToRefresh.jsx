@@ -1,142 +1,112 @@
 /**
- * PullToRefresh.jsx
- * ─────────────────────────────────────────────────────────────────────────────
- * مكون السحب للتحديث للموبايل والشاشات التي تعمل باللمس
- * • مقاومة فيزيائية ناعمة أثناء السحب (Rubber-band physics)
- * • اهتزاز حسي خفيف (Haptic Tick) عند وصول حد التحديث (Threshold = 70px)
- * • مؤشر دوران أنيق مع دعم الوضع الليلي
+ * PullToRefresh.jsx — نسخة مبسّطة وموثوقة
+ * يعتمد على touch events على document مع overscroll-behavior مفعّل
  */
 
-import { useState, useRef, useEffect, useCallback } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { triggerHapticTick } from '../utils/feedback';
 
-const THRESHOLD = 70; // مسافة السحب المطلوبة بالبيكسل
-const MAX_PULL = 110;  // أقصى مسافة تمدد
+const THRESHOLD = 65;
+const MAX_PULL  = 100;
 
 export default function PullToRefresh({ children, onRefresh, className = '' }) {
-    const [pullDistance, setPullDistance] = useState(0);
+    const [pullY, setPullY]               = useState(0);
     const [isRefreshing, setIsRefreshing] = useState(false);
-    const [hasPassedThreshold, setHasPassedThreshold] = useState(false);
+    const [passed, setPassed]             = useState(false);
 
-    const startY = useRef(0);
-    const isDragging = useRef(false);
-    const containerRef = useRef(null);
+    const startYRef     = useRef(0);
+    const draggingRef   = useRef(false);
+    const refreshingRef = useRef(false);
+    const pullYRef      = useRef(0);
+    const passedRef     = useRef(false);
+    const onRefreshRef  = useRef(onRefresh);
 
-    const handleTouchStart = useCallback((e) => {
-        if (isRefreshing) return;
-        // فقط إذا كان المستخدم في أعلى الصفحة تماماً
-        const scrollTop = window.scrollY || document.documentElement.scrollTop || 0;
-        if (scrollTop <= 1) {
-            startY.current = e.touches[0].clientY;
-            isDragging.current = true;
-        }
-    }, [isRefreshing]);
-
-    const handleTouchMove = useCallback((e) => {
-        if (!isDragging.current || isRefreshing) return;
-
-        const currentY = e.touches[0].clientY;
-        const deltaY = currentY - startY.current;
-
-        const scrollTop = window.scrollY || document.documentElement.scrollTop || 0;
-        if (scrollTop > 1) {
-            isDragging.current = false;
-            setPullDistance(0);
-            return;
-        }
-
-        if (deltaY > 0) {
-            // معادلة المقاومة الفيزيائية
-            const distance = Math.min(MAX_PULL, deltaY * 0.45);
-            setPullDistance(distance);
-
-            if (distance >= THRESHOLD && !hasPassedThreshold) {
-                setHasPassedThreshold(true);
-                triggerHapticTick();
-            } else if (distance < THRESHOLD && hasPassedThreshold) {
-                setHasPassedThreshold(false);
-            }
-        }
-    }, [isRefreshing, hasPassedThreshold]);
-
-    const handleTouchEnd = useCallback(async () => {
-        if (!isDragging.current) return;
-        isDragging.current = false;
-
-        if (pullDistance >= THRESHOLD && onRefresh && !isRefreshing) {
-            setIsRefreshing(true);
-            setPullDistance(50); // تثبيت المؤشر أثناء التحميل
-
-            try {
-                await onRefresh();
-            } catch (err) {
-                console.error('[PullToRefresh] Refresh failed:', err);
-            } finally {
-                setIsRefreshing(false);
-                setPullDistance(0);
-                setHasPassedThreshold(false);
-            }
-        } else {
-            setPullDistance(0);
-            setHasPassedThreshold(false);
-        }
-    }, [pullDistance, onRefresh, isRefreshing]);
-
-    const handleTouchCancel = useCallback(() => {
-        if (!isDragging.current) return;
-        isDragging.current = false;
-        setPullDistance(0);
-        setHasPassedThreshold(false);
-    }, []);
+    useEffect(() => { onRefreshRef.current = onRefresh; }, [onRefresh]);
 
     useEffect(() => {
-        const el = containerRef.current;
-        if (!el) return;
+        const setDist = (v) => { pullYRef.current = v; setPullY(v); };
+        const setPass = (v) => { passedRef.current = v; setPassed(v); };
 
-        el.addEventListener('touchstart', handleTouchStart, { passive: true });
-        el.addEventListener('touchmove', handleTouchMove, { passive: true });
-        el.addEventListener('touchend', handleTouchEnd);
-        el.addEventListener('touchcancel', handleTouchCancel);
+        const onStart = (e) => {
+            if (refreshingRef.current) return;
+            const top = window.scrollY ?? document.documentElement.scrollTop ?? 0;
+            if (top <= 1) {
+                startYRef.current = e.touches[0].clientY;
+                draggingRef.current = true;
+            }
+        };
+
+        const onMove = (e) => {
+            if (!draggingRef.current || refreshingRef.current) return;
+            const top = window.scrollY ?? document.documentElement.scrollTop ?? 0;
+            if (top > 1) { draggingRef.current = false; setDist(0); setPass(false); return; }
+
+            const delta = e.touches[0].clientY - startYRef.current;
+            if (delta > 0) {
+                e.preventDefault();
+                const dist = Math.min(MAX_PULL, delta * 0.45);
+                setDist(dist);
+                if (dist >= THRESHOLD && !passedRef.current) { setPass(true); triggerHapticTick(); }
+                else if (dist < THRESHOLD && passedRef.current) { setPass(false); }
+            } else {
+                if (pullYRef.current > 0) { setDist(0); setPass(false); }
+            }
+        };
+
+        const onEnd = async () => {
+            if (!draggingRef.current) return;
+            draggingRef.current = false;
+            const dist = pullYRef.current;
+            const cb   = onRefreshRef.current;
+            if (dist >= THRESHOLD && cb && !refreshingRef.current) {
+                refreshingRef.current = true;
+                setIsRefreshing(true);
+                setDist(50);
+                try { await cb(); } catch (err) { console.error('[PTR]', err); }
+                finally { refreshingRef.current = false; setIsRefreshing(false); setDist(0); setPass(false); }
+            } else {
+                setDist(0); setPass(false);
+            }
+        };
+
+        // passive:false ضروري على touchmove عشان e.preventDefault() تشتغل
+        document.addEventListener('touchstart', onStart, { passive: true });
+        document.addEventListener('touchmove',  onMove,  { passive: false });
+        document.addEventListener('touchend',   onEnd,   { passive: true });
 
         return () => {
-            el.removeEventListener('touchstart', handleTouchStart);
-            el.removeEventListener('touchmove', handleTouchMove);
-            el.removeEventListener('touchend', handleTouchEnd);
-            el.removeEventListener('touchcancel', handleTouchCancel);
+            document.removeEventListener('touchstart', onStart);
+            document.removeEventListener('touchmove',  onMove);
+            document.removeEventListener('touchend',   onEnd);
         };
-    }, [handleTouchStart, handleTouchMove, handleTouchEnd, handleTouchCancel]);
+    }, []);
 
-    const rotation = Math.min(360, (pullDistance / THRESHOLD) * 360);
+    const rotation = Math.min(360, (pullY / THRESHOLD) * 360);
 
     return (
-        <div ref={containerRef} className={`relative ${className}`}>
-            {/* مؤشر السحب للتحديث */}
+        <div className={`relative ${className}`}>
+            {/* مؤشر السحب */}
             <div
-                className="w-full flex items-center justify-center overflow-hidden transition-all duration-200 pointer-events-none"
+                className="w-full flex items-center justify-center overflow-hidden pointer-events-none"
                 style={{
-                    height: `${pullDistance}px`,
-                    opacity: pullDistance > 10 ? 1 : 0
+                    height:  `${pullY}px`,
+                    opacity: pullY > 8 ? 1 : 0,
+                    transition: draggingRef.current ? 'none' : 'height 0.25s ease, opacity 0.2s ease',
                 }}
             >
-                <div
-                    className={`flex items-center justify-center p-2 rounded-full shadow-md transition-transform duration-150 ${
-                        hasPassedThreshold || isRefreshing
-                            ? 'bg-blue-600 text-white scale-110 shadow-blue-500/30'
-                            : 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 border border-slate-200 dark:border-slate-700'
-                    }`}
-                >
+                <div className={`flex items-center justify-center p-2 rounded-full shadow-md transition-all duration-150 ${
+                    passed || isRefreshing
+                        ? 'bg-blue-600 text-white scale-110 shadow-blue-500/30'
+                        : 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 border border-slate-200 dark:border-slate-700'
+                }`}>
                     <RefreshCw
                         size={18}
                         className={isRefreshing ? 'animate-spin' : ''}
-                        style={{
-                            transform: !isRefreshing ? `rotate(${rotation}deg)` : undefined
-                        }}
+                        style={{ transform: !isRefreshing ? `rotate(${rotation}deg)` : undefined }}
                     />
                 </div>
             </div>
-
-            {/* محتوى الصفحة */}
             {children}
         </div>
     );

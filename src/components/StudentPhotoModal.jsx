@@ -1,7 +1,7 @@
-import { useState, useRef } from 'react';
-import {
-  X, Camera, Check, Loader2, User, Trash2, ZoomIn, ZoomOut,
-  RotateCcw, RotateCw, Move, Crop, Maximize2
+import { useState, useRef, useEffect } from 'react';
+import { 
+  X, Camera, Check, Loader2, User, Trash2, ZoomIn, ZoomOut, 
+  RotateCcw, RotateCw, Move, Crop, Maximize2, Plus, Sparkles 
 } from 'lucide-react';
 import { doc, updateDoc, deleteField, db } from '../firebase';
 
@@ -9,7 +9,7 @@ import { doc, updateDoc, deleteField, db } from '../firebase';
  * StudentPhotoModal
  * ─────────────────────────────────────────────────────────────────────────────
  * مودال عرض وتكبير وضبط أبعاد وقص صورة المخدوم
- *
+ * 
  * الميزات:
  * 1. عرض الصورة بحجم كبير ونقي مع بيانات المخدوم.
  * 2. أداة تفاعلية متقدمة لقص وضبط الأبعاد (تحريك، تقريب، تدوير، ملء/احتواء).
@@ -23,25 +23,6 @@ export default function StudentPhotoModal({
   onPhotoUpdated,
   canEdit = true
 }) {
-  if (!isOpen || !student) return null;
-
-  return (
-    <StudentPhotoModalContent
-      key={student.id || 'photo-modal'}
-      onClose={onClose}
-      student={student}
-      onPhotoUpdated={onPhotoUpdated}
-      canEdit={canEdit}
-    />
-  );
-}
-
-function StudentPhotoModalContent({
-  onClose,
-  student,
-  onPhotoUpdated,
-  canEdit
-}) {
   const [isCropping, setIsCropping] = useState(false);
   const [selectedImageSrc, setSelectedImageSrc] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -53,9 +34,25 @@ function StudentPhotoModalContent({
   const [zoom, setZoom] = useState(1);
   const [position, setPosition] = useState({ x: 0, y: 0 });
   const [rotation, setRotation] = useState(0);
-  const [fitMode, setFitMode] = useState('contain');
+  const [fitMode, setFitMode] = useState('contain'); // 'contain' prevents any auto-crop!
   const [isDragging, setIsDragging] = useState(false);
   const [dragStart, setDragStart] = useState({ x: 0, y: 0 });
+
+  // Reset internal states whenever the modal opens or the student changes
+  useEffect(() => {
+    if (isOpen) {
+      setIsCropping(false);
+      setSelectedImageSrc(null);
+      setZoom(1);
+      setPosition({ x: 0, y: 0 });
+      setRotation(0);
+      setFitMode('contain');
+      setSuccessMsg('');
+      setErrorMsg('');
+    }
+  }, [isOpen, student?.id]);
+
+  if (!isOpen || !student) return null;
 
   // Handle file picker selection
   const handleFileChange = (e) => {
@@ -82,7 +79,7 @@ function StudentPhotoModalContent({
       setZoom(1);
       setPosition({ x: 0, y: 0 });
       setRotation(0);
-      setFitMode('contain');
+      setFitMode('contain'); // Default to contain so nothing gets cropped badly!
     };
     reader.readAsDataURL(file);
     e.target.value = '';
@@ -101,6 +98,7 @@ function StudentPhotoModalContent({
     setSuccessMsg('');
   };
 
+  // Mouse drag handlers
   const handleMouseDown = (e) => {
     setIsDragging(true);
     setDragStart({ x: e.clientX - position.x, y: e.clientY - position.y });
@@ -118,6 +116,7 @@ function StudentPhotoModalContent({
     setIsDragging(false);
   };
 
+  // Touch drag handlers for mobile devices
   const handleTouchStart = (e) => {
     if (e.touches.length === 1) {
       setIsDragging(true);
@@ -141,10 +140,12 @@ function StudentPhotoModalContent({
     setIsDragging(false);
   };
 
+  // Rotate 90 degrees clockwise
   const handleRotate = () => {
     setRotation((prev) => (prev + 90) % 360);
   };
 
+  // Reset transform
   const handleResetTransform = () => {
     setZoom(1);
     setPosition({ x: 0, y: 0 });
@@ -152,6 +153,7 @@ function StudentPhotoModalContent({
     setFitMode('contain');
   };
 
+  // Crop & Save to Firestore
   const handleSaveCrop = async () => {
     if (!selectedImageSrc || !student.id) return;
     setSaving(true);
@@ -161,77 +163,72 @@ function StudentPhotoModalContent({
       const img = new Image();
       img.crossOrigin = 'anonymous';
       img.onload = async () => {
-        try {
-          const canvas = document.createElement('canvas');
-          const OUTPUT_SIZE = 600;
-          const FRAME_SIZE = 260;
-          const scaleFactor = OUTPUT_SIZE / FRAME_SIZE;
+        const canvas = document.createElement('canvas');
+        const OUTPUT_SIZE = 600; // High resolution square canvas
+        const FRAME_SIZE = 260; // Preview container dimension in px
+        const scaleFactor = OUTPUT_SIZE / FRAME_SIZE;
 
-          canvas.width = OUTPUT_SIZE;
-          canvas.height = OUTPUT_SIZE;
-          const ctx = canvas.getContext('2d');
+        canvas.width = OUTPUT_SIZE;
+        canvas.height = OUTPUT_SIZE;
+        const ctx = canvas.getContext('2d');
 
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(0, 0, OUTPUT_SIZE, OUTPUT_SIZE);
+        // Clean white background
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, OUTPUT_SIZE, OUTPUT_SIZE);
 
-          const aspect = img.width / img.height;
-          let drawW;
-          let drawH;
+        const aspect = img.width / img.height;
+        let drawW, drawH;
 
-          if (fitMode === 'contain') {
-            if (aspect > 1) {
-              drawW = FRAME_SIZE;
-              drawH = FRAME_SIZE / aspect;
-            } else {
-              drawH = FRAME_SIZE;
-              drawW = FRAME_SIZE * aspect;
-            }
+        if (fitMode === 'contain') {
+          if (aspect > 1) {
+            drawW = FRAME_SIZE;
+            drawH = FRAME_SIZE / aspect;
           } else {
-            if (aspect > 1) {
-              drawH = FRAME_SIZE;
-              drawW = FRAME_SIZE * aspect;
-            } else {
-              drawW = FRAME_SIZE;
-              drawH = FRAME_SIZE / aspect;
-            }
+            drawH = FRAME_SIZE;
+            drawW = FRAME_SIZE * aspect;
           }
-
-          const finalW = drawW * zoom * scaleFactor;
-          const finalH = drawH * zoom * scaleFactor;
-
-          const centerX = OUTPUT_SIZE / 2 + position.x * scaleFactor;
-          const centerY = OUTPUT_SIZE / 2 + position.y * scaleFactor;
-
-          ctx.save();
-          ctx.translate(centerX, centerY);
-          if (rotation !== 0) {
-            ctx.rotate((rotation * Math.PI) / 180);
+        } else {
+          if (aspect > 1) {
+            drawH = FRAME_SIZE;
+            drawW = FRAME_SIZE * aspect;
+          } else {
+            drawW = FRAME_SIZE;
+            drawH = FRAME_SIZE / aspect;
           }
-          ctx.drawImage(img, -finalW / 2, -finalH / 2, finalW, finalH);
-          ctx.restore();
-
-          const croppedBase64 = canvas.toDataURL('image/jpeg', 0.88);
-
-          await updateDoc(doc(db, 'students', student.id), {
-            photoUrl: croppedBase64
-          });
-
-          if (onPhotoUpdated) {
-            onPhotoUpdated(croppedBase64);
-          }
-
-          setSuccessMsg('تم حفظ وتحديث صورة المخدوم بنجاح! ✨');
-          setTimeout(() => {
-            setSuccessMsg('');
-            setIsCropping(false);
-            setSelectedImageSrc(null);
-            setSaving(false);
-          }, 1200);
-        } catch (err) {
-          console.error('Error saving cropped student photo:', err);
-          setErrorMsg('حدث خطأ أثناء حفظ الصورة');
-          setSaving(false);
         }
+
+        const finalW = drawW * zoom * scaleFactor;
+        const finalH = drawH * zoom * scaleFactor;
+
+        const centerX = OUTPUT_SIZE / 2 + position.x * scaleFactor;
+        const centerY = OUTPUT_SIZE / 2 + position.y * scaleFactor;
+
+        ctx.save();
+        ctx.translate(centerX, centerY);
+        if (rotation !== 0) {
+          ctx.rotate((rotation * Math.PI) / 180);
+        }
+        ctx.drawImage(img, -finalW / 2, -finalH / 2, finalW, finalH);
+        ctx.restore();
+
+        const croppedBase64 = canvas.toDataURL('image/jpeg', 0.88);
+
+        // Save to Firestore
+        await updateDoc(doc(db, 'students', student.id), {
+          photoUrl: croppedBase64
+        });
+
+        if (onPhotoUpdated) {
+          onPhotoUpdated(croppedBase64);
+        }
+
+        setSuccessMsg('تم حفظ وتحديث صورة المخدوم بنجاح! ✨');
+        setTimeout(() => {
+          setSuccessMsg('');
+          setIsCropping(false);
+          setSelectedImageSrc(null);
+          setSaving(false);
+        }, 1200);
       };
 
       img.onerror = () => {
@@ -247,6 +244,7 @@ function StudentPhotoModalContent({
     }
   };
 
+  // Delete photo from Firestore
   const handleDeletePhoto = async () => {
     if (!student.id || !student.photoUrl) return;
     if (!window.confirm(`هل أنت متأكد من حذف الصورة الشخصية للمخدوم "${student.name}"؟`)) {
@@ -278,7 +276,7 @@ function StudentPhotoModalContent({
   };
 
   return (
-    <div
+    <div 
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-200"
       dir="rtl"
       onClick={(e) => {
@@ -288,6 +286,7 @@ function StudentPhotoModalContent({
       }}
     >
       <div className="relative w-full max-w-md bg-white dark:bg-[#1e293b] rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-700/60 overflow-hidden max-h-[92vh] flex flex-col">
+        
         {/* Header */}
         <div className="flex items-center justify-between p-5 border-b border-slate-100 dark:border-slate-800 shrink-0">
           <div>
@@ -332,6 +331,8 @@ function StudentPhotoModalContent({
 
         {/* Scrollable Body */}
         <div className="p-5 overflow-y-auto flex flex-col items-center justify-center bg-slate-50 dark:bg-slate-900/50 flex-1">
+          
+          {/* ════════════ MODE 1: Interactive Cropper & Dimension Adjuster ════════════ */}
           {isCropping && selectedImageSrc ? (
             <div className="w-full flex flex-col items-center gap-4 animate-in fade-in duration-200">
               <div className="text-center px-2">
@@ -341,6 +342,7 @@ function StudentPhotoModalContent({
                 </span>
               </div>
 
+              {/* Interactive Crop Circular Frame */}
               <div
                 className="relative w-[260px] h-[260px] rounded-full overflow-hidden border-4 border-blue-500 shadow-2xl bg-slate-900 flex items-center justify-center cursor-move select-none touch-none group"
                 onMouseDown={handleMouseDown}
@@ -364,10 +366,15 @@ function StudentPhotoModalContent({
                     transformOrigin: 'center'
                   }}
                 />
+                
+                {/* Visual Circular Overlay Guide */}
                 <div className="absolute inset-0 rounded-full border-2 border-white/40 pointer-events-none shadow-inner" />
               </div>
 
+              {/* Display Mode Toggles & Controls */}
               <div className="w-full bg-white dark:bg-[#1e293b] p-4 rounded-2xl border border-slate-200 dark:border-slate-700/60 shadow-sm space-y-3.5">
+                
+                {/* Fit Mode Buttons */}
                 <div className="flex gap-2">
                   <button
                     type="button"
@@ -404,6 +411,7 @@ function StudentPhotoModalContent({
                   </button>
                 </div>
 
+                {/* Zoom Controls */}
                 <div className="flex items-center justify-between text-xs font-bold text-slate-600 dark:text-slate-300 pt-1">
                   <span className="flex items-center gap-1">
                     <ZoomIn size={14} className="text-blue-500" />
@@ -442,6 +450,7 @@ function StudentPhotoModalContent({
                   </button>
                 </div>
 
+                {/* Rotation & Reset Row */}
                 <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
                   <button
                     type="button"
@@ -465,6 +474,7 @@ function StudentPhotoModalContent({
                 </div>
               </div>
 
+              {/* Crop Action Buttons */}
               <div className="w-full flex gap-2 pt-1">
                 <button
                   type="button"
@@ -499,7 +509,10 @@ function StudentPhotoModalContent({
               </div>
             </div>
           ) : (
+            /* ════════════ MODE 2: Large Photo Preview Lightbox ════════════ */
             <div className="w-full flex flex-col items-center animate-in fade-in duration-200">
+              
+              {/* Image Preview or Placeholder */}
               <div className="relative w-64 h-64 sm:w-72 sm:h-72 rounded-3xl overflow-hidden border-4 border-white dark:border-slate-700 shadow-2xl bg-gradient-to-tr from-slate-100 to-slate-200 dark:from-slate-800 dark:to-slate-900 flex items-center justify-center group">
                 {student.photoUrl ? (
                   <img
@@ -518,6 +531,7 @@ function StudentPhotoModalContent({
                   </div>
                 )}
 
+                {/* Floating edit button overlay on image */}
                 {canEdit && student.photoUrl && (
                   <button
                     type="button"
@@ -531,6 +545,7 @@ function StudentPhotoModalContent({
                 )}
               </div>
 
+              {/* Action Buttons for Servant/Admin */}
               {canEdit && (
                 <div className="mt-6 w-full flex flex-col gap-2.5">
                   <button
@@ -559,7 +574,7 @@ function StudentPhotoModalContent({
                         type="button"
                         onClick={handleDeletePhoto}
                         disabled={saving}
-                        className="py-2.5 px-3 bg-rose-50 dark:bg-rose-950/35 hover:bg-rose-100 dark:hover:bg-rose-900/50 text-rose-600 dark:text-rose-400 font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-colors border border-rose-200 dark:border-rose-900/40 cursor-pointer disabled:opacity-50"
+                        className="py-2.5 px-3 bg-rose-50 dark:bg-rose-955/35 hover:bg-rose-100 dark:hover:bg-rose-900/50 text-rose-600 dark:text-rose-400 font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-colors border border-rose-200 dark:border-rose-900/40 cursor-pointer disabled:opacity-50"
                       >
                         {saving ? <Loader2 size={14} className="animate-spin" /> : <Trash2 size={14} />}
                         <span>حذف الصورة</span>
@@ -571,6 +586,7 @@ function StudentPhotoModalContent({
             </div>
           )}
 
+          {/* Feedback Messages */}
           {successMsg && (
             <div className="mt-4 w-full flex items-center gap-2 text-xs font-black text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/50 px-4 py-2.5 rounded-2xl border border-emerald-200 dark:border-emerald-800/60 animate-in fade-in">
               <Check size={16} />
@@ -578,7 +594,7 @@ function StudentPhotoModalContent({
             </div>
           )}
           {errorMsg && (
-            <div className="mt-4 w-full text-xs font-black text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 px-4 py-2.5 rounded-2xl border border-rose-200 dark:border-rose-800/60 animate-in fade-in">
+            <div className="mt-4 w-full text-xs font-black text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-955/40 px-4 py-2.5 rounded-2xl border border-rose-200 dark:border-rose-800/60 animate-in fade-in">
               {errorMsg}
             </div>
           )}

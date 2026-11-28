@@ -169,8 +169,8 @@ export const matchArabicText = (query, targetText) => {
   if (!query || !query.trim()) return true;
   if (!targetText) return false;
 
-  const normQuery = normalizeArabicAndCompound(query);
-  const normTarget = normalizeArabicAndCompound(targetText);
+  const normQuery = normalizeArabic(query);
+  const normTarget = normalizeArabic(targetText);
 
   if (!normQuery) return true;
   if (!normTarget) return false;
@@ -236,11 +236,14 @@ export const filterByArabicSearch = (items, query, fieldExtractor) => {
  */
 export const normalizeCompoundNames = (text) => {
   if (!text) return '';
-  return String(text)
-    .replace(/(^|\s)عبد\s+/g, '$1عبد')
-    .replace(/(^|\s)[أإآا]بو\s+/g, '$1ابو')
-    .replace(/(^|\s)[أإآا]م\s+/g, '$1ام')
-    .replace(/(^|\s)مار\s+/g, '$1مار');
+  let str = String(text);
+  return str
+    .replace(/\bعبد\s+/g, 'عبد')
+    .replace(/\bأبو\s+/g, 'ابو')
+    .replace(/\bابو\s+/g, 'ابو')
+    .replace(/\bأم\s+/g, 'ام')
+    .replace(/\bام\s+/g, 'ام')
+    .replace(/\bمار\s+/g, 'مار');
 };
 
 /**

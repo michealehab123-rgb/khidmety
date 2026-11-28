@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect } from 'react';
-import { db, doc, collection, writeBatch, increment, arrayUnion } from '../firebase';
+import { db, doc, collection, writeBatch, serverTimestamp } from '../firebase';
 import { 
   X, Search, CheckCircle, AlertTriangle, XCircle, Calendar, 
   Sparkles, Users, AlertCircle, Filter, BellOff
@@ -9,25 +9,8 @@ import {
   calculateNameMatchScore 
 } from '../utils/arabicSearch';
 import { isStoreVisibleForStudent } from '../utils/storeConfig';
-import { getSafeClassId, calculateStreak, normalizeArabic } from '../utils/dashboardHelpers';
 import { logAuditEvent, AUDIT_CATEGORIES } from '../services/auditLogger';
-
-const isValidFridayStr = (val) => {
-  if (!val) return false;
-  const match = String(val).trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (!match) return false;
-  const y = Number(match[1]);
-  const m = Number(match[2]);
-  const d = Number(match[3]);
-  const date = new Date(y, m - 1, d);
-  return (
-    !Number.isNaN(date.getTime()) &&
-    date.getFullYear() === y &&
-    date.getMonth() === m - 1 &&
-    date.getDate() === d &&
-    date.getDay() === 5
-  );
-};
+import { evaluateStreakAndGiftsOnAttendance, getSafeClassId } from '../utils/dashboardHelpers';
 
 export default function BulkAttendanceModal({
   isOpen,
@@ -155,10 +138,9 @@ export default function BulkAttendanceModal({
 
   const availableClasses = useMemo(() => {
     const classes = new Set();
-    const normFilter = normalizeArabic(stageFilter);
     students.forEach(s => {
-      const studentStage = s.stage || s.schoolGrade || '';
-      if (stageFilter === 'الكل' || normalizeArabic(studentStage) === normFilter) {
+      const studentStage = (s.stage || s.schoolGrade || '').trim();
+      if (stageFilter === 'الكل' || studentStage === stageFilter.trim()) {
         if (s.assignedClass && s.assignedClass.trim()) {
           classes.add(s.assignedClass.trim());
         }
@@ -169,10 +151,9 @@ export default function BulkAttendanceModal({
 
   // Candidates pool filtered by stage and multi-selected classes
   const candidateStudentsPool = useMemo(() => {
-    const normFilter = normalizeArabic(stageFilter);
     return students.filter(s => {
-      const studentStage = s.stage || s.schoolGrade || '';
-      if (stageFilter !== 'الكل' && normalizeArabic(studentStage) !== normFilter) {
+      const studentStage = (s.stage || s.schoolGrade || '').trim();
+      if (stageFilter !== 'الكل' && studentStage !== stageFilter.trim()) {
         return false;
       }
       if (selectedClasses.length > 0) {
@@ -201,12 +182,12 @@ export default function BulkAttendanceModal({
     if (!rawLine) return { nameText: '', pointsOverride: null };
 
     // Convert Arabic-Indic digits ٠-٩ to English 0-9
-    const normalized = rawLine.replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
+    let normalized = rawLine.replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
 
     // Trailing number e.g. "ميخائيل ايهاب 10" or "ميخائيل ايهاب +10" or "ميخائيل ايهاب (10)" or "ميخائيل ايهاب: 10"
-    const trailingMatch = normalized.match(/^(.*?)(?:\s*[([:+-]?\s*(\d+)\s*[)\]]?)\s*$/);
+    const trailingMatch = normalized.match(/^(.*?)(?:\s*[\(\[\:\-+]?\s*(\d+)\s*[\)\]]?)\s*$/);
     if (trailingMatch && trailingMatch[1].trim()) {
-      const namePart = trailingMatch[1].replace(/[([:+-]$/, '').trim();
+      const namePart = trailingMatch[1].replace(/[\(\[\:\-+]$/, '').trim();
       const pts = parseInt(trailingMatch[2], 10);
       if (namePart.length >= 2 && !isNaN(pts)) {
         return { nameText: namePart, pointsOverride: pts };
@@ -214,10 +195,10 @@ export default function BulkAttendanceModal({
     }
 
     // Leading number e.g. "10 ميخائيل ايهاب" or "+10 ميخائيل ايهاب"
-    const leadingMatch = normalized.match(/^\s*(\+?\d+)\s*[)[:+-]?\s*(.*)$/);
+    const leadingMatch = normalized.match(/^\s*([\+]?\d+)\s*[\)\[\:\-+ ]?\s*(.*)$/);
     if (leadingMatch && leadingMatch[2].trim()) {
       const pts = parseInt(leadingMatch[1], 10);
-      const namePart = leadingMatch[2].replace(/^[)[:+-]/, '').trim();
+      const namePart = leadingMatch[2].replace(/^[\)\[\:\-+]/, '').trim();
       if (namePart.length >= 2 && !isNaN(pts)) {
         return { nameText: namePart, pointsOverride: pts };
       }
@@ -361,14 +342,15 @@ export default function BulkAttendanceModal({
     })));
   };
 
-  // Bulk Submit to Firestore with Batch Chunking (Point 1 & Point 2)
-  const handleSubmitBatch = async () => {
-    if (!isValidFridayStr(selectedDate)) {
-      alert('تنبيه: يجب اختيار يوم جمعة صالح فقط لتسجيل الحضور ⚠️');
-      return;
-    }
-
-    const itemsToProcess = matchedItems.filter(item => 
+  // Bulk Submit — Optimistic UI (fire-and-forget)
+  // ─────────────────────────────────────────────────────────────────────────
+  // We NEVER await batch.commit() because:
+  //   1. navigator.onLine is unreliable on mobile (returns true even on weak signal)
+  //   2. Firebase's persistentLocalCache guarantees writes are never lost
+  //   3. The SDK retries automatically when connectivity is restored
+  // Local state is updated optimistically so the UI reflects changes instantly.
+  const handleSubmitBatch = () => {
+    const itemsToProcess = matchedItems.filter(item =>
       item.selectedStudentId && item.action !== 'skip'
     );
 
@@ -378,20 +360,16 @@ export default function BulkAttendanceModal({
     }
 
     setIsSubmitting(true);
-    setSubmitProgress('جاري تحضير البيانات لعملية الحفظ الجماعي...');
+    setSubmitProgress('جاري تحضير البيانات...');
 
     try {
       const servantName = servant?.name || 'الخادم';
-      
-      // Point 1: Chunking writes (max 40 students per batch chunk = ~120 ops per batch)
       const CHUNK_SIZE = 40;
       const totalChunks = Math.ceil(itemsToProcess.length / CHUNK_SIZE);
       const updatedStudentsList = [...students];
 
       for (let i = 0; i < totalChunks; i++) {
         const chunk = itemsToProcess.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
-        setSubmitProgress(`جاري حفظ الشريحة ${i + 1} من ${totalChunks} (${chunk.length} مخدوم)...`);
-
         const batch = writeBatch(db);
 
         for (const item of chunk) {
@@ -404,89 +382,79 @@ export default function BulkAttendanceModal({
           const historyRef = doc(collection(db, 'pointsHistory'));
 
           const pointsToAdd = Number(item.customPoints || 0);
-          const currentAttendance = Array.isArray(student.attendance) ? student.attendance : [];
-          const currentLiturgy = Array.isArray(student.liturgyAttendance) ? student.liturgyAttendance : [];
+          const currentAttendance = student.attendance || [];
+          const currentLiturgy = student.liturgyAttendance || [];
 
-          const shouldMarkService = item.action === 'mark' && markService && !currentAttendance.includes(selectedDate);
-          const shouldMarkLiturgy = item.action === 'mark' && markLiturgy && !currentLiturgy.includes(selectedDate);
+          let newAttendance = currentAttendance;
+          if (item.action === 'mark' && !currentAttendance.includes(selectedDate)) {
+            newAttendance = [...currentAttendance, selectedDate];
+          }
 
-          const newAttendance = shouldMarkService ? [...currentAttendance, selectedDate] : currentAttendance;
-          const newLiturgy = shouldMarkLiturgy ? [...currentLiturgy, selectedDate] : currentLiturgy;
+          let newLiturgy = currentLiturgy;
+          if (item.action === 'mark' && markLiturgy && !currentLiturgy.includes(selectedDate)) {
+            newLiturgy = [...currentLiturgy, selectedDate];
+          }
+
           const newPoints = (student.points || 0) + pointsToAdd;
 
           // Streak logic
           const safeClassId = student.assignedClass ? getSafeClassId(student.assignedClass) : '';
-          const consecutiveGiftEnabled = !!attendanceConfigs[safeClassId]?.consecutiveGiftEnabled;
-          let newStreak = student.attendanceStreak || 0;
-          let newGifts = student.pendingGifts || 0;
+          const consecutiveGiftEnabled = !!(attendanceConfigs[safeClassId]?.consecutiveGiftEnabled || (student.assignedClass && attendanceConfigs[student.assignedClass]?.consecutiveGiftEnabled));
+          const { newStreak, newGifts } = evaluateStreakAndGiftsOnAttendance(
+            student,
+            newAttendance,
+            consecutiveGiftEnabled,
+            selectedDate
+          );
 
-          if (consecutiveGiftEnabled && shouldMarkService) {
-            const oldStreak = student.attendanceStreak || 0;
-            newStreak = calculateStreak(newAttendance);
-            if (newStreak > 0 && newStreak % 4 === 0 && newStreak > oldStreak) {
-              newGifts += 1;
-            }
+          // 1. Update Student document
+          const studentUpdates = {
+            attendance: newAttendance,
+            liturgyAttendance: newLiturgy,
+            points: newPoints
+          };
+          if (consecutiveGiftEnabled) {
+            studentUpdates.attendanceStreak = newStreak;
+            studentUpdates.pendingGifts = newGifts;
           }
+          batch.update(studentRef, studentUpdates);
 
-          // 1. Update Student document atomically
-          const studentUpdates = {};
-          if (pointsToAdd > 0) {
-            studentUpdates.points = increment(pointsToAdd);
-          }
-          if (shouldMarkService) {
-            studentUpdates.attendance = arrayUnion(selectedDate);
-            if (consecutiveGiftEnabled) {
-              studentUpdates.attendanceStreak = newStreak;
-              studentUpdates.pendingGifts = newGifts;
-            }
-          }
-          if (shouldMarkLiturgy) {
-            studentUpdates.liturgyAttendance = arrayUnion(selectedDate);
-          }
-          if (Object.keys(studentUpdates).length > 0) {
-            batch.update(studentRef, studentUpdates);
-          }
-
-          // 2. Set Attendance Record document (Point 2: attendanceDate vs createdAt)
-          if (item.action === 'mark' && (markService || markLiturgy)) {
-            const attendancePayload = {
+          // 2. Set Attendance Record document
+          if (item.action === 'mark') {
+            batch.set(attendanceRef, {
               studentId: student.id,
               studentName: student.name,
-              class: student.assignedClass || '',
               assignedClass: student.assignedClass || '',
-              stage: student.schoolGrade || student.stage || '',
+              stage: student.stage || '',
               servantName,
-              date: selectedDate, // attendanceDate
+              date: selectedDate,
               attendedService: markService,
               attendedLiturgy: markLiturgy,
               pointsAdded: pointsToAdd,
               isLateAttendance: isLateMode,
-              updatedAt: new Date(),
-              createdAt: new Date() // system timestamp
-            };
-            if (markService) {
-              attendancePayload.status = 'present';
-            }
-            batch.set(attendanceRef, attendancePayload, { merge: true });
+              recordedAt: new Date(),
+              createdAt: serverTimestamp(),
+              pointsHistoryId: pointsToAdd > 0 ? historyRef.id : null,
+            }, { merge: true });
           }
 
-          // 3. Set Points History document (Point 2: createdAt vs attendanceDate)
+          // 3. Set Points History document
           if (pointsToAdd > 0) {
             batch.set(historyRef, {
               studentId: student.id,
               studentName: student.name,
               amount: pointsToAdd,
               points: pointsToAdd,
-              reason: isLateMode 
+              reason: isLateMode
                 ? `تسجيل حضور متأخر (${selectedDate}) بواسطة (${servantName})`
                 : `حضور يوم الجمعة (${servantName})`,
               attendanceDate: selectedDate,
-              createdAt: new Date(), // system timestamp
-              suppressNotifications: suppressNotifications // Point 4: Notification suppression flag
+              createdAt: serverTimestamp(),
+              suppressNotifications: suppressNotifications
             });
           }
 
-          // Update local memory list optimistically
+          // Update local memory optimistically
           const idx = updatedStudentsList.findIndex(s => s.id === student.id);
           if (idx !== -1) {
             updatedStudentsList[idx] = {
@@ -500,23 +468,27 @@ export default function BulkAttendanceModal({
           }
         }
 
-        // Commit chunk batch
-        await batch.commit();
+        // ✅ Fire-and-forget: never await — Firebase handles sync + retry automatically
+        batch.commit().catch(err =>
+          console.warn(`[BulkAttendance] Chunk ${i + 1} will retry when online:`, err)
+        );
       }
 
+      // Audit log — fire-and-forget
       logAuditEvent({
         action: isLateMode ? 'رصد حضور متأخر' : 'رصد حضور جماعي',
         category: AUDIT_CATEGORIES.ATTENDANCE,
-        details: `تم رصد حضور عدد (${itemsToProcess.filter(r => r.action === 'mark').length}) مخدوم لتاريخ (${selectedDate}) بواسطة (${servantName})`,
+        details: `تم رصد حضور عدد (${matchedItems.filter(r => r.action === 'mark').length}) مخدوم لتاريخ (${selectedDate}) بواسطة (${servantName})`,
         targetName: selectedDate,
         performerName: servantName
       });
 
-      setSubmitProgress('تم الحفظ بنجاح! 🚀');
+      // ✅ Close immediately — no waiting for network (works online & offline)
       onSuccess(updatedStudentsList);
       onClose();
+
     } catch (error) {
-      console.error('Error committing bulk attendance batch:', error);
+      console.error('Error preparing bulk attendance batch:', error);
       alert(error.message || 'حدث خطأ أثناء إجراء التسجيل الجماعي');
     } finally {
       setIsSubmitting(false);
@@ -600,13 +572,12 @@ export default function BulkAttendanceModal({
                         const val = e.target.value;
                         setSelectedDate(val);
                         if (val) {
-                          if (!isValidFridayStr(val)) {
+                          const d = new Date(val);
+                          if (d.getDay() !== 5) {
                             setDateErrorMsg('تنبيه: يجب اختيار يوم جمعة فقط ⚠️');
                           } else {
                             setDateErrorMsg('');
                           }
-                        } else {
-                          setDateErrorMsg('');
                         }
                       }}
                       className="mt-2 w-full p-2 bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-bold"
@@ -964,7 +935,7 @@ export default function BulkAttendanceModal({
             {!analysisStep ? (
               <button
                 onClick={handleAnalyzeNames}
-                disabled={!rawInputText.trim() || !isValidFridayStr(selectedDate)}
+                disabled={!rawInputText.trim()}
                 className="py-2.5 px-6 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-sm transition-all shadow-md shadow-blue-500/20 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer flex items-center gap-2"
               >
                 <Search size={16} />

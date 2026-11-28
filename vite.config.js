@@ -61,8 +61,8 @@ export default defineConfig({
       injectRegister: null, // منعمل autoRegister للـ sw.js - هنعمل ده يدوياً في main.jsx
       
       workbox: {
-        skipWaiting: false,
-        clientsClaim: false,
+        skipWaiting: true,
+        clientsClaim: true,
         cleanupOutdatedCaches: true,
         // الإشعارات دي بتتم عن طريق firebase-messaging-sw.js مش هنا
         // هنا بنعمل caching للملفات الأساسية بس
@@ -74,7 +74,7 @@ export default defineConfig({
         maximumFileSizeToCacheInBytes: 5 * 1024 * 1024
       },
       
-      includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'favicon.svg', 'favicon-96x96.png', 'offline.html'],
+      includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'favicon.svg', 'favicon-96x96.png', 'church-logo.png', 'offline.html'],
       manifest: {
         id: '/',
         start_url: '/',

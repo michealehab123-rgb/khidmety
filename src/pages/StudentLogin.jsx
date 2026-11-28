@@ -1,9 +1,8 @@
 import { useState, useEffect } from 'react';
 import { useNavigate, useLocation, Link } from 'react-router-dom';
 import { collection, query, where, getDocs, updateDoc, doc, getDoc, db } from '../firebase';
-import { Star, Sun, Moon } from 'lucide-react';
+import { User, Lock, ArrowRight, Star, AlertCircle, Sun, Moon } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { convertArabicNumerals, normalizeArabic } from '../utils/dashboardHelpers';
 
 export default function StudentLogin() {
     const [code, setCode] = useState('');
@@ -12,7 +11,7 @@ export default function StudentLogin() {
     const [loading, setLoading] = useState(false);
     const [rememberMe, setRememberMe] = useState(true);
     const navigate = useNavigate();
-    const { logout, setStudentSession, isStudent, loading: authLoading } = useAuth();
+    const { logout, setStudentSession, setServantSession, isStudent, loading: authLoading } = useAuth();
     const [theme, setTheme] = useState(localStorage.getItem('theme') || 'dark');
 
     useEffect(() => {
@@ -45,16 +44,12 @@ export default function StudentLogin() {
         setError('');
 
         try {
-            const trimmedCode = convertArabicNumerals(code.trim());
-            const normalizedPass = convertArabicNumerals(password.trim());
+            // First, sign out any existing session without auto-switching or redirecting
+            await logout(false);
 
-            if (!trimmedCode) {
-                setError('برجاء كتابة كود المخدوم.');
-                setLoading(false);
-                return;
-            }
+            const trimmedCode = code.trim();
 
-            // Offline Fallback Check (without destroying active session until verified):
+            // Offline Fallback Check:
             if (!navigator.onLine) {
                 try {
                     const saved = localStorage.getItem('savedAccounts');
@@ -62,13 +57,7 @@ export default function StudentLogin() {
                         const list = JSON.parse(saved);
                         const match = list.find(a => (String(a.code) === trimmedCode || String(a.id) === trimmedCode) && a.type === 'student');
                         if (match) {
-                            const matchPassNorm = match.password ? convertArabicNumerals(String(match.password).trim()) : '';
-                            const isOfflineValid = match.password
-                                ? (match.password === password || matchPassNorm === normalizedPass)
-                                : (trimmedCode === normalizedPass);
-
-                            if (isOfflineValid) {
-                                await logout(false);
+                            if (match.password === password || (!match.password && trimmedCode === password)) {
                                 await setStudentSession(match.id, match.lastPasswordUpdate || 0, rememberMe);
                                 navigate('/student/dashboard');
                                 return;
@@ -79,40 +68,33 @@ export default function StudentLogin() {
                             }
                         }
                     }
-                } catch (offlineErr) {
-                    console.warn("Offline auth check failed:", offlineErr);
+                } catch (e) {
+                    console.warn("Offline auth check failed:", e);
                 }
-                setError('لا يوجد اتصال بالإنترنت ولم يتم العثور على هذا الحساب محفوظاً على الجهاز 🌐');
-                setLoading(false);
-                return;
             }
-
-            // Build safe code candidates (guarding against NaN in Firestore 'in' queries)
-            const numCode = Number(trimmedCode);
-            const codeCandidates = Number.isFinite(numCode)
-                ? [...new Set([trimmedCode, numCode])]
-                : [trimmedCode];
 
             // Strictly query the 'students' collection
             const userRef = collection(db, 'students');
-            const q = query(userRef, where('code', 'in', codeCandidates));
+            const q = query(userRef, where('code', '==', trimmedCode));
             const querySnapshot = await getDocs(q);
 
             if (querySnapshot.empty) {
-                // Check if this is a servant trying to log in
+                // If not found in students, check if this is a servant trying to log in
+                // 1. Check if doc ID exists in servants
                 let servantDoc = await getDoc(doc(db, 'servants', trimmedCode));
-                let isServantAccount = servantDoc.exists();
+                let isServant = servantDoc.exists();
 
-                if (!isServantAccount) {
+                // 2. Fallback: check by 'code' field in servants
+                if (!isServant) {
                     const servantQ = query(
                         collection(db, 'servants'),
-                        where('code', 'in', codeCandidates)
+                        where('code', 'in', [trimmedCode, Number(trimmedCode)])
                     );
                     const servantSnapshot = await getDocs(servantQ);
-                    isServantAccount = !servantSnapshot.empty;
+                    isServant = !servantSnapshot.empty;
                 }
 
-                if (isServantAccount) {
+                if (isServant) {
                     setError("عذراً، هذه الصفحة مخصصة للمخدومين فقط. يرجى تسجيل الدخول من بوابة المشرفين والخدام.");
                 } else {
                     setError("الكود غير صحيح، تأكد من الكود المطبوع على الكارنيه 🔎");
@@ -122,41 +104,34 @@ export default function StudentLogin() {
                 const data = userDoc.data();
 
                 // Extra guard: if this document somehow has a servant/admin role field
-                const roleNorm = normalizeArabic(data?.role || '');
-                if (
-                    roleNorm.includes('فصل') ||
-                    roleNorm.includes('مرحله') ||
-                    roleNorm.includes('عام') ||
-                    roleNorm.includes('خادم')
-                ) {
+                const role = data?.role;
+                if (role === 'خادم فصل' || role === 'أمين فصل' || role === 'أمين مرحلة' || role === 'أمين عام' || role === 'امين فصل' || role === 'امين مرحله' || role === 'امين عام') {
                     setError("عذراً، هذه الصفحة مخصصة للمخدومين فقط. يرجى تسجيل الدخول من بوابة المشرفين والخدام.");
                     setLoading(false);
                     return;
                 }
 
                 let isValid = false;
-                if (data.password !== undefined && data.password !== null && String(data.password) !== '') {
-                    const storedPassNorm = convertArabicNumerals(String(data.password).trim());
-                    isValid = String(data.password) === password || storedPassNorm === normalizedPass;
+                if (data.password !== undefined) {
+                    isValid = data.password === password;
                 } else {
-                    isValid = trimmedCode === normalizedPass;
+                    isValid = trimmedCode === password;
                     if (isValid) {
                         try {
                             await updateDoc(doc(db, 'students', userDoc.id), {
                                 password: trimmedCode,
                                 isPasswordChanged: false
                             });
-                        } catch (migrateErr) {
-                            console.error("Failed to migrate password", migrateErr);
+                        } catch (e) {
+                            console.error("Failed to migrate password", e);
                         }
                     }
                 }
 
                 if (isValid) {
-                    const lastUpdate = data.lastPasswordUpdate ?
-                        (data.lastPasswordUpdate.toMillis ? data.lastPasswordUpdate.toMillis() : data.lastPasswordUpdate)
+                    const lastUpdate = data.lastPasswordUpdate ? 
+                        (data.lastPasswordUpdate.toMillis ? data.lastPasswordUpdate.toMillis() : data.lastPasswordUpdate) 
                         : 0;
-                    await logout(false);
                     await setStudentSession(userDoc.id, lastUpdate, rememberMe);
                     navigate('/student/dashboard');
                 } else {
@@ -172,7 +147,7 @@ export default function StudentLogin() {
     };
 
     return (
-        <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-[#0f172a] dark:text-slate-100 transition-colors duration-300 flex items-center justify-center p-4 relative" dir="rtl">
+        <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-[#0f172a] dark:text-slate-550 transition-colors duration-300 flex items-center justify-center p-4 relative" dir="rtl">
             
             {/* Theme Toggle Button */}
             <button
@@ -199,7 +174,7 @@ export default function StudentLogin() {
 
                 <form onSubmit={handleLogin} className="space-y-4">
                     <div>
-                        <label className="block text-base font-medium text-slate-500 dark:text-slate-300 mb-1 mr-1">كود المخدوم</label>
+                        <label className="block text-base font-medium text-slate-500 dark:text-slate-350 mb-1 mr-1">كود المخدوم</label>
                         <input
                             type="text"
                             dir="ltr"
@@ -212,7 +187,7 @@ export default function StudentLogin() {
                     </div>
 
                     <div>
-                        <label className="block text-base font-medium text-slate-500 dark:text-slate-300 mb-1 mr-1">كلمة المرور</label>
+                        <label className="block text-base font-medium text-slate-500 dark:text-slate-350 mb-1 mr-1">كلمة المرور</label>
                         <input
                             type="password"
                             className="w-full p-3 bg-slate-50 dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-xl font-bold outline-none text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-all text-base"
@@ -228,11 +203,11 @@ export default function StudentLogin() {
                         <input
                             type="checkbox"
                             id="rememberMe"
-                            className="w-4 h-4 text-blue-600 bg-slate-50 dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded focus:ring-blue-500 dark:focus:ring-blue-500/20 focus:ring-2 accent-blue-600 dark:accent-blue-500 cursor-pointer"
+                            className="w-4 h-4 text-blue-600 bg-slate-50 dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded focus:ring-blue-500 dark:focus:ring-blue-650/20 focus:ring-2 accent-blue-600 dark:accent-blue-550 cursor-pointer"
                             checked={rememberMe}
                             onChange={(e) => setRememberMe(e.target.checked)}
                         />
-                        <label htmlFor="rememberMe" className="text-sm font-medium text-slate-500 dark:text-slate-300 cursor-pointer select-none">
+                        <label htmlFor="rememberMe" className="text-sm font-medium text-slate-500 dark:text-slate-350 cursor-pointer select-none">
                             تذكرني
                         </label>
                     </div>
@@ -245,7 +220,7 @@ export default function StudentLogin() {
                     )}
 
                     {error && (
-                        <div className="p-3 bg-rose-50 dark:bg-rose-950/30 text-rose-600 dark:text-rose-400 rounded-lg text-sm font-bold border border-rose-100 dark:border-rose-900/30">
+                        <div className="p-3 bg-rose-50 dark:bg-rose-955/25 text-rose-600 dark:text-rose-450 rounded-lg text-sm font-bold border border-rose-100 dark:border-rose-900/30">
                             {error}
                         </div>
                     )}
@@ -253,13 +228,13 @@ export default function StudentLogin() {
                     <button 
                         type="submit" 
                         disabled={loading}
-                        className="w-full bg-blue-600 hover:bg-blue-500 dark:bg-blue-500 dark:hover:bg-blue-400 text-white py-3 rounded-xl font-semibold text-lg shadow-md transition-colors disabled:opacity-50"
+                        className="w-full bg-blue-600 hover:bg-blue-550 dark:bg-blue-500 dark:hover:bg-blue-400 text-white py-3 rounded-xl font-semibold text-lg shadow-md transition-colors disabled:opacity-50"
                     >
                         {loading ? 'جاري الدخول...' : 'دخول المخدوم'}
                     </button>
                 </form>
 
-                <div className="mt-8 pt-6 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs font-bold text-slate-400 dark:text-slate-500">
+                <div className="mt-8 pt-6 border-t border-slate-150 dark:border-slate-800 flex items-center justify-between text-xs font-bold text-slate-400 dark:text-slate-500">
                     <Link to={location.search.includes('addAccount=true') ? "/parent/login?addAccount=true" : "/parent/login"} className="hover:text-blue-500 dark:hover:text-blue-400 transition-colors">
                         بوابة ولي الأمر
                     </Link>

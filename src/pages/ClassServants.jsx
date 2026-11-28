@@ -1,76 +1,86 @@
 import { useState, useEffect } from 'react';
-import { collection, onSnapshot, db } from '../firebase';
+import { collection, onSnapshot, doc, getDoc, db } from '../firebase';
 import { useNavigate } from 'react-router-dom';
-import { PhoneCall, Users, Shield, ArrowRight, FileSpreadsheet } from 'lucide-react';
+import { Phone, PhoneCall, Users, Shield, ArrowRight, FileSpreadsheet } from 'lucide-react';
 import { exportServantsToExcel } from '../utils/excelExport';
 import { normalizeArabic } from '../utils/dashboardHelpers';
-import { useAuth } from '../context/AuthContext';
-
-const getServantClassesNorm = (sv) => {
-    if (!sv) return [];
-    const list = [
-        ...(Array.isArray(sv.myClasses) ? sv.myClasses : []),
-        ...(Array.isArray(sv.managedClasses) ? sv.managedClasses : []),
-        sv.assignedClass,
-        sv.assignment
-    ].filter(Boolean);
-    return list.map(normalizeArabic);
-};
 
 export default function ClassServants({ isEmbedded = false, embeddedClass = '' }) {
     const navigate = useNavigate();
-    const { servant, isGeneralAdmin, isServant, loading: authLoading, authorizedClasses } = useAuth();
+    const servantId = localStorage.getItem('servantId');
+    const [servant, setServant] = useState(null);
     const [classServants, setClassServants] = useState([]);
     const [loading, setLoading] = useState(true);
 
     useEffect(() => {
-        if (authLoading) return;
-
-        if (!isGeneralAdmin && !isServant) {
-            if (!isEmbedded) navigate('/admin/login');
+        if (!servantId) {
+            navigate('/login');
             return;
         }
 
-        const myClassesNorm = Array.from(new Set([
-            ...(Array.isArray(authorizedClasses) ? authorizedClasses : []),
-            ...getServantClassesNorm(servant)
-        ].map(normalizeArabic).filter(Boolean)));
+        let isMounted = true;
+        const fetchServant = async () => {
+            try {
+                const docRef = doc(db, 'servants', servantId);
+                const docSnap = await getDoc(docRef);
+                if (!isMounted) return;
+                if (!docSnap.exists()) {
+                    navigate('/login');
+                    return;
+                }
+                setServant({ id: docSnap.id, ...docSnap.data() });
+            } catch (err) {
+                console.error("Error fetching servant details:", err);
+                if (isMounted) setLoading(false);
+            }
+        };
 
-        const myStages = (Array.isArray(servant?.assignedStages) && servant.assignedStages.length > 0
-            ? servant.assignedStages
-            : (servant?.assignedStage ? servant.assignedStage.split(/[-–—,،]/).map(x => x.trim()) : [])).map(normalizeArabic).filter(Boolean);
-        const myRoleNorm = normalizeArabic(servant?.role || '');
+        fetchServant();
+        return () => {
+            isMounted = false;
+        };
+    }, [servantId, navigate]);
+
+    useEffect(() => {
+        if (!servant) return;
 
         const unsub = onSnapshot(collection(db, 'servants'), (snap) => {
             const allServants = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-
+            
             const filtered = allServants.filter(s => {
-                if (servant?.id && s.id === servant.id) return false;
-                if (s.isActive === false || s.status !== 'approved') return false;
-
+                if (s.id === servant.id) return false; // exclude self
+                if (s.isActive === false || s.status !== 'approved') return false; // exclude deactivated/non-approved
+                
                 const sStages = (Array.isArray(s.assignedStages) && s.assignedStages.length > 0
-                    ? s.assignedStages
-                    : (s.assignedStage ? s.assignedStage.split(/[-–—,،]/).map(x => x.trim()) : [])).map(normalizeArabic).filter(Boolean);
+                    ? s.assignedStages 
+                    : (s.assignedStage ? s.assignedStage.split(/[-–—,،]/).map(x => x.trim()) : [])).map(normalizeArabic);
+                const myStages = (Array.isArray(servant.assignedStages) && servant.assignedStages.length > 0
+                    ? servant.assignedStages 
+                    : (servant.assignedStage ? servant.assignedStage.split(/[-–—,،]/).map(x => x.trim()) : [])).map(normalizeArabic);
                 const sharesStage = sStages.some(st => myStages.includes(st));
-                const sClassesNorm = getServantClassesNorm(s);
 
+                const sClassNorm = normalizeArabic(s.assignedClass || '');
+                const myClassNorm = normalizeArabic(servant.assignedClass || '');
+
+                // Check if embedded and filter accordingly
                 if (isEmbedded && embeddedClass) {
                     if (embeddedClass === 'الكل') {
-                        return isGeneralAdmin || sharesStage;
+                        return sharesStage || sStages.includes(normalizeArabic(servant.assignedStage || ''));
                     }
                     const embNorm = normalizeArabic(embeddedClass);
-                    return sClassesNorm.includes(embNorm);
+                    const sMyClassesNorm = (s.myClasses || []).map(normalizeArabic);
+                    const sManagedNorm = (s.managedClasses || []).map(normalizeArabic);
+                    return sMyClassesNorm.includes(embNorm) || sManagedNorm.includes(embNorm) || sClassNorm === embNorm;
                 }
 
-                if (isGeneralAdmin) return true;
-
+                const myRoleNorm = normalizeArabic(servant.role || '');
                 if (myRoleNorm.includes('مرحله')) {
-                    return sharesStage || sClassesNorm.some(c => myClassesNorm.includes(c));
+                    // Stage admin sees servants in their stage
+                    return sharesStage || sStages.includes(normalizeArabic(servant.assignedStage || '')) || sClassNorm === myClassNorm;
                 }
-
-                return sClassesNorm.some(c => myClassesNorm.includes(c));
+                return sClassNorm === myClassNorm;
             });
-
+            
             setClassServants(filtered);
             setLoading(false);
         }, (error) => {
@@ -78,20 +88,18 @@ export default function ClassServants({ isEmbedded = false, embeddedClass = '' }
             setLoading(false);
         });
 
-        return () => unsub();
-    }, [authLoading, isGeneralAdmin, isServant, servant, authorizedClasses, isEmbedded, embeddedClass, navigate]);
+        return () => {
+            unsub();
+        };
+    }, [servant, isEmbedded, embeddedClass]);
 
-    if (authLoading || (loading && (isGeneralAdmin || isServant))) {
+    if (loading) {
         return (
             <div className="flex flex-col items-center justify-center min-h-[60vh] gap-4">
                 <div className="animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-blue-600"></div>
                 <p className="text-lg font-medium text-slate-500 dark:text-slate-400">جاري التحميل...</p>
             </div>
         );
-    }
-
-    if (!isGeneralAdmin && !isServant) {
-        return null;
     }
 
     return (
@@ -137,7 +145,7 @@ export default function ClassServants({ isEmbedded = false, embeddedClass = '' }
 
                 {classServants.length > 0 ? (
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                        {classServants.map((s) => (
+                        {classServants.map((s, idx) => (
                             <div key={s.id} className="bg-white dark:bg-[#1e293b] rounded-2xl shadow-sm border border-slate-200 dark:border-slate-800 p-6 hover:shadow-md transition-shadow relative overflow-hidden group">
                                 
                                 <div className="flex items-start gap-4 mb-6">
@@ -153,10 +161,8 @@ export default function ClassServants({ isEmbedded = false, embeddedClass = '' }
                                 </div>
 
                                 <button 
-                                    type="button"
-                                    disabled={!s.phone}
-                                    onClick={() => { if (s.phone) window.location.href = `tel:${s.phone}`; }}
-                                    className="w-full flex items-center justify-center gap-3 bg-slate-50 dark:bg-[#0f172a] hover:bg-emerald-50 dark:hover:bg-emerald-950/30 text-slate-700 dark:text-slate-300 hover:text-emerald-700 dark:hover:text-emerald-400 border border-slate-200 dark:border-slate-800 hover:border-emerald-200 dark:hover:border-emerald-800/80 p-3 rounded-xl font-black transition-colors group/btn disabled:opacity-60 disabled:cursor-not-allowed"
+                                    onClick={() => window.location.href = `tel:${s.phone}`}
+                                    className="w-full flex items-center justify-center gap-3 bg-slate-50 dark:bg-[#0f172a] hover:bg-emerald-50 dark:hover:bg-emerald-950/30 text-slate-700 dark:text-slate-300 hover:text-emerald-700 dark:hover:text-emerald-400 border border-slate-200 dark:border-slate-800 hover:border-emerald-200 dark:hover:border-emerald-800/80 p-3 rounded-xl font-black transition-colors group/btn"
                                 >
                                     <PhoneCall size={18} className="text-slate-400 dark:text-slate-500 group-hover/btn:text-emerald-600 dark:group-hover/btn:text-emerald-400" />
                                     {s.phone || 'لا يوجد رقم'}

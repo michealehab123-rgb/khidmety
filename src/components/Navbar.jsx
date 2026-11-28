@@ -1,10 +1,10 @@
 import { useState, useEffect } from 'react';
-import { Link, useLocation } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { 
-    ShoppingCart, Sun, Moon, Menu, X, Bell, User, 
+    LogOut, ShoppingCart, Sun, Moon, ShoppingBag, Menu, X, Bell, User, 
     Home, Users, ClipboardCheck, HeartHandshake, Store, PackageCheck, 
     ShieldCheck, BarChart3, BookOpen, Settings, ChevronLeft, Sparkles,
-    Globe, Phone, MapPin, Copy, Check, Bus
+    Share2, Globe, Phone, MapPin, Copy, Check, Bus
 } from 'lucide-react';
 import { useCart } from '../context/CartContext';
 import { useAuth } from '../context/AuthContext';
@@ -13,76 +13,19 @@ import SyncButton from './SyncButton';
 import NotificationModal from './NotificationModal';
 import AccountMenuDropdown from './AccountMenuDropdown';
 import AvatarViewerModal from './AvatarViewerModal';
-import { db, collection, query, orderBy, limit, onSnapshot } from '../firebase';
-
-const sanitizeExternalUrl = (raw) => {
-    if (!raw || typeof raw !== 'string') return '';
-    const trimmed = raw.trim();
-    if (!trimmed) return '';
-    const withProtocol = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ? trimmed : `https://${trimmed}`;
-    try {
-        const parsed = new URL(withProtocol);
-        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-            return parsed.href;
-        }
-        return '';
-    } catch {
-        return '';
-    }
-};
-
-const formatWhatsAppUrl = (val) => {
-    if (!val) return '';
-    const trimmed = String(val).trim();
-    if (!trimmed) return '';
-    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) || trimmed.includes('.')) {
-        return sanitizeExternalUrl(trimmed);
-    }
-    const cleanDigits = trimmed.replace(/[^0-9]/g, '');
-    return cleanDigits ? `https://wa.me/${cleanDigits}` : '';
-};
+import { db, collection, query, orderBy, onSnapshot } from '../firebase';
 
 export default function Navbar() {
     const location = useLocation();
+    const navigate = useNavigate();
     const cartContext = useCart();
     const getCartCount = cartContext ? cartContext.getCartCount : () => 0;
-    const {
-        isGeneralAdmin,
-        isStageServant,
-        isClassServant,
-        isServant,
-        isStudent,
-        isParent,
-        servant,
-        student,
-        parent,
-        loading,
-        storeVisible,
-        currentAccount,
-        appSettings
-    } = useAuth();
+    const { isGeneralAdmin, isServant, isStudent, isParent, servant, student, parent, logout, loading, storeVisible, currentAccount, savedAccounts, appSettings } = useAuth();
     const { hasUpdate } = useAppUpdate();
-
-    const currentRouteKey = `${location.pathname}${location.search}`;
-    const [openRouteKey, setOpenRouteKey] = useState(null);
-    const isOpen = openRouteKey === currentRouteKey;
-    const setIsOpen = (next) => setOpenRouteKey(next ? currentRouteKey : null);
-
+    const [isOpen, setIsOpen] = useState(false);
     const [isBellModalOpen, setIsBellModalOpen] = useState(false);
-
-    // Scoped unread notification count
-    const notifUserKey = isStudent && student?.id
-        ? `student:${student.id}`
-        : (!isGeneralAdmin && isServant && servant?.id ? `servant:${servant.id}` : null);
-    const [unreadState, setUnreadState] = useState({ userKey: null, count: 0 });
-    const unreadCount = notifUserKey && unreadState.userKey === notifUserKey ? unreadState.count : 0;
-
-    // Delayed tooltip state
-    const hasBellAlert = unreadCount > 0 || hasUpdate;
-    const alertKey = hasBellAlert ? `${notifUserKey || 'app'}:${unreadCount}:${hasUpdate}` : null;
-    const [readyAlertKey, setReadyAlertKey] = useState(null);
-    const [dismissedAlertKey, setDismissedAlertKey] = useState(null);
-    const showTooltip = Boolean(alertKey) && readyAlertKey === alertKey && dismissedAlertKey !== alertKey;
+    const [unreadCount, setUnreadCount] = useState(0);
+    const [showTooltip, setShowTooltip] = useState(false);
 
     // Multi-account menu & Avatar viewer state
     const [isAccountMenuOpen, setIsAccountMenuOpen] = useState(false);
@@ -93,21 +36,26 @@ export default function Navbar() {
     const [copiedWhatsAppId, setCopiedWhatsAppId] = useState(null);
 
     useEffect(() => {
-        if (!alertKey) return undefined;
-        const t = setTimeout(() => setReadyAlertKey(alertKey), 1500);
-        return () => clearTimeout(t);
-    }, [alertKey]);
+        if (unreadCount > 0 || hasUpdate) {
+            const t = setTimeout(() => setShowTooltip(true), 1500);
+            return () => clearTimeout(t);
+        } else {
+            setShowTooltip(false);
+        }
+    }, [unreadCount, hasUpdate]);
 
     useEffect(() => {
-        if (!notifUserKey) return undefined;
-        const targetId = isStudent ? student?.id : servant?.id;
-        if (!targetId) return undefined;
+        const currentUserId = servant?.id || student?.id || parent?.id;
+        if (!currentUserId && !isGeneralAdmin) {
+            setUnreadCount(0);
+            return;
+        }
 
-        const q = query(collection(db, 'notifications'), orderBy('createdAt', 'desc'), limit(100));
+        const q = query(collection(db, 'notifications'), orderBy('createdAt', 'desc'));
         const unsubscribe = onSnapshot(q, (snapshot) => {
-            const lastRead = parseInt(localStorage.getItem(`lastReadNotifications_${targetId}`) || '0', 10);
-
-            const now = Date.now();
+            const lastRead = parseInt(localStorage.getItem(`lastReadNotifications_${currentUserId || 'admin'}`) || '0', 10);
+            
+            const now = new Date();
             const incoming = snapshot.docs.filter(docSnap => {
                 const data = docSnap.data();
                 if (!data.createdAt) return false;
@@ -115,15 +63,16 @@ export default function Navbar() {
                 const createdAtTime = data.createdAt.toMillis ? data.createdAt.toMillis() : 0;
                 const publishAtTime = data.publishAt?.toMillis ? data.publishAt.toMillis() : 0;
                 const isScheduledForFuture = publishAtTime > createdAtTime + 1000;
-                if (isScheduledForFuture && publishAtTime > now) {
+                if (isScheduledForFuture && publishAtTime > now.getTime()) {
                     return false;
                 }
 
                 if (isStudent && student) {
                     return (data.recipientType === 'students' || data.recipientType === 'both') && (data.recipientIds?.includes(student.id));
-                }
-                if (isServant && servant) {
+                } else if (isServant && servant) {
                     return (data.recipientType === 'servants' || data.recipientType === 'both') && (data.recipientIds?.includes(servant.id));
+                } else if (isGeneralAdmin) {
+                    return false;
                 }
                 return false;
             });
@@ -133,13 +82,26 @@ export default function Navbar() {
                 return createdTime > lastRead;
             });
 
-            setUnreadState({ userKey: notifUserKey, count: unread.length });
+            setUnreadCount(unread.length);
         }, (error) => {
             console.error("Error listening to notifications badge:", error);
         });
 
         return () => unsubscribe();
-    }, [notifUserKey, servant, student, isServant, isStudent]);
+    }, [servant, student, parent, isGeneralAdmin, isServant, isStudent, isParent]);
+
+    const normalizeArabic = (str) => {
+        if (!str) return '';
+        return str
+            .replace(/[أإآا]/g, 'ا')
+            .replace(/[ىي]/g, 'ي')
+            .replace(/[ةه]/g, 'ه')
+            .trim();
+    };
+    const roleNorm = servant?.role ? normalizeArabic(servant.role) : '';
+    const isStageAdmin = roleNorm.includes('مرحله');
+    const isGenAdmin = isGeneralAdmin && !isStageAdmin;
+    const isClassServant = isServant && !isStageAdmin;
 
     const [theme, setTheme] = useState(localStorage.getItem('theme') || 'dark');
 
@@ -148,6 +110,10 @@ export default function Navbar() {
         root.classList.toggle('dark', theme === 'dark');
         localStorage.setItem('theme', theme);
     }, [theme]);
+
+    useEffect(() => {
+        setIsOpen(false);
+    }, [location]);
 
     const toggleTheme = () => setTheme(t => t === 'light' ? 'dark' : 'light');
 
@@ -199,7 +165,7 @@ export default function Navbar() {
             return items;
         }
 
-        if (isGeneralAdmin) {
+        if (isGenAdmin) {
             return [
                 { to: '/admin', title: 'الرئيسية', icon: Home, active: isActive('/admin', isOverviewTab) },
                 { to: '/admin?tab=attendance', title: 'إدارة المخدومين', icon: Users, active: isActive('/admin', isStudentsManagementTab) },
@@ -217,24 +183,35 @@ export default function Navbar() {
             ];
         }
 
-        if (isStageServant) {
-            return [
-                { to: '/servant/profile', title: 'الرئيسية', icon: Home, active: isActive('/servant/profile') },
-                { to: '/servant/dashboard?tab=attendance', title: 'إدارة المخدومين', icon: Users, active: isActive('/servant/dashboard', s => isStudentsManagementTab(s) || !s.includes('tab=')) },
-                { to: '/servant/attendance', title: 'كشوف حضور المخدومين', icon: ClipboardCheck, active: isActive('/servant/attendance') },
-                { to: '/servant/visitation', title: 'الافتقاد والمتابعة', icon: HeartHandshake, active: isActive('/servant/visitation') },
+        if (isStageAdmin) {
+            const overviewPath = isGeneralAdmin ? '/admin' : '/servant/profile';
+            const eventsPath = isGeneralAdmin ? '/admin/events' : '/servant/events';
+            const idaraPath = isGeneralAdmin ? '/admin?tab=attendance' : '/servant/dashboard?tab=attendance';
+            const notificationsPath = isGeneralAdmin ? '/admin?tab=notifications' : '/servant/dashboard?tab=notifications';
+            const attendancePath = isGeneralAdmin ? '/admin/attendance' : '/servant/attendance';
+            const visitationPath = isGeneralAdmin ? '/admin/visitation' : '/servant/visitation';
+
+            const items = [
+                { to: overviewPath, title: 'الرئيسية', icon: Home, active: isGeneralAdmin ? isActive('/admin', isOverviewTab) : isActive('/servant/profile') },
+                { to: idaraPath, title: 'إدارة المخدومين', icon: Users, active: isGeneralAdmin ? isActive('/admin', isStudentsManagementTab) : isActive('/servant/dashboard', s => isStudentsManagementTab(s) || !s.includes('tab=')) },
+                { to: attendancePath, title: 'كشوف حضور المخدومين', icon: ClipboardCheck, active: isActive(attendancePath) },
+                { to: visitationPath, title: 'الافتقاد والمتابعة', icon: HeartHandshake, active: isActive(visitationPath) },
                 { to: '/admin/store', title: 'إدارة معرض الصفات', icon: Store, active: isActive('/admin/store') },
                 { to: '/admin/orders', title: 'طلبات معرض الصفات', icon: PackageCheck, active: isActive('/admin/orders') },
                 { to: '/mass-readings', title: 'قراءات القداس', icon: BookOpen, active: isActive('/mass-readings') },
-                { to: '/servant/events', title: 'الفعاليات والرحلات', icon: Bus, active: isActive('/servant/events') },
+                { to: eventsPath, title: 'الفعاليات والرحلات', icon: Bus, active: isActive(eventsPath) },
                 { to: '/admin/servants', title: 'إدارة خدام مدارس الأحد', icon: ShieldCheck, active: isActive('/admin/servants') },
-                { to: '/servant/dashboard?tab=notifications', title: 'إدارة الإشعارات', icon: Bell, active: isActive('/servant/dashboard', isNotificationsTab) },
+                { to: notificationsPath, title: 'إدارة الإشعارات', icon: Bell, active: isGeneralAdmin ? isActive('/admin', isNotificationsTab) : isActive('/servant/dashboard', isNotificationsTab) },
                 { to: '/servant/send-reports', title: 'إرسال التقارير', icon: BarChart3, active: isActive('/servant/send-reports') },
                 { to: '/servant/ai', title: 'الذكاء الاصطناعي', icon: Sparkles, active: isActive('/servant/ai') },
             ];
+            if (isGeneralAdmin) {
+                items.push({ to: '/admin/settings', title: 'الإعدادات والتحكم', icon: Settings, active: isActive('/admin/settings') });
+            }
+            return items;
         }
 
-        if (isClassServant || isServant) {
+        if (isClassServant) {
             const hasAssignedClasses = (Array.isArray(servant?.myClasses) && servant.myClasses.length > 0) || Boolean(servant?.assignedClass) || Boolean(servant?.assignment);
             const isOpeningOnly = Boolean(servant?.openingService) && !hasAssignedClasses;
             const classItems = [
@@ -259,6 +236,7 @@ export default function Navbar() {
 
         return [];
     };
+
 
     const navItems = getNavItems();
 
@@ -310,10 +288,10 @@ export default function Navbar() {
                             <button
                                 onClick={() => {
                                     setIsBellModalOpen(true);
-                                    const activeId = servant?.id || student?.id || parent?.id || 'admin';
-                                    localStorage.setItem(`lastReadNotifications_${activeId}`, Date.now().toString());
-                                    if (notifUserKey) setUnreadState({ userKey: notifUserKey, count: 0 });
-                                    if (alertKey) setDismissedAlertKey(alertKey);
+                                    const currentUserId = servant?.id || student?.id;
+                                    localStorage.setItem(`lastReadNotifications_${currentUserId || 'admin'}`, Date.now().toString());
+                                    setUnreadCount(0);
+                                    setShowTooltip(false);
                                 }}
                                 className="relative p-2.5 text-slate-500 hover:text-[#271e48] dark:hover:text-blue-400 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-xl transition-all duration-300 flex items-center justify-center border border-transparent hover:border-slate-200 dark:hover:border-slate-700 cursor-pointer"
                                 aria-label="Notifications"
@@ -325,7 +303,7 @@ export default function Navbar() {
                             </button>
 
                             {/* Tooltip bubble pointing from the bell */}
-                            {showTooltip && (
+                            {showTooltip && (unreadCount > 0 || hasUpdate) && (
                                 <div className="absolute right-[-70px] top-12 z-50 w-64 bg-white/95 dark:bg-indigo-950/60 dark:backdrop-blur-md text-slate-700 dark:text-indigo-100 p-3 rounded-xl shadow-xl border border-slate-200/80 dark:border-indigo-500/30 flex items-center gap-2 animate-bounce-subtle text-xs font-bold transition-all duration-300" dir="rtl">
                                     <div className="absolute -top-1.5 right-[86px] w-3 h-3 bg-white/95 dark:bg-indigo-950/60 border-l border-t border-slate-200/80 dark:border-indigo-500/30 transform rotate-45"></div>
                                     <div className="flex-1 text-right leading-relaxed">
@@ -473,27 +451,28 @@ export default function Navbar() {
                         {(() => {
                             const social = appSettings?.socialLinks || {};
                             const phoneList = Array.isArray(social.phoneNumbers) ? social.phoneNumbers.filter(p => Boolean(p.number)) : [];
-
+                            
                             let whatsappList = Array.isArray(social.whatsappLinks) ? social.whatsappLinks.filter(w => Boolean(w.url)) : [];
                             if (whatsappList.length === 0 && social.whatsapp?.trim()) {
                                 whatsappList = [{ id: 'default', title: 'واتساب الكنيسة', url: social.whatsapp.trim() }];
                             }
 
-                            const mapsHref = sanitizeExternalUrl(social.mapsUrl);
-                            const facebookHref = sanitizeExternalUrl(social.facebook);
-                            const youtubeHref = sanitizeExternalUrl(social.youtube);
-                            const instagramHref = sanitizeExternalUrl(social.instagram);
-                            const websiteHref = sanitizeExternalUrl(social.website);
-
                             const hasAnySocial = Boolean(
-                                facebookHref ||
-                                youtubeHref ||
-                                instagramHref ||
-                                websiteHref ||
-                                mapsHref ||
+                                social.facebook?.trim() || 
+                                social.youtube?.trim() || 
+                                social.instagram?.trim() || 
+                                social.website?.trim() ||
+                                social.mapsUrl?.trim() ||
                                 phoneList.length > 0 ||
                                 whatsappList.length > 0
                             );
+
+                            const formatWhatsAppUrl = (val) => {
+                                if (!val) return '';
+                                if (val.startsWith('http://') || val.startsWith('https://')) return val;
+                                const cleanDigits = val.replace(/[^0-9]/g, '');
+                                return `https://wa.me/${cleanDigits}`;
+                            };
 
                             const handlePhoneClick = () => {
                                 if (phoneList.length === 1) {
@@ -505,8 +484,7 @@ export default function Navbar() {
 
                             const handleWhatsAppClick = () => {
                                 if (whatsappList.length === 1) {
-                                    const safeHref = formatWhatsAppUrl(whatsappList[0].url);
-                                    if (safeHref) window.open(safeHref, '_blank', 'noopener,noreferrer');
+                                    window.open(formatWhatsAppUrl(whatsappList[0].url), '_blank', 'noopener,noreferrer');
                                 } else if (whatsappList.length > 1) {
                                     setIsWhatsAppModalOpen(true);
                                 }
@@ -527,107 +505,107 @@ export default function Navbar() {
                                         </span>
                                     </div>
 
-                                    {/* Social Action Icons Row */}
-                                    {hasAnySocial && (
-                                        <div className="flex flex-wrap items-center justify-center gap-1.5 shrink-0 pt-0.5">
-                                            {/* Phone Button */}
-                                            {phoneList.length > 0 && (
-                                                <button
-                                                    type="button"
-                                                    onClick={handlePhoneClick}
-                                                    title={phoneList.length > 1 ? 'أرقام هواتف الكنيسة' : `اتصال: ${phoneList[0].title || phoneList[0].number}`}
-                                                    className="w-8 h-8 rounded-lg bg-emerald-500/10 hover:bg-emerald-600 text-emerald-600 hover:text-white border border-emerald-500/20 transition-all duration-150 hover:scale-105 flex items-center justify-center cursor-pointer"
-                                                >
-                                                    <Phone size={14} />
-                                                </button>
-                                            )}
+                                        {/* Social Action Icons Row */}
+                                        {hasAnySocial && (
+                                            <div className="flex flex-wrap items-center justify-center gap-1.5 shrink-0 pt-0.5">
+                                                {/* Phone Button */}
+                                                {phoneList.length > 0 && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={handlePhoneClick}
+                                                        title={phoneList.length > 1 ? 'أرقام هواتف الكنيسة' : `اتصال: ${phoneList[0].title || phoneList[0].number}`}
+                                                        className="w-8 h-8 rounded-lg bg-emerald-500/10 hover:bg-emerald-600 text-emerald-600 hover:text-white border border-emerald-500/20 transition-all duration-150 hover:scale-105 flex items-center justify-center cursor-pointer"
+                                                    >
+                                                        <Phone size={14} />
+                                                    </button>
+                                                )}
 
-                                            {/* WhatsApp Button */}
-                                            {whatsappList.length > 0 && (
-                                                <button
-                                                    type="button"
-                                                    onClick={handleWhatsAppClick}
-                                                    title={whatsappList.length > 1 ? 'روابط وقنوات الواتساب' : `واتساب: ${whatsappList[0].title}`}
-                                                    className="w-8 h-8 rounded-lg bg-[#25D366]/10 hover:bg-[#25D366] text-[#25D366] hover:text-white border border-[#25D366]/20 transition-all duration-150 hover:scale-105 flex items-center justify-center cursor-pointer"
-                                                >
-                                                    <svg className="w-3.5 h-3.5 fill-current" viewBox="0 0 24 24">
-                                                        <path d="M17.472 14.382c-.301-.15-1.78-.879-2.056-.98-.276-.1-.477-.15-.678.15-.2.3-.778.98-.954 1.18-.175.2-.351.225-.652.075-.3-.15-1.267-.467-2.414-1.49-1.147-1.023-1.921-2.288-2.146-2.673-.226-.386-.024-.595.126-.744.135-.135.3-.351.451-.527.151-.175.2-.3.301-.5.1-.2.05-.375-.025-.525-.075-.15-.678-1.636-.93-2.242-.244-.59-.493-.51-.678-.52l-.578-.01c-.2 0-.525.075-.8.375-.276.3-1.055 1.03-1.055 2.515s1.08 2.918 1.23 3.12c.15.2 2.126 3.247 5.151 4.555.72.311 1.282.497 1.72.637.724.23 1.383.198 1.904.12.58-.087 1.78-.727 2.03-1.43.25-.703.25-1.306.175-1.43-.075-.125-.276-.2-.577-.35zm-5.466 7.618h-.005c-3.109 0-6.155-.836-8.814-2.417l-.632-.375-6.544 1.716 1.746-6.38-.411-.654C-3.702 11.233-4.57 7.954-4.57 4.567c0-9.034 7.35-16.383 16.387-16.383 4.377 0 8.492 1.705 11.587 4.801 3.095 3.096 4.799 7.213 4.798 11.59 0 9.036-7.35 16.387-16.39 16.387zM12.006 2C6.488 2 2 6.488 2 12.006c0 1.97.574 3.896 1.66 5.545l.254.384-1.096 4.004 4.098-1.074.372.221c1.585.94 3.407 1.435 5.274 1.435h.004c5.518 0 10.006-4.488 10.006-10.006C22.012 6.488 17.524 2 12.006 2z"/>
-                                                    </svg>
-                                                </button>
-                                            )}
+                                                {/* WhatsApp Button */}
+                                                {whatsappList.length > 0 && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={handleWhatsAppClick}
+                                                        title={whatsappList.length > 1 ? 'روابط وقنوات الواتساب' : `واتساب: ${whatsappList[0].title}`}
+                                                        className="w-8 h-8 rounded-lg bg-[#25D366]/10 hover:bg-[#25D366] text-[#25D366] hover:text-white border border-[#25D366]/20 transition-all duration-150 hover:scale-105 flex items-center justify-center cursor-pointer"
+                                                    >
+                                                        <svg className="w-3.5 h-3.5 fill-current" viewBox="0 0 24 24">
+                                                            <path d="M17.472 14.382c-.301-.15-1.78-.879-2.056-.98-.276-.1-.477-.15-.678.15-.2.3-.778.98-.954 1.18-.175.2-.351.225-.652.075-.3-.15-1.267-.467-2.414-1.49-1.147-1.023-1.921-2.288-2.146-2.673-.226-.386-.024-.595.126-.744.135-.135.3-.351.451-.527.151-.175.2-.3.301-.5.1-.2.05-.375-.025-.525-.075-.15-.678-1.636-.93-2.242-.244-.59-.493-.51-.678-.52l-.578-.01c-.2 0-.525.075-.8.375-.276.3-1.055 1.03-1.055 2.515s1.08 2.918 1.23 3.12c.15.2 2.126 3.247 5.151 4.555.72.311 1.282.497 1.72.637.724.23 1.383.198 1.904.12.58-.087 1.78-.727 2.03-1.43.25-.703.25-1.306.175-1.43-.075-.125-.276-.2-.577-.35zm-5.466 7.618h-.005c-3.109 0-6.155-.836-8.814-2.417l-.632-.375-6.544 1.716 1.746-6.38-.411-.654C-3.702 11.233-4.57 7.954-4.57 4.567c0-9.034 7.35-16.383 16.387-16.383 4.377 0 8.492 1.705 11.587 4.801 3.095 3.096 4.799 7.213 4.798 11.59 0 9.036-7.35 16.387-16.39 16.387zM12.006 2C6.488 2 2 6.488 2 12.006c0 1.97.574 3.896 1.66 5.545l.254.384-1.096 4.004 4.098-1.074.372.221c1.585.94 3.407 1.435 5.274 1.435h.004c5.518 0 10.006-4.488 10.006-10.006C22.012 6.488 17.524 2 12.006 2z"/>
+                                                        </svg>
+                                                    </button>
+                                                )}
 
-                                            {/* Google Maps Location */}
-                                            {mapsHref && (
-                                                <a
-                                                    href={mapsHref}
-                                                    target="_blank"
-                                                    rel="noopener noreferrer"
-                                                    title="موقع الكنيسة الجغرافي (Google Maps)"
-                                                    className="w-8 h-8 rounded-lg bg-amber-500/10 hover:bg-amber-600 text-amber-600 hover:text-white border border-amber-500/20 transition-all duration-150 hover:scale-105 flex items-center justify-center cursor-pointer"
-                                                >
-                                                    <MapPin size={14} />
-                                                </a>
-                                            )}
+                                                {/* Google Maps Location */}
+                                                {social.mapsUrl?.trim() && (
+                                                    <a
+                                                        href={social.mapsUrl.trim()}
+                                                        target="_blank"
+                                                        rel="noopener noreferrer"
+                                                        title="موقع الكنيسة الجغرافي (Google Maps)"
+                                                        className="w-8 h-8 rounded-lg bg-amber-500/10 hover:bg-amber-600 text-amber-600 hover:text-white border border-amber-500/20 transition-all duration-150 hover:scale-105 flex items-center justify-center cursor-pointer"
+                                                    >
+                                                        <MapPin size={14} />
+                                                    </a>
+                                                )}
 
-                                            {/* Facebook */}
-                                            {facebookHref && (
-                                                <a
-                                                    href={facebookHref}
-                                                    target="_blank"
-                                                    rel="noopener noreferrer"
-                                                    title="فيسبوك"
-                                                    className="w-8 h-8 rounded-lg bg-[#1877F2]/10 hover:bg-[#1877F2] text-[#1877F2] hover:text-white border border-[#1877F2]/20 transition-all duration-150 hover:scale-105 flex items-center justify-center cursor-pointer"
-                                                >
-                                                    <svg className="w-3.5 h-3.5 fill-current" viewBox="0 0 24 24">
-                                                        <path d="M24 12.073c0-6.627-5.373-12-12-12s-12 5.373-12 12c0 5.99 4.388 10.954 10.125 11.854v-8.385H7.078v-3.47h3.047V9.43c0-3.007 1.792-4.669 4.533-4.669 1.312 0 2.686.235 2.686.235v2.953H15.83c-1.491 0-1.956.925-1.956 1.874v2.25h3.328l-.532 3.47h-2.796v8.385C19.612 23.027 24 18.062 24 12.073z"/>
-                                                    </svg>
-                                                </a>
-                                            )}
+                                                {/* Facebook */}
+                                                {social.facebook?.trim() && (
+                                                    <a
+                                                        href={social.facebook.trim()}
+                                                        target="_blank"
+                                                        rel="noopener noreferrer"
+                                                        title="فيسبوك"
+                                                        className="w-8 h-8 rounded-lg bg-[#1877F2]/10 hover:bg-[#1877F2] text-[#1877F2] hover:text-white border border-[#1877F2]/20 transition-all duration-150 hover:scale-105 flex items-center justify-center cursor-pointer"
+                                                    >
+                                                        <svg className="w-3.5 h-3.5 fill-current" viewBox="0 0 24 24">
+                                                            <path d="M24 12.073c0-6.627-5.373-12-12-12s-12 5.373-12 12c0 5.99 4.388 10.954 10.125 11.854v-8.385H7.078v-3.47h3.047V9.43c0-3.007 1.792-4.669 4.533-4.669 1.312 0 2.686.235 2.686.235v2.953H15.83c-1.491 0-1.956.925-1.956 1.874v2.25h3.328l-.532 3.47h-2.796v8.385C19.612 23.027 24 18.062 24 12.073z"/>
+                                                        </svg>
+                                                    </a>
+                                                )}
 
-                                            {/* YouTube */}
-                                            {youtubeHref && (
-                                                <a
-                                                    href={youtubeHref}
-                                                    target="_blank"
-                                                    rel="noopener noreferrer"
-                                                    title="يوتيوب"
-                                                    className="w-8 h-8 rounded-lg bg-[#FF0000]/10 hover:bg-[#FF0000] text-[#FF0000] hover:text-white border border-[#FF0000]/20 transition-all duration-150 hover:scale-105 flex items-center justify-center cursor-pointer"
-                                                >
-                                                    <svg className="w-3.5 h-3.5 fill-current" viewBox="0 0 24 24">
-                                                        <path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z"/>
-                                                    </svg>
-                                                </a>
-                                            )}
+                                                {/* YouTube */}
+                                                {social.youtube?.trim() && (
+                                                    <a
+                                                        href={social.youtube.trim()}
+                                                        target="_blank"
+                                                        rel="noopener noreferrer"
+                                                        title="يوتيوب"
+                                                        className="w-8 h-8 rounded-lg bg-[#FF0000]/10 hover:bg-[#FF0000] text-[#FF0000] hover:text-white border border-[#FF0000]/20 transition-all duration-150 hover:scale-105 flex items-center justify-center cursor-pointer"
+                                                    >
+                                                        <svg className="w-3.5 h-3.5 fill-current" viewBox="0 0 24 24">
+                                                            <path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z"/>
+                                                        </svg>
+                                                    </a>
+                                                )}
 
-                                            {/* Instagram */}
-                                            {instagramHref && (
-                                                <a
-                                                    href={instagramHref}
-                                                    target="_blank"
-                                                    rel="noopener noreferrer"
-                                                    title="إنستجرام"
-                                                    className="w-8 h-8 rounded-lg bg-pink-500/10 hover:bg-gradient-to-tr hover:from-amber-500 hover:via-pink-500 hover:to-purple-600 text-pink-600 hover:text-white border border-pink-500/20 transition-all duration-150 hover:scale-105 flex items-center justify-center cursor-pointer"
-                                                >
-                                                    <svg className="w-3.5 h-3.5 fill-current" viewBox="0 0 24 24">
-                                                        <path d="M12 2.163c3.204 0 3.584.012 4.85.07 3.252.148 4.771 1.691 4.919 4.919.058 1.265.069 1.645.069 4.849 0 3.205-.012 3.584-.069 4.849-.149 3.225-1.664 4.771-4.919 4.919-1.266.058-1.644.07-4.85.07-3.204 0-3.584-.012-4.849-.07-3.26-.149-4.771-1.699-4.919-4.92-.058-1.265-.07-1.644-.07-4.849 0-3.204.013-3.583.07-4.849.149-3.227 1.664-4.771 4.919-4.919 1.266-.057 1.645-.069 4.849-.069zm0-2.163c-3.259 0-3.667.014-4.947.072-4.358.2-6.78 2.618-6.98 6.98-.059 1.281-.073 1.689-.073 4.948 0 3.259.014 3.668.072 4.948.2 4.358 2.618 6.78 6.98 6.98 1.281.058 1.689.072 4.948.072 3.259 0 3.668-.014 4.948-.072 4.354-.2 6.782-2.618 6.979-6.98.059-1.28.073-1.689.073-4.948 0-3.259-.014-3.667-.072-4.947-.196-4.354-2.617-6.78-6.979-6.98-1.281-.059-1.69-.073-4.949-.073zm0 5.838c-3.403 0-6.162 2.759-6.162 6.162s2.759 6.163 6.162 6.163 6.162-2.759 6.162-6.163c0-3.403-2.759-6.162-6.162-6.162zm0 10.162c-2.209 0-4-1.79-4-4 0-2.209 1.791-4 4-4s4 1.791 4 4c0 2.21-1.791 4-4 4zm6.406-11.845c-.796 0-1.441.645-1.441 1.44s.645 1.44 1.441 1.44c.795 0 1.439-.645 1.439-1.44s-.644-1.44-1.439-1.44z"/>
-                                                    </svg>
-                                                </a>
-                                            )}
+                                                {/* Instagram */}
+                                                {social.instagram?.trim() && (
+                                                    <a
+                                                        href={social.instagram.trim()}
+                                                        target="_blank"
+                                                        rel="noopener noreferrer"
+                                                        title="إنستجرام"
+                                                        className="w-8 h-8 rounded-lg bg-pink-500/10 hover:bg-gradient-to-tr hover:from-amber-500 hover:via-pink-500 hover:to-purple-600 text-pink-600 hover:text-white border border-pink-500/20 transition-all duration-150 hover:scale-105 flex items-center justify-center cursor-pointer"
+                                                    >
+                                                        <svg className="w-3.5 h-3.5 fill-current" viewBox="0 0 24 24">
+                                                            <path d="M12 2.163c3.204 0 3.584.012 4.85.07 3.252.148 4.771 1.691 4.919 4.919.058 1.265.069 1.645.069 4.849 0 3.205-.012 3.584-.069 4.849-.149 3.225-1.664 4.771-4.919 4.919-1.266.058-1.644.07-4.85.07-3.204 0-3.584-.012-4.849-.07-3.26-.149-4.771-1.699-4.919-4.92-.058-1.265-.07-1.644-.07-4.849 0-3.204.013-3.583.07-4.849.149-3.227 1.664-4.771 4.919-4.919 1.266-.057 1.645-.069 4.849-.069zm0-2.163c-3.259 0-3.667.014-4.947.072-4.358.2-6.78 2.618-6.98 6.98-.059 1.281-.073 1.689-.073 4.948 0 3.259.014 3.668.072 4.948.2 4.358 2.618 6.78 6.98 6.98 1.281.058 1.689.072 4.948.072 3.259 0 3.668-.014 4.948-.072 4.354-.2 6.782-2.618 6.979-6.98.059-1.28.073-1.689.073-4.948 0-3.259-.014-3.667-.072-4.947-.196-4.354-2.617-6.78-6.979-6.98-1.281-.059-1.69-.073-4.949-.073zm0 5.838c-3.403 0-6.162 2.759-6.162 6.162s2.759 6.163 6.162 6.163 6.162-2.759 6.162-6.163c0-3.403-2.759-6.162-6.162-6.162zm0 10.162c-2.209 0-4-1.79-4-4 0-2.209 1.791-4 4-4s4 1.791 4 4c0 2.21-1.791 4-4 4zm6.406-11.845c-.796 0-1.441.645-1.441 1.44s.645 1.44 1.441 1.44c.795 0 1.439-.645 1.439-1.44s-.644-1.44-1.439-1.44z"/>
+                                                        </svg>
+                                                    </a>
+                                                )}
 
-                                            {/* Website */}
-                                            {websiteHref && (
-                                                <a
-                                                    href={websiteHref}
-                                                    target="_blank"
-                                                    rel="noopener noreferrer"
-                                                    title="الموقع الإلكتروني"
-                                                    className="w-8 h-8 rounded-lg bg-teal-500/10 hover:bg-teal-600 text-teal-600 hover:text-white border border-teal-500/20 transition-all duration-150 hover:scale-105 flex items-center justify-center cursor-pointer"
-                                                >
-                                                    <Globe size={14} />
-                                                </a>
-                                            )}
-                                        </div>
-                                    )}
+                                                {/* Website */}
+                                                {social.website?.trim() && (
+                                                    <a
+                                                        href={social.website.trim()}
+                                                        target="_blank"
+                                                        rel="noopener noreferrer"
+                                                        title="الموقع الإلكتروني"
+                                                        className="w-8 h-8 rounded-lg bg-teal-500/10 hover:bg-teal-600 text-teal-600 hover:text-white border border-teal-500/20 transition-all duration-150 hover:scale-105 flex items-center justify-center cursor-pointer"
+                                                    >
+                                                        <Globe size={14} />
+                                                    </a>
+                                                )}
+                                            </div>
+                                        )}
                                 </div>
                             );
                         })()}
@@ -752,52 +730,54 @@ export default function Navbar() {
                                     wList = [{ id: 'default', title: 'واتساب الكنيسة', url: social.whatsapp.trim() }];
                                 }
 
-                                return wList.map((item, idx) => {
-                                    const safeHref = formatWhatsAppUrl(item.url);
-                                    return (
-                                        <div 
-                                            key={item.id || idx}
-                                            className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#0f172a]/60 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 transition-all hover:border-emerald-500/30"
-                                        >
-                                            <div className="space-y-0.5 flex-1 min-w-0">
-                                                <div className="text-xs font-black text-slate-800 dark:text-white truncate">
-                                                    {item.title || 'واتساب الكنيسة'}
-                                                </div>
-                                                <div className="text-[11px] font-bold text-slate-400 dark:text-slate-500 truncate" dir="ltr">
-                                                    {item.url}
-                                                </div>
+                                const formatWhatsAppUrl = (val) => {
+                                    if (!val) return '';
+                                    if (val.startsWith('http://') || val.startsWith('https://')) return val;
+                                    const cleanDigits = val.replace(/[^0-9]/g, '');
+                                    return `https://wa.me/${cleanDigits}`;
+                                };
+
+                                return wList.map((item, idx) => (
+                                    <div 
+                                        key={item.id || idx}
+                                        className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#0f172a]/60 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 transition-all hover:border-emerald-500/30"
+                                    >
+                                        <div className="space-y-0.5 flex-1 min-w-0">
+                                            <div className="text-xs font-black text-slate-800 dark:text-white truncate">
+                                                {item.title || 'واتساب الكنيسة'}
                                             </div>
-
-                                            <div className="flex items-center gap-1.5 shrink-0">
-                                                {/* Copy button */}
-                                                <button
-                                                    type="button"
-                                                    onClick={() => {
-                                                        navigator.clipboard.writeText(item.url);
-                                                        setCopiedWhatsAppId(item.id || idx);
-                                                        setTimeout(() => setCopiedWhatsAppId(null), 2000);
-                                                    }}
-                                                    title="نسخ الرابط"
-                                                    className="p-2 bg-slate-200/70 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-xl transition-all cursor-pointer"
-                                                >
-                                                    {copiedWhatsAppId === (item.id || idx) ? <Check size={14} className="text-emerald-500" /> : <Copy size={14} />}
-                                                </button>
-
-                                                {/* Open WhatsApp button */}
-                                                {safeHref && (
-                                                    <a
-                                                        href={safeHref}
-                                                        target="_blank"
-                                                        rel="noopener noreferrer"
-                                                        className="flex items-center gap-1.5 py-2 px-3 bg-[#25D366] hover:bg-[#20bd5a] text-white font-black text-xs rounded-xl shadow-md transition-all cursor-pointer"
-                                                    >
-                                                        <span>فتح</span>
-                                                    </a>
-                                                )}
+                                            <div className="text-[11px] font-bold text-slate-400 dark:text-slate-500 truncate" dir="ltr">
+                                                {item.url}
                                             </div>
                                         </div>
-                                    );
-                                });
+
+                                        <div className="flex items-center gap-1.5 shrink-0">
+                                            {/* Copy button */}
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    navigator.clipboard.writeText(item.url);
+                                                    setCopiedWhatsAppId(item.id || idx);
+                                                    setTimeout(() => setCopiedWhatsAppId(null), 2000);
+                                                }}
+                                                title="نسخ الرابط"
+                                                className="p-2 bg-slate-200/70 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-xl transition-all cursor-pointer"
+                                            >
+                                                {copiedWhatsAppId === (item.id || idx) ? <Check size={14} className="text-emerald-500" /> : <Copy size={14} />}
+                                            </button>
+
+                                            {/* Open WhatsApp button */}
+                                            <a
+                                                href={formatWhatsAppUrl(item.url)}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="flex items-center gap-1.5 py-2 px-3 bg-[#25D366] hover:bg-[#20bd5a] text-white font-black text-xs rounded-xl shadow-md transition-all cursor-pointer"
+                                            >
+                                                <span>فتح</span>
+                                            </a>
+                                        </div>
+                                    </div>
+                                ));
                             })()}
                         </div>
 
@@ -819,3 +799,4 @@ export default function Navbar() {
         </>
     );
 }
+

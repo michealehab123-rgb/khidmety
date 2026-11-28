@@ -11,9 +11,9 @@ export default function AccountMenuDropdown({ isOpen, onClose, onOpenAvatarViewe
     savedAccounts, 
     switchAccount, 
     removeSavedAccount, 
+    performPurge,
     logout 
   } = useAuth();
-  const accountsList = Array.isArray(savedAccounts) ? savedAccounts : [];
 
   // Close dropdown on outside click
   useEffect(() => {
@@ -35,14 +35,23 @@ export default function AccountMenuDropdown({ isOpen, onClose, onOpenAvatarViewe
     await switchAccount(account);
   };
 
-  const handleAddAccount = () => {
+  const handleAddAccount = async () => {
     onClose();
-    navigate('/login?addAccount=true');
+    if (performPurge) await performPurge();
+    window.location.href = '/login?addAccount=true';
   };
 
   const handleLogoutCurrent = async () => {
     onClose();
     await logout();
+  };
+
+  // Role display formatter
+  const formatRole = (role) => {
+    if (!role) return 'مستخدم';
+    const norm = role.replace(/[أإآا]/g, 'ا').replace(/[ىي]/g, 'ي').replace(/[ةه]/g, 'ه').trim();
+    if (norm === 'امين فصل' || norm === 'خادم فصل') return 'خادم فصل';
+    return role;
   };
 
   // Role color generator
@@ -93,7 +102,7 @@ export default function AccountMenuDropdown({ isOpen, onClose, onOpenAvatarViewe
 
             <div className="flex items-center gap-2 mt-1">
               <span className={`text-[11px] font-extrabold px-2.5 py-0.5 rounded-full border ${getRoleBadgeStyle(currentAccount?.role)}`}>
-                {currentAccount?.role || 'مستخدم'}
+                {formatRole(currentAccount?.role)}
               </span>
               {currentAccount?.code && (
                 <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
@@ -117,20 +126,20 @@ export default function AccountMenuDropdown({ isOpen, onClose, onOpenAvatarViewe
       <div className="p-4 max-h-60 overflow-y-auto">
         <div className="flex items-center justify-between px-1 mb-2">
           <span className="text-xs font-extrabold text-slate-400 dark:text-slate-500 uppercase tracking-wider">
-            الحسابات المحفوظة ({accountsList.length})
+            الحسابات المحفوظة ({savedAccounts.length})
           </span>
           <span className="text-[10px] font-bold text-slate-400">
             ميزة التبديل السريع
           </span>
         </div>
 
-        {accountsList.length === 0 ? (
+        {savedAccounts.length === 0 ? (
           <div className="p-4 text-center text-xs font-medium text-slate-400 bg-slate-50 dark:bg-slate-800/40 rounded-2xl border border-dashed border-slate-200 dark:border-slate-700">
             لا توجد حسابات أخرى محفوظة على هذا الجهاز. اختر "تذكرني" عند تسجيل الدخول لحفظ الحسابات هنا.
           </div>
         ) : (
           <div className="flex flex-col gap-2">
-            {accountsList.map((acc) => {
+            {savedAccounts.map((acc) => {
               const isActive = String(acc.id) === String(currentAccount?.id);
               return (
                 <div
@@ -161,7 +170,7 @@ export default function AccountMenuDropdown({ isOpen, onClose, onOpenAvatarViewe
                         )}
                       </div>
                       <div className="text-xs text-slate-500 dark:text-slate-400 font-medium truncate">
-                        {acc.role} {acc.code ? `• #${acc.code}` : ''}
+                        {formatRole(acc.role)} {acc.code ? `• #${acc.code}` : ''}
                       </div>
                     </div>
                   </div>
@@ -176,7 +185,7 @@ export default function AccountMenuDropdown({ isOpen, onClose, onOpenAvatarViewe
                           removeSavedAccount(acc.id);
                         }
                       }}
-                      className="p-2 text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-xl transition-all shrink-0 mr-2"
+                      className="p-2 text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-955/40 rounded-xl transition-all shrink-0 mr-2"
                       title="إزالة الحساب من الجهاز"
                     >
                       <Trash2 size={16} />
@@ -206,7 +215,7 @@ export default function AccountMenuDropdown({ isOpen, onClose, onOpenAvatarViewe
         {/* Logout button */}
         <button
           onClick={handleLogoutCurrent}
-          className="w-full py-2 px-4 text-rose-500 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 font-bold text-xs rounded-xl flex items-center justify-center gap-2 transition-colors mt-1"
+          className="w-full py-2 px-4 text-rose-500 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-955/35 font-bold text-xs rounded-xl flex items-center justify-center gap-2 transition-colors mt-1"
         >
           <LogOut size={16} />
           <span>تسجيل الخروج من الحساب الحالي</span>

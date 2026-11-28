@@ -3,13 +3,14 @@ import { App as CapApp } from '@capacitor/app';
 import { StatusBar, Style } from '@capacitor/status-bar';
 import { SplashScreen } from '@capacitor/splash-screen';
 import { Capacitor } from '@capacitor/core';
+import { useNavigate, useLocation } from 'react-router-dom';
 
 export default function MobileNativeBridge() {
-  useEffect(() => {
-    if (!Capacitor.isNativePlatform()) return undefined;
+  const navigate = useNavigate();
+  const location = useLocation();
 
-    let disposed = false;
-    let nativeBackHandle = null;
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
 
     // 1. Hide Splash Screen smoothly on launch
     SplashScreen.hide().catch(() => {});
@@ -32,24 +33,11 @@ export default function MobileNativeBridge() {
     updateStatusBar();
 
     // 3. Android Hardware Back Button listener
-    CapApp.addListener('backButton', ({ canGoBack }) => {
-      const path = window.location.pathname.replace(/\/$/, '') || '/';
-      const searchParams = new URLSearchParams(window.location.search);
-      const activeTab = searchParams.get('tab');
-      const hasSubTab = Boolean(activeTab && activeTab !== 'master_console');
-      const isRootOrAuth = [
-        '/',
-        '/login',
-        '/admin/login',
-        '/parent/login',
-        '/student/dashboard',
-        '/parent/dashboard',
-        '/admin',
-        '/servant',
-        '/servant/profile'
-      ].includes(path);
+    const backButtonHandler = CapApp.addListener('backButton', ({ canGoBack }) => {
+      const path = window.location.pathname;
+      const isRootOrAuth = ['/', '/login', '/admin/login', '/student/dashboard', '/admin', '/servant'].includes(path);
 
-      if (isRootOrAuth && !hasSubTab) {
+      if (isRootOrAuth) {
         // Exit app gracefully if already on primary home / dashboard
         CapApp.exitApp();
       } else if (canGoBack || window.history.length > 1) {
@@ -57,13 +45,7 @@ export default function MobileNativeBridge() {
       } else {
         CapApp.exitApp();
       }
-    }).then((handle) => {
-      if (disposed && handle && typeof handle.remove === 'function') {
-        handle.remove().catch(() => {});
-      } else {
-        nativeBackHandle = handle;
-      }
-    }).catch(() => {});
+    });
 
     // Observer for dark mode changes to sync Status Bar
     const observer = new MutationObserver(() => {
@@ -72,13 +54,10 @@ export default function MobileNativeBridge() {
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
 
     return () => {
-      disposed = true;
-      if (nativeBackHandle && typeof nativeBackHandle.remove === 'function') {
-        nativeBackHandle.remove().catch(() => {});
-      }
+      backButtonHandler.then(h => h.remove()).catch(() => {});
       observer.disconnect();
     };
-  }, []);
+  }, [location, navigate]);
 
   return null;
 }

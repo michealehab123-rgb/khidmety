@@ -1,5 +1,5 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
-import { BrowserRouter, Routes, Route, Navigate, useNavigate, useLocation } from 'react-router-dom';
+import { lazy, Suspense, useEffect, useRef } from 'react';
+import { BrowserRouter, Routes, Route, Navigate, useNavigate } from 'react-router-dom';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { queryClient } from './lib/queryClient';
 import { AppUpdateProvider } from './context/AppUpdateContext';
@@ -10,8 +10,8 @@ import Navbar from './components/Navbar';
 import OfflineBanner from './components/OfflineBanner';
 import MobileNativeBridge from './components/MobileNativeBridge';
 import ErrorBoundary from './components/ErrorBoundary';
-import { initOfflineQueueListener } from './services/offlineQueue';
 import ServantActivityGuardModal from './components/modals/ServantActivityGuardModal';
+import { initOfflineQueueListener } from './services/offlineQueue';
 
 // ── دالة ذكية لتحميل الصفحات الكسولة مع إعادة المحاولة التلقائية والتحديث عند انقطاع الاتصال أو تحديث السيرفر ──
 function lazyWithRetry(componentImport) {
@@ -77,7 +77,7 @@ const Events        = lazyWithRetry(() => import('./pages/Events'));
 
 // ── استيرادات الفايربيز الخاصة بالإشعارات ────────────────────────────────────────
 import { isSupported as isMessagingSupported, getMessaging, getToken } from 'firebase/messaging';
-import { db, doc, updateDoc, deleteField, getDoc } from './firebase';
+import { db, doc, updateDoc, arrayUnion, arrayRemove, deleteField, setDoc, getDoc } from './firebase';
 
 // ── Loading Spinner أثناء تحميل الصفحة الكسولة ───────────────────────────────
 function PageLoader() {
@@ -98,8 +98,7 @@ function RootRedirect() {
     if (loading || servant === undefined) return;
 
     const isRemembered = localStorage.getItem('rememberMe') === 'true' || localStorage.getItem('remember_me') === 'true';
-    const hasActiveSession = isRemembered || sessionStorage.getItem('tempSessionActive') === 'true';
-    if (hasActiveSession) {
+    if (isRemembered) {
       if (isGeneralAdmin) {
         navigate('/admin', { replace: true });
         return;
@@ -130,25 +129,17 @@ function RootRedirect() {
 function NotificationTracker() {
   const { 
     loading, 
-    user,
+    user, 
     servant, 
     student, 
     isGeneralAdmin, 
     isStageServant, 
     isClassServant, 
     isServant, 
-    isStudent,
-    isParent
+    isStudent 
   } = useAuth();
 
   const lastRegisteredUserId = useRef(null);
-  const [onlineTick, setOnlineTick] = useState(0);
-
-  useEffect(() => {
-    const handleOnline = () => setOnlineTick((t) => t + 1);
-    window.addEventListener('online', handleOnline);
-    return () => window.removeEventListener('online', handleOnline);
-  }, []);
 
   useEffect(() => {
     const pending = localStorage.getItem('pendingTokenRemoval');
@@ -185,53 +176,86 @@ function NotificationTracker() {
       console.log('[FCM Tracker] Device is offline, skipping notification registration.');
       return;
     }
-
-    if (loading || servant === undefined || isParent) {
+    console.log('[FCM Tracker] Triggered. Loading:', loading, 'User:', user?.uid, 'Servant:', servant?.id, 'Student:', student?.id);
+    
+    if (loading || servant === undefined) {
+      console.log('[FCM Tracker] Auth state is loading or servant is undefined, skipping...');
       return;
     }
 
-    let collectionName = '';
-    let currentUserId = null;
+    // فحص شامل وذكي جداً للامساك بالـ ID تحت أي مسمى جوة الـ Context
+    const currentUserId = 
+      user?.uid || 
+      user?.id || 
+      servant?.id || 
+      servant?.uid || 
+      student?.id ||
+      student?.uid;
 
-    if (isStudent && student?.id) {
-      collectionName = 'students';
-      currentUserId = student.id;
-    } else if ((isGeneralAdmin || isStageServant || isClassServant || isServant) && (servant?.id || user?.uid)) {
-      collectionName = 'servants';
-      currentUserId = servant?.id || user?.uid;
-    }
+    console.log('[FCM Tracker] Resolved currentUserId:', currentUserId);
 
-    if (!currentUserId || !collectionName) {
+    if (!currentUserId) {
+      console.log('[FCM Tracker] No active user ID found, resetting flag and skipping...');
       lastRegisteredUserId.current = null;
       return;
     }
 
     // تحقق من خيار "تذكرني" - لا نسجل توكن الإشعارات إلا إذا تم تفعيل تذكرني
-    const isRemembered = localStorage.getItem('rememberMe') === 'true' || localStorage.getItem('remember_me') === 'true';
+    const isRemembered = localStorage.getItem('rememberMe') === 'true';
     if (!isRemembered) {
       console.log('[FCM Tracker] rememberMe is false/null. Skipping token registration.');
       return;
     }
 
     if (lastRegisteredUserId.current === currentUserId) {
+      console.log('[FCM Tracker] Token already registered for this user ID, skipping...');
       return;
     }
 
-    isMessagingSupported().then((supported) => {
-      if (!supported) {
-        console.log('[FCM Tracker] Messaging not supported in this browser context.');
-        return;
+    // تحديد الجدول بناءً على الصلاحيات أو الإيميل/الكود المتاح
+    let collectionName = '';
+    if (currentUserId === 'SWyYts3l9Tc79IyzCOIFud8aOXn1') {
+      collectionName = 'users';
+    } else if (isGeneralAdmin || isStageServant || isClassServant || isServant) {
+      collectionName = 'servants';
+    } else if (isStudent) {
+      collectionName = 'students';
+    } else {
+      // Fallback هندسي ذكي جداً: لو المتغيرات مجتش، نفتش في بيانات الحساب نفسه
+      const targetUser = user || servant || student;
+      if (targetUser?.email && targetUser.email.includes('church.com')) {
+        collectionName = 'servants';
+      } else if (targetUser?.code) {
+        collectionName = 'students';
       }
-      try {
-        const messaging = getMessaging();
-        console.log('[FCM Tracker] Requesting notification permission...');
+    }
 
+    console.log('[FCM Tracker] Resolved collectionName:', collectionName);
+
+    if (collectionName && currentUserId) {
+      lastRegisteredUserId.current = currentUserId;
+      isMessagingSupported().then((supported) => {
+        if (!supported) {
+          console.log('[FCM Tracker] Messaging not supported in this browser context.');
+          return;
+        }
+        try {
+          const messaging = getMessaging();
+          console.log('[FCM Tracker] Requesting notification permission...');
+        
         Notification.requestPermission().then((permission) => {
           console.log('[FCM Tracker] Notification permission result:', permission);
           if (permission === 'granted') {
+            // ✅ نستخدم الـ SW اللي اتسجل بالفعل في main.jsx (firebase-messaging-sw.js)
+            // مش بنسجله تاني عشان منسببش تعارض
             if ('serviceWorker' in navigator) {
+              console.log('[FCM Tracker] Waiting for existing firebase SW to be ready...');
+              
+              // نستنى الـ SW اللي اتسجل مسبقاً في main.jsx
               navigator.serviceWorker.ready
                 .then((registration) => {
+                  console.log('[FCM Tracker] SW ready. Controller:', registration.active?.scriptURL);
+                  
                   const activeWorker = registration.active || registration.waiting || registration.installing;
                   const swUrl = activeWorker?.scriptURL || '';
                   if (!swUrl.includes('sw.js') && !swUrl.includes('firebase-messaging-sw')) {
@@ -242,38 +266,92 @@ function NotificationTracker() {
                   return registration;
                 })
                 .then((registration) => {
+                  console.log('[FCM Tracker] Requesting FCM Token with VAPID key...');
                   return getToken(messaging, { 
                     vapidKey: 'BDnkjGySbQVnoSQXpcJB5YafONwklqK5edNUoEuyTJqOdYz2PvQby40zDrT5303ukwxwa_sIBDUqLZ43LUE6L-g',
                     serviceWorkerRegistration: registration
                   });
                 })
-                .then((currentToken) => {
+                .then(async (currentToken) => {
                   if (currentToken) {
+                    console.log('[FCM Tracker] Token retrieved successfully:', currentToken.substring(0, 20) + '...');
+
+                    // التحقق من وجود المستند في Firestore قبل استدعاء السيرفر (تجنباً لخطأ 5 NOT_FOUND لحساب الأدمن العام)
+                    let targetCollection = collectionName;
+                    try {
+                      if (targetCollection === 'users' || isGeneralAdmin) {
+                        if (targetCollection !== 'users') {
+                          const docSnap = await getDoc(doc(db, targetCollection, currentUserId));
+                          if (!docSnap.exists()) {
+                            targetCollection = 'users';
+                          }
+                        }
+                        if (targetCollection === 'users') {
+                          await setDoc(doc(db, 'users', currentUserId), {
+                            name: servant?.name || user?.displayName || 'الأمين العام',
+                            email: user?.email || servant?.email || '',
+                            role: 'أمين عام',
+                            isGeneralAdmin: true,
+                            fcmToken: currentToken,
+                            updatedAt: new Date().toISOString()
+                          }, { merge: true });
+                        }
+                      } else {
+                        const docSnap = await getDoc(doc(db, targetCollection, currentUserId));
+                        if (!docSnap.exists()) {
+                          console.warn(`[FCM Tracker] Document ${targetCollection}/${currentUserId} does not exist. Skipping token registration.`);
+                          return;
+                        }
+                      }
+                    } catch (verifyErr) {
+                      console.warn('[FCM Tracker] Error verifying document before token registration:', verifyErr);
+                    }
+
                     const backendUrl = import.meta.env.VITE_BACKEND_URL || 'https://server-ochre-one-17.vercel.app';
                     fetch(`${backendUrl}/api/register-token`, {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({
                         userId: currentUserId,
-                        collectionName,
+                        collectionName: targetCollection,
                         token: currentToken
                       })
                     })
                     .then(res => res.json())
                     .then((data) => {
                       if (data.success) {
-                        console.log(`[FCM ✅] Token registered via server for: ${collectionName}/${currentUserId}`);
+                        console.log(`[FCM ✅] Token registered and cleaned up via Vercel server for: ${targetCollection}/${currentUserId}`);
                         lastRegisteredUserId.current = currentUserId;
                       } else {
                         console.error(`[FCM ❌] Token registration error:`, data.error);
                       }
+
+                      // ── حذف التوكن تلقائياً عند إغلاق التاب لو لم يكن rememberMe مفعلاً ──
+                      const isRemembered = localStorage.getItem('rememberMe') === 'true';
+                      if (!isRemembered) {
+                        const cleanupOnClose = () => {
+                          // Beacon API للإرسال بعد إغلاق الصفحة
+                          // بستخدم منطق اللوجاوت بدلاًمن هنا لأن beforeunload لا يقدر يكمل async operations
+                          console.log('[FCM Cleanup] Tab closing, non-persistent session — removing token...');
+                          // نستخدم localStorage كإشارة للـ NotificationTracker بعد الفتح التالي
+                          localStorage.setItem('pendingTokenRemoval', JSON.stringify({ collectionName: targetCollection, currentUserId, token: currentToken }));
+                        };
+                        window.addEventListener('beforeunload', cleanupOnClose);
+                        // تنظيف الـ listener لو تغير الـ Effect
+                        return () => window.removeEventListener('beforeunload', cleanupOnClose);
+                      }
                     })
-                    .catch((err) => console.error('[FCM ❌] Token registration request failed:', err));
+                    .catch((err) => {
+                      lastRegisteredUserId.current = null;
+                      console.error('[FCM ❌] Firestore write failed:', err);
+                    });
                   } else {
+                    lastRegisteredUserId.current = null;
                     console.warn('[FCM Tracker] getToken() returned null - check VAPID key and SW registration.');
                   }
                 })
                 .catch((err) => {
+                  lastRegisteredUserId.current = null;
                   console.error('[FCM ❌] Token retrieval failed:', err.code, err.message);
                 });
             } else {
@@ -284,15 +362,11 @@ function NotificationTracker() {
       } catch (error) {
         console.error('[FCM Error] Initialization failed:', error);
       }
-    }).catch(() => {});
-  }, [loading, user, servant, student, isGeneralAdmin, isStageServant, isClassServant, isServant, isStudent, isParent, onlineTick]);
+      }).catch(() => {});
+    }
+  }, [loading, user, servant, student, isGeneralAdmin, isStageServant, isClassServant, isServant, isStudent]);
 
   return null;
-}
-
-function MainErrorBoundary({ children }) {
-  const location = useLocation();
-  return <ErrorBoundary resetKey={location.pathname}>{children}</ErrorBoundary>;
 }
 
 function AutoSyncListener() {
@@ -320,7 +394,7 @@ function App() {
               <div className="min-h-screen bg-slate-50 dark:bg-[#0f172a] text-slate-900 dark:text-slate-50 font-sans transition-colors duration-300">
                 <Navbar />
                 <main className="container mx-auto pb-10">
-                  <MainErrorBoundary>
+                  <ErrorBoundary>
                     <Suspense fallback={<PageLoader />}>
                       <Routes>
 
@@ -342,7 +416,6 @@ function App() {
 
                         {/* STUDENT PORTAL */}
                         <Route path="/student/dashboard"   element={<ProtectedRoute><StudentDashboard /></ProtectedRoute>} />
-                        <Route path="/student/virtues"     element={<ProtectedRoute><StudentVirtues /></ProtectedRoute>} />
                         <Route path="/student/events"      element={<ProtectedRoute><Events /></ProtectedRoute>} />
                         <Route path="/student/store"       element={<ProtectedRoute><StudentStore /></ProtectedRoute>} />
                         <Route path="/student/product/:id" element={<ProtectedRoute><StudentProduct /></ProtectedRoute>} />
@@ -389,11 +462,10 @@ function App() {
 
                         {/* Catch-all */}
                         <Route path="/server/*" element={<Navigate to="/admin" replace />} />
-                        <Route path="*" element={<Navigate to="/" replace />} />
 
                       </Routes>
                     </Suspense>
-                  </MainErrorBoundary>
+                  </ErrorBoundary>
                 </main>
               </div>
             </CartProvider>

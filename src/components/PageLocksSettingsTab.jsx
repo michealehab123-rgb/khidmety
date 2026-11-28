@@ -24,9 +24,8 @@ import {
   LayoutGrid,
   Bus
 } from 'lucide-react';
-import { db, doc, setDoc, deleteField, onSnapshot } from '../firebase';
+import { db, doc, getDoc, setDoc, deleteField, onSnapshot } from '../firebase';
 import { useAuth } from '../context/AuthContext';
-import { logAuditEvent, AUDIT_CATEGORIES } from '../services/auditLogger';
 
 // ── التصنيف الكامل والمنظم لصفحات وأقسام التطبيق القابلة للقفل ──
 const PAGE_CATEGORIES = [
@@ -36,7 +35,7 @@ const PAGE_CATEGORIES = [
     desc: 'التحكم الدقيق في أقسام وتبويبات إدارة المخدومين ورصد الدرجات والكارنيهات',
     pages: [
       { 
-        path: 'tab_attendance', 
+        path: '/servant/attendance', 
         name: '1. تسجيل الحضور الأسبوعي والقداس', 
         menuName: 'إدارة المخدومين → تسجيل الحضور 📋',
         targetAudience: 'خدام الفصول وأمناء الخدمة 👨‍🏫',
@@ -97,7 +96,6 @@ const PAGE_CATEGORIES = [
       },
       { 
         path: '/servant/scanner', 
-        aliasPaths: ['/admin/scanner'],
         name: '7. ماسح الـ QR لحضور الطلاب', 
         menuName: 'ماسح الـ QR 📷',
         targetAudience: 'خدام الاستقبال ورصد الأبواب 👨‍🏫',
@@ -125,7 +123,6 @@ const PAGE_CATEGORIES = [
       },
       { 
         path: '/admin/attendance', 
-        aliasPaths: ['/servant/attendance'],
         name: 'كشوف حضور المخدومين (العامة)', 
         menuName: 'كشوف الحضور 📊',
         targetAudience: 'أمناء المراحل والخادم العام 👨‍🏫',
@@ -136,7 +133,6 @@ const PAGE_CATEGORIES = [
       },
       { 
         path: '/servant/visitation', 
-        aliasPaths: ['/admin/visitation'],
         name: 'لوحة الافتقاد والمتابعة', 
         menuName: 'الافتقاد والمتابعة 📞',
         targetAudience: 'خدام الفصول وأمناء الافتقاد 👨‍🏫',
@@ -174,7 +170,6 @@ const PAGE_CATEGORIES = [
       },
       { 
         path: '/servant/orders', 
-        aliasPaths: ['/admin/orders'],
         name: 'طلبات معرض الصفات (التسليم)', 
         menuName: 'طلبات المعرض 📦',
         targetAudience: 'مسؤولي المعرض وأمناء الخدمة 🎁',
@@ -182,17 +177,6 @@ const PAGE_CATEGORIES = [
         icon: ShoppingBag, 
         desc: 'لوحة مراجعة طلبات استبدال النقاط المقدمة من الطلاب وتسليم الجوائز وخصم النقاط.',
         lockImpact: 'يمنع تسليم الهدايا أو مراجعة الطلبات أثناء فترة الجرد.'
-      },
-      { 
-        path: '/servant/gifts', 
-        aliasPaths: ['/admin/gifts'],
-        name: 'جوائز المواظبة وأعياد الميلاد', 
-        menuName: 'الجوائز والهدايا 🎂',
-        targetAudience: 'خدام الفصول وأمناء المراحل 🎁',
-        location: 'القائمة الجانبية ☰ → الجوائز والهدايا',
-        icon: Sparkles, 
-        desc: 'رصد وتسليم هدايا المواظبة المتتالية (الاستريك) وأعياد الميلاد للمخدومين.',
-        lockImpact: 'يوقف تسليم جوائز المواظبة وأعياد الميلاد مؤقتاً.'
       },
     ]
   },
@@ -213,25 +197,13 @@ const PAGE_CATEGORIES = [
       },
       { 
         path: '/events', 
-        aliasPaths: ['/student/events', '/parent/events', '/servant/events', '/admin/events'],
         name: 'الفعاليات والرحلات', 
         menuName: 'الفعاليات والرحلات 🚌',
         targetAudience: 'الخدام والمخدومين وأولياء الأمور 🎒',
         location: 'القائمة الجانبية ☰ → الفعاليات والرحلات',
         icon: Bus, 
         desc: 'إدارة الرحلات والفعاليات وتسجيل وحجز المشتركين والمتابعة الحية للباصات.',
-        lockImpact: 'يحجب صفحة الفعاليات والرحلات مؤقتاً لجميع البوابات.'
-      },
-      { 
-        path: '/servant/ai', 
-        aliasPaths: ['/admin/ai'],
-        name: 'المساعد الذكي وبوت الواتساب (AI)', 
-        menuName: 'المساعد الذكي 🤖',
-        targetAudience: 'الأمناء والخدام المصرح لهم 🤖',
-        location: 'القائمة الجانبية ☰ → المساعد الذكي',
-        icon: Sparkles, 
-        desc: 'لوحة إدارة قاعدة المعرفة والردود التلقائية لبوت الخدمة.',
-        lockImpact: 'يحجب لوحة تحكم المساعد الذكي وبوت الواتساب مؤقتاً.'
+        lockImpact: 'يحجب صفحة الفعاليات والرحلات مؤقتاً.'
       },
       { 
         path: 'tab_notifications', 
@@ -272,7 +244,6 @@ const PAGE_CATEGORIES = [
       },
       { 
         path: '/student/store', 
-        aliasPaths: ['/student/product'],
         name: 'معرض الهدايا والجوائز (الطلاب)', 
         menuName: 'معرض الهدايا 🎁',
         targetAudience: 'المخدومين والطلاب 👦',
@@ -280,16 +251,6 @@ const PAGE_CATEGORIES = [
         icon: ShoppingBag, 
         desc: 'كتالوج الهدايا والجوائز حيث يتصفح المخدوم المنتجات المتاحة للشراء بنقاطه.',
         lockImpact: 'يمنع المخدومين من تصفح الجوائز أو شراء الهدايا مؤقتاً لحين فتح المعرض.'
-      },
-      { 
-        path: '/student/virtues', 
-        name: 'لوحة الشرف ومعرض الصفات (الطلاب)', 
-        menuName: 'معرض الصفات 🏅',
-        targetAudience: 'المخدومين والطلاب 👦',
-        location: 'لوحة المخدوم ← معرض الصفات',
-        icon: Sparkles, 
-        desc: 'عرض أوسمة وصفات المخدوم المكتسبة ورصيد النقاط.',
-        lockImpact: 'يحجب صفحة معرض الصفات ولوحة الشرف للمخدومين مؤقتاً.'
       },
       { 
         path: '/student/cart', 
@@ -300,16 +261,6 @@ const PAGE_CATEGORIES = [
         icon: ShoppingBag, 
         desc: 'سلة الشراء التي يراجع فيها المخدوم الجوائز التي اختارها ويقوم بتأكيد الطلب.',
         lockImpact: 'يمنع إتمام أو إرسال أي طلبات شراء هدايا جديدة من الطلاب.'
-      },
-      { 
-        path: '/parent/dashboard', 
-        name: 'بوابة ولي الأمر الذكية', 
-        menuName: 'بوابة ولي الأمر 👨‍👩‍👧‍👦',
-        targetAudience: 'أولياء الأمور 👨‍👩‍👧‍👦',
-        location: 'الحساب الرئيسي لولي الأمر',
-        icon: Users, 
-        desc: 'متابعة أولياء الأمور لحضور ونقاط ورحلات الأبناء والتواصل مع الخدام.',
-        lockImpact: 'يحجب بوابة ولي الأمر مؤقتاً لحين انتهاء الصيانة.'
       },
     ]
   }
@@ -328,11 +279,11 @@ const MESSAGE_PRESETS = [
 ];
 
 export default function PageLocksSettingsTab() {
-  const { isGeneralAdmin, servant, user } = useAuth();
+  const { isGeneralAdmin } = useAuth();
 
   // Local Page Locks state (Firestore settings/page_locks)
   const [pageLocks, setPageLocks] = useState({});
-  const [loading, setLoading] = useState(Boolean(isGeneralAdmin));
+  const [loading, setLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState(false);
   const [msg, setMsg] = useState(null);
 
@@ -345,7 +296,6 @@ export default function PageLocksSettingsTab() {
 
   // ── Listen to settings/page_locks in Realtime ──
   useEffect(() => {
-    if (!isGeneralAdmin) return undefined;
     const docRef = doc(db, 'settings', 'page_locks');
     const unsubscribe = onSnapshot(docRef, (docSnap) => {
       if (docSnap.exists()) {
@@ -360,7 +310,7 @@ export default function PageLocksSettingsTab() {
     });
 
     return () => unsubscribe();
-  }, [isGeneralAdmin]);
+  }, []);
 
   // ── Stats Computations ──
   const isMaintenanceActive = Boolean(pageLocks.maintenance_mode?.isLocked);
@@ -373,7 +323,6 @@ export default function PageLocksSettingsTab() {
 
   // ── Open Lock Modal ──
   const handleOpenLockModal = (page, isMaintenance = false) => {
-    if (!isGeneralAdmin) return;
     if (isMaintenance) {
       setActiveModalPage({ path: '__MAINTENANCE__', name: 'وضع الصيانة الشامل للمنصة 🚨', isMaintenance: true });
       setCustomMessage(pageLocks.maintenance_mode?.message || MESSAGE_PRESETS[0].text);
@@ -387,72 +336,34 @@ export default function PageLocksSettingsTab() {
 
   // ── Confirm Lock Save ──
   const handleSaveLock = async () => {
-    if (!isGeneralAdmin || !activeModalPage || actionLoading) return;
+    if (!activeModalPage || actionLoading) return;
     setActionLoading(true);
     setMsg(null);
 
-    const performerMeta = {
-      performerName: servant?.name || user?.email || 'الأمين العام',
-      performerId: servant?.id || user?.uid || 'admin',
-      performerRole: 'أمين عام'
-    };
-
     try {
-      const nowIso = new Date().toISOString();
       if (activeModalPage.isMaintenance) {
-        const msgText = customMessage.trim() || 'المنصة في وضع الصيانة والتحديث المؤقت.';
         // Toggle Global Maintenance Mode
         await setDoc(doc(db, 'settings', 'page_locks'), {
           maintenance_mode: {
             isLocked: true,
-            message: msgText,
-            updatedAt: nowIso,
+            message: customMessage.trim() || 'المنصة في وضع الصيانة والتحديث المؤقت.',
+            updatedAt: new Date().toISOString(),
           }
         }, { merge: true });
 
-        logAuditEvent({
-          action: 'تفعيل وضع الصيانة الشامل للمنصة',
-          category: AUDIT_CATEGORIES.SETTINGS,
-          details: `الرسالة: ${msgText}`,
-          ...performerMeta
-        });
-
         setMsg({ type: 'success', text: 'تم تفعيل وضع الصيانة الشامل بنجاح! جميع صفحات التطبيق محجوبة للخدام والمخدومين. 🚨' });
       } else {
-        // Single Page Lock (including all portal alias routes)
+        // Single Page Lock
         const key = activeModalPage.path.replace(/\//g, '_');
-        const msgText = customMessage.trim() || 'الصفحة مغلقة مؤقتاً للتحديث.';
-        const updates = {
+        await setDoc(doc(db, 'settings', 'page_locks'), {
           [key]: {
             isLocked: true,
             path: activeModalPage.path,
             pageName: activeModalPage.name,
-            message: msgText,
-            updatedAt: nowIso,
+            message: customMessage.trim() || 'الصفحة مغلقة مؤقتاً للتحديث.',
+            updatedAt: new Date().toISOString(),
           }
-        };
-
-        (activeModalPage.aliasPaths || []).forEach(aliasPath => {
-          updates[aliasPath.replace(/\//g, '_')] = {
-            isLocked: true,
-            isAlias: true,
-            parentPath: activeModalPage.path,
-            path: aliasPath,
-            pageName: activeModalPage.name,
-            message: msgText,
-            updatedAt: nowIso,
-          };
-        });
-
-        await setDoc(doc(db, 'settings', 'page_locks'), updates, { merge: true });
-
-        logAuditEvent({
-          action: `قفل صفحة/قسم: ${activeModalPage.name}`,
-          category: AUDIT_CATEGORIES.SETTINGS,
-          details: `المسار: ${activeModalPage.path} | الرسالة: ${msgText}`,
-          targetName: activeModalPage.name,
-          ...performerMeta
-        });
+        }, { merge: true });
 
         setMsg({ type: 'success', text: `تم قفل صفحة "${activeModalPage.name}" بنجاح وتحديث شاشة الحجب. 🔒` });
       }
@@ -468,48 +379,21 @@ export default function PageLocksSettingsTab() {
 
   // ── Unlock / Open Page ──
   const handleUnlock = async (path, isMaintenance = false, pageName = '') => {
-    if (!isGeneralAdmin || actionLoading) return;
+    if (actionLoading) return;
     setActionLoading(true);
     setMsg(null);
-
-    const performerMeta = {
-      performerName: servant?.name || user?.email || 'الأمين العام',
-      performerId: servant?.id || user?.uid || 'admin',
-      performerRole: 'أمين عام'
-    };
 
     try {
       if (isMaintenance) {
         await setDoc(doc(db, 'settings', 'page_locks'), {
           maintenance_mode: deleteField()
         }, { merge: true });
-
-        logAuditEvent({
-          action: 'إيقاف وضع الصيانة الشامل للمنصة',
-          category: AUDIT_CATEGORIES.SETTINGS,
-          details: 'إعادة فتح التطبيق بالكامل للخدام والمخدومين',
-          ...performerMeta
-        });
-
         setMsg({ type: 'success', text: 'تم إيقاف وضع الصيانة الشامل! التطبيق متاح الآن بشكل طبيعي. 🔓✨' });
       } else {
         const key = path.replace(/\//g, '_');
-        const pageDef = ALL_LOCKABLE_PAGES.find(p => p.path === path);
-        const updates = { [key]: deleteField() };
-        (pageDef?.aliasPaths || []).forEach(aliasPath => {
-          updates[aliasPath.replace(/\//g, '_')] = deleteField();
-        });
-
-        await setDoc(doc(db, 'settings', 'page_locks'), updates, { merge: true });
-
-        logAuditEvent({
-          action: `فتح صفحة/قسم: ${pageName || path}`,
-          category: AUDIT_CATEGORIES.SETTINGS,
-          details: `تم إلغاء الحجب عن المسار: ${path}`,
-          targetName: pageName || path,
-          ...performerMeta
-        });
-
+        await setDoc(doc(db, 'settings', 'page_locks'), {
+          [key]: deleteField()
+        }, { merge: true });
         setMsg({ type: 'success', text: `تم فتح صفحة "${pageName || path}" وإلغاء الحجب بنجاح! 🔓✨` });
       }
     } catch (err) {
@@ -562,8 +446,6 @@ export default function PageLocksSettingsTab() {
       })
     ];
   }, [totalPagesCount, pageLocks]);
-
-  if (!isGeneralAdmin) return null;
 
   if (loading) {
     return (
@@ -1091,7 +973,7 @@ export default function PageLocksSettingsTab() {
               <h4 className="text-base font-black text-slate-900 dark:text-white">
                 عذراً، صفحة "{previewLockInfo.name}" غير متاحة مؤقتاً
               </h4>
-              <div className="p-3.5 bg-slate-50 dark:bg-[#0f172a] rounded-2xl border border-slate-200 dark:border-slate-800">
+              <div className="p-3.5 bg-slate-50 dark:bg-[#0f172a] rounded-2xl border border-slate-150 dark:border-slate-800">
                 <p className="text-slate-600 dark:text-slate-300 font-bold leading-relaxed text-xs">
                   {previewLockInfo.message}
                 </p>

@@ -7,9 +7,10 @@
  * • دعم الزر اليدوي للتحديث وتنبيهات الحالة
  */
 
-import { doc, updateDoc, getDoc, collection, runTransaction, db } from '../firebase';
+import { doc, updateDoc, getDoc, setDoc, writeBatch, collection, db, runTransaction, deleteField, query, where, getDocs, arrayUnion, increment } from '../firebase';
 import { Network } from '@capacitor/network';
 import { queryClient } from '../lib/queryClient';
+import { calculateStreak, evaluateStreakAndGiftsOnAttendance } from '../utils/dashboardHelpers';
 
 const DB_NAME = 'SundaySchoolOfflineQueueDB';
 const DB_VERSION = 3;
@@ -19,66 +20,44 @@ const STORE_IMAGES = 'pending_image_uploads';
 const STORE_VISITATIONS = 'pending_visitations';
 const STORE_ATTENDANCE = 'pending_attendance';
 
-const IMGBB_API_KEY = import.meta.env.VITE_IMGBB_API_KEY || '';
-
-let dbPromise = null;
+const IMGBB_API_KEY = '5b981ef8e6073a4244e0fd1a51cf5876';
 
 function openDB() {
-    if (dbPromise) return dbPromise;
-
-    dbPromise = new Promise((resolve, reject) => {
+    return new Promise((resolve, reject) => {
         if (typeof indexedDB === 'undefined') {
-            dbPromise = null;
             reject(new Error('IndexedDB is not supported'));
             return;
         }
         const request = indexedDB.open(DB_NAME, DB_VERSION);
         request.onupgradeneeded = (e) => {
-            const database = e.target.result;
-            if (!database.objectStoreNames.contains(STORE_IMAGES)) {
-                database.createObjectStore(STORE_IMAGES, { keyPath: 'id' });
+            const db = e.target.result;
+            if (!db.objectStoreNames.contains(STORE_IMAGES)) {
+                db.createObjectStore(STORE_IMAGES, { keyPath: 'id' });
             }
-            if (!database.objectStoreNames.contains(STORE_VISITATIONS)) {
-                database.createObjectStore(STORE_VISITATIONS, { keyPath: 'id' });
+            if (!db.objectStoreNames.contains(STORE_VISITATIONS)) {
+                db.createObjectStore(STORE_VISITATIONS, { keyPath: 'id' });
             }
-            if (!database.objectStoreNames.contains(STORE_ATTENDANCE)) {
-                database.createObjectStore(STORE_ATTENDANCE, { keyPath: 'id' });
+            if (!db.objectStoreNames.contains(STORE_ATTENDANCE)) {
+                db.createObjectStore(STORE_ATTENDANCE, { keyPath: 'id' });
             }
         };
-        request.onsuccess = (e) => {
-            const database = e.target.result;
-            database.onclose = () => {
-                dbPromise = null;
-            };
-            database.onversionchange = () => {
-                database.close();
-                dbPromise = null;
-            };
-            resolve(database);
-        };
-        request.onerror = (e) => {
-            dbPromise = null;
-            reject(e.target.error);
-        };
+        request.onsuccess = (e) => resolve(e.target.result);
+        request.onerror = (e) => reject(e.target.error);
     });
-
-    return dbPromise;
 }
 
 // ── Queue Subscription / Event Listener Mechanism ──────────────────────────
 const queueListeners = new Set();
 let isProcessing = false;
 let pendingRetry = false;
-let activeListenerSubscribers = 0;
-let sharedListenerCleanup = null;
 
 export async function getTotalPendingCount() {
     try {
-        const database = await openDB();
+        const db = await openDB();
         const counts = await Promise.all([
-            getStoreCount(database, STORE_IMAGES),
-            getStoreCount(database, STORE_VISITATIONS),
-            getStoreCount(database, STORE_ATTENDANCE)
+            getStoreCount(db, STORE_IMAGES),
+            getStoreCount(db, STORE_VISITATIONS),
+            getStoreCount(db, STORE_ATTENDANCE)
         ]);
         return counts.reduce((a, b) => a + b, 0);
     } catch {
@@ -86,10 +65,10 @@ export async function getTotalPendingCount() {
     }
 }
 
-function getStoreCount(database, storeName) {
+function getStoreCount(db, storeName) {
     return new Promise((resolve) => {
         try {
-            const tx = database.transaction(storeName, 'readonly');
+            const tx = db.transaction(storeName, 'readonly');
             const store = tx.objectStore(storeName);
             const req = store.count();
             req.onsuccess = () => resolve(req.result || 0);
@@ -197,7 +176,7 @@ export function dataURLtoBlob(dataurl) {
 
 export async function addPendingImageTask({ productId, file, tempUrlIndex }) {
     try {
-        const database = await openDB();
+        const db = await openDB();
         const dataUrl = await fileToDataURL(file);
         const task = {
             id: `img_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
@@ -210,7 +189,7 @@ export async function addPendingImageTask({ productId, file, tempUrlIndex }) {
         };
 
         await new Promise((resolve, reject) => {
-            const tx = database.transaction(STORE_IMAGES, 'readwrite');
+            const tx = db.transaction(STORE_IMAGES, 'readwrite');
             const store = tx.objectStore(STORE_IMAGES);
             const req = store.put(task);
             req.onsuccess = () => resolve(task);
@@ -229,7 +208,7 @@ export async function addPendingImageTask({ productId, file, tempUrlIndex }) {
 
 export async function addPendingVisitationTask({ studentId, updates, type = 'visitation' }) {
     try {
-        const database = await openDB();
+        const db = await openDB();
         const task = {
             id: `vis_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
             studentId,
@@ -239,7 +218,7 @@ export async function addPendingVisitationTask({ studentId, updates, type = 'vis
         };
 
         await new Promise((resolve, reject) => {
-            const tx = database.transaction(STORE_VISITATIONS, 'readwrite');
+            const tx = db.transaction(STORE_VISITATIONS, 'readwrite');
             const store = tx.objectStore(STORE_VISITATIONS);
             const req = store.put(task);
             req.onsuccess = () => resolve(task);
@@ -254,25 +233,91 @@ export async function addPendingVisitationTask({ studentId, updates, type = 'vis
     }
 }
 
-// ── 3. Attendance & Points Tasks Operations ──────────────────────────────────
-
-export async function addPendingAttendanceTask({ studentId, dateStr, points = 0, attendedLiturgy = false, servantName = '', details = {} }) {
+/**
+ * cancelOrUndoVisitationTask
+ * ──────────────────────────────────────────────────────────────────────────
+ * Called when the user undoes a visitation while offline.
+ *
+ * Strategy:
+ *  1. Look for a pending "add" task in our custom queue for this student+field.
+ *     → If found: delete it from the queue (net result = nothing ever happened on server).
+ *  2. If NOT found (record already synced to server):
+ *     → Add a special "undo" task with __deleteField marker.
+ *     → processOfflineQueue will convert it to deleteField() when syncing.
+ *
+ * This prevents the race condition where:
+ *   - Custom queue re-adds the visitation AFTER Firebase's own offline cache deleted it.
+ */
+export async function cancelOrUndoVisitationTask({ studentId, fieldKey }) {
     try {
-        const database = await openDB();
-        const task = {
-            id: `att_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
+        const dbInstance = await openDB();
+        const tasks = await getAllFromStore(dbInstance, STORE_VISITATIONS);
+
+        // Look for a pending task that writes to the same field
+        for (const task of tasks) {
+            if (task.studentId !== studentId) continue;
+            const touchesSameField = Object.keys(task.updates || {}).some(k => k === fieldKey);
+            if (touchesSameField) {
+                // Cancel the pending add — net result: server stays unchanged ✅
+                await deleteFromStore(dbInstance, STORE_VISITATIONS, task.id);
+                console.log(`[OfflineQueue] Cancelled pending visitation for ${studentId} (field: ${fieldKey})`);
+                notifyQueueListeners();
+                return;
+            }
+        }
+
+        // No pending task found → record already synced → queue a delete task
+        const undoTask = {
+            id: `vis_undo_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
             studentId,
-            dateStr,
-            points,
-            attendedLiturgy,
-            servantName,
-            details,
+            updates: { [fieldKey]: { __deleteField: true } }, // sentinel for deleteField()
+            type: 'undo_visitation',
             createdAt: new Date().toISOString()
         };
 
         await new Promise((resolve, reject) => {
-            const tx = database.transaction(STORE_ATTENDANCE, 'readwrite');
+            const tx = dbInstance.transaction(STORE_VISITATIONS, 'readwrite');
+            const store = tx.objectStore(STORE_VISITATIONS);
+            const req = store.put(undoTask);
+            req.onsuccess = () => resolve();
+            req.onerror = (e) => reject(e.target.error);
+        });
+
+        console.log(`[OfflineQueue] Queued undo-visitation for ${studentId} (field: ${fieldKey})`);
+        notifyQueueListeners();
+    } catch (err) {
+        console.error('Error in cancelOrUndoVisitationTask:', err);
+    }
+}
+
+// ── 3. Attendance & Points Tasks Operations ──────────────────────────────────
+
+export async function addPendingAttendanceTask({ studentId, dateStr, points = 0, attendedLiturgy = false, servantName = '', details = {} }) {
+    try {
+        const db = await openDB();
+        const taskId = `att_${studentId}_${dateStr}`;
+        const existingTasks = await getAllFromStore(db, STORE_ATTENDANCE);
+        const existingTask = existingTasks.find(t => t.id === taskId || (t.studentId === studentId && t.dateStr === dateStr));
+
+        const task = {
+            id: taskId,
+            studentId,
+            dateStr,
+            points: existingTask ? Math.max(existingTask.points || 0, points) : points,
+            attendedLiturgy: attendedLiturgy || (existingTask?.attendedLiturgy ?? false),
+            servantName: servantName || existingTask?.servantName || '',
+            details: { ...(existingTask?.details || {}), ...details },
+            createdAt: existingTask?.createdAt || new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+        };
+
+        await new Promise((resolve, reject) => {
+            const tx = db.transaction(STORE_ATTENDANCE, 'readwrite');
             const store = tx.objectStore(STORE_ATTENDANCE);
+            // Delete old random ID task if it had a different key
+            if (existingTask && existingTask.id !== taskId) {
+                store.delete(existingTask.id);
+            }
             const req = store.put(task);
             req.onsuccess = () => resolve(task);
             req.onerror = (e) => reject(e.target.error);
@@ -288,9 +333,9 @@ export async function addPendingAttendanceTask({ studentId, dateStr, points = 0,
 
 // ── Helper Generic Get/Delete ───────────────────────────────────────────────
 
-function getAllFromStore(database, storeName) {
+function getAllFromStore(db, storeName) {
     return new Promise((resolve, reject) => {
-        const tx = database.transaction(storeName, 'readonly');
+        const tx = db.transaction(storeName, 'readonly');
         const store = tx.objectStore(storeName);
         const req = store.getAll();
         req.onsuccess = () => resolve(req.result || []);
@@ -298,14 +343,34 @@ function getAllFromStore(database, storeName) {
     });
 }
 
-function deleteFromStore(database, storeName, id) {
+function deleteFromStore(db, storeName, id) {
     return new Promise((resolve, reject) => {
-        const tx = database.transaction(storeName, 'readwrite');
+        const tx = db.transaction(storeName, 'readwrite');
         const store = tx.objectStore(storeName);
         const req = store.delete(id);
         req.onsuccess = () => resolve();
         req.onerror = (e) => reject(e.target.error);
     });
+}
+
+/**
+ * Robust timestamp extraction helper
+ * Handles Firestore Timestamps (.toDate()/.toMillis()), plain {seconds, nanoseconds}, Dates, ISO strings, and numbers
+ */
+export function getTimestampMs(val) {
+    if (!val) return 0;
+    if (typeof val.toMillis === 'function') return val.toMillis();
+    if (typeof val.toDate === 'function') return val.toDate().getTime();
+    if (typeof val.seconds === 'number') return val.seconds * 1000 + (val.nanoseconds ? Math.floor(val.nanoseconds / 1000000) : 0);
+    if (val._seconds !== undefined) return val._seconds * 1000;
+    if (val instanceof Date) return val.getTime();
+    if (typeof val === 'number') return val;
+    if (typeof val === 'string') {
+        const parsed = new Date(val).getTime();
+        return isNaN(parsed) ? 0 : parsed;
+    }
+    const parsed = new Date(val).getTime();
+    return isNaN(parsed) ? 0 : parsed;
 }
 
 // ── Process All Queues (Universal Processor) ────────────────────────────────
@@ -318,14 +383,9 @@ export async function processOfflineQueue() {
         return;
     }
 
-    const pendingBefore = await getTotalPendingCount();
-    if (pendingBefore === 0) return;
-
     isProcessing = true;
     pendingRetry = false;
     notifyQueueListeners();
-
-    let syncedStudents = false;
 
     try {
         const dbInstance = await openDB();
@@ -337,88 +397,285 @@ export async function processOfflineQueue() {
             for (const task of visitationTasks) {
                 try {
                     const stRef = doc(db, 'students', task.studentId);
-                    await updateDoc(stRef, task.updates);
-                    await deleteFromStore(dbInstance, STORE_VISITATIONS, task.id);
-                    syncedStudents = true;
-                    console.log(`✅ [AutoSync] Visitation synced for student: ${task.studentId}`);
-                } catch (taskErr) {
-                    if (taskErr?.code === 'not-found' || String(taskErr?.message || '').includes('No document to update')) {
-                        await deleteFromStore(dbInstance, STORE_VISITATIONS, task.id).catch(() => {});
-                    } else {
-                        console.error(`[AutoSync] Visitation task ${task.id} error:`, taskErr);
+
+                    // Resolve __deleteField markers → actual Firestore deleteField() sentinels
+                    const resolvedUpdates = {};
+                    for (const [key, value] of Object.entries(task.updates || {})) {
+                        if (value && typeof value === 'object' && value.__deleteField === true) {
+                            resolvedUpdates[key] = deleteField();
+                        } else {
+                            resolvedUpdates[key] = value;
+                        }
                     }
+
+                    await updateDoc(stRef, resolvedUpdates);
+                    await deleteFromStore(dbInstance, STORE_VISITATIONS, task.id);
+                    console.log(`✅ [AutoSync] Visitation synced for student: ${task.studentId} (type: ${task.type || 'visitation'})`);
+                } catch (taskErr) {
+                    console.error(`[AutoSync] Visitation task ${task.id} error:`, taskErr);
                 }
             }
         }
 
         // ── B. Process Pending Attendance ───────────────────────────────────
-        const attendanceTasks = await getAllFromStore(dbInstance, STORE_ATTENDANCE);
-        if (attendanceTasks.length > 0) {
-            console.log(`🔄 [AutoSync] Processing ${attendanceTasks.length} pending attendance record(s)...`);
-            for (const task of attendanceTasks) {
-                try {
+        const rawAttendanceTasks = await getAllFromStore(dbInstance, STORE_ATTENDANCE);
+        if (rawAttendanceTasks.length > 0) {
+            console.log(`🔄 [AutoSync] Processing ${rawAttendanceTasks.length} pending attendance record(s)...`);
+
+            // 1. In-memory deduplication & grouping by studentId + dateStr
+            const groupedTasksMap = new Map();
+            for (const task of rawAttendanceTasks) {
+                const groupKey = `${task.studentId}_${task.dateStr}`;
+                if (!groupedTasksMap.has(groupKey)) {
+                    groupedTasksMap.set(groupKey, {
+                        ...task,
+                        allIds: [task.id]
+                    });
+                } else {
+                    const existing = groupedTasksMap.get(groupKey);
+                    existing.allIds.push(task.id);
+                    existing.points = Math.max(existing.points || 0, task.points || 0);
+                    existing.attendedLiturgy = existing.attendedLiturgy || task.attendedLiturgy;
+
+                    const existingTime = getTimestampMs(existing.createdAt);
+                    const taskTime = getTimestampMs(task.createdAt);
+                    if (taskTime > 0 && (existingTime === 0 || taskTime < existingTime)) {
+                        if (task.servantName) existing.servantName = task.servantName;
+                        existing.createdAt = task.createdAt;
+                    } else if (!existing.servantName && task.servantName) {
+                        existing.servantName = task.servantName;
+                    }
+                    existing.details = { ...(existing.details || {}), ...(task.details || {}) };
+                }
+            }
+
+            // ── Helper: sync single attendance task with retry ───────────────
+                const syncSingleAttendanceTask = async (task, retryCount = 0) => {
+                    const MAX_RETRIES = 4;
                     const studentRef = doc(db, 'students', task.studentId);
-                    const result = await runTransaction(db, async (transaction) => {
-                        const studentSnap = await transaction.get(studentRef);
+                    const dailyAttRef = doc(db, 'attendance', `${task.studentId}_${task.dateStr}`);
+                    const defaultHistDocId = `att_points_${task.studentId}_${task.dateStr}`;
+                    const finalServantName = task.servantName || task.details?.servantName || 'الخادم';
+                    const taskTimeMs = getTimestampMs(task.createdAt) || Date.now();
+                    const taskRecordedAt = new Date(taskTimeMs);
+                    const pointsToGrant = Math.max(0, Number(task.points) || 0);
+
+                    try {
+                        // Step 1: Check if already attended (read-only, outside transaction)
+                        const [dailyAttSnap, studentSnap] = await Promise.all([
+                            getDoc(dailyAttRef),
+                            getDoc(studentRef)
+                        ]);
+
                         if (!studentSnap.exists()) {
-                            return { deleted: true };
+                            console.warn(`[AutoSync] Student not found: ${task.studentId}`);
+                            return true; // Consider done (student doesn't exist)
                         }
 
+                        const existingDailyData = dailyAttSnap.exists() ? dailyAttSnap.data() : null;
                         const studentData = studentSnap.data();
-                        const attendance = Array.isArray(studentData.attendance) ? [...studentData.attendance] : [];
-                        const liturgyAttendance = Array.isArray(studentData.liturgyAttendance) ? [...studentData.liturgyAttendance] : [];
+                        const currentAttendanceArr = Array.isArray(studentData.attendance) ? studentData.attendance : [];
+                        const isAlreadyInAttendanceArray = currentAttendanceArr.includes(task.dateStr);
+                        const isAlreadyAttended = isAlreadyInAttendanceArray || dailyAttSnap.exists();
 
-                        const wasAlreadyPresent = attendance.includes(task.dateStr);
-                        if (!wasAlreadyPresent) {
-                            attendance.push(task.dateStr);
+                        // Pre-fetch pointsHistory doc ID
+                        let existingPointsHistoryDocId = existingDailyData?.pointsHistoryId || null;
+                        if (!existingPointsHistoryDocId) {
+                            try {
+                                const q = query(
+                                    collection(db, 'pointsHistory'),
+                                    where('studentId', '==', task.studentId),
+                                    where('attendanceDate', '==', task.dateStr)
+                                );
+                                const qSnap = await getDocs(q);
+                                if (!qSnap.empty) existingPointsHistoryDocId = qSnap.docs[0].id;
+                            } catch (e) {
+                                console.warn('[AutoSync] pointsHistory pre-fetch warning:', e);
+                            }
                         }
-                        if (task.attendedLiturgy && !liturgyAttendance.includes(task.dateStr)) {
-                            liturgyAttendance.push(task.dateStr);
+                        const targetHistDocId = existingPointsHistoryDocId || defaultHistDocId;
+                        const targetHistRef = doc(db, 'pointsHistory', targetHistDocId);
+
+                        // Determine actual points to add (deduplication)
+                        let pointsToAdd = 0;
+                        if (!isAlreadyAttended) {
+                            pointsToAdd = pointsToGrant;
+                        } else if (existingDailyData && (existingDailyData.pointsAdded === 0 || existingDailyData.pointsAdded === undefined) && pointsToGrant > 0) {
+                            pointsToAdd = pointsToGrant;
+                        } else {
+                            console.log(`🛡️ [AutoSync] Duplicate attendance points prevented for ${task.studentId} on ${task.dateStr}.`);
                         }
 
-                        const pointsToAdd = !wasAlreadyPresent ? (Number(task.points) || 0) : 0;
-                        const newPoints = (Number(studentData.points) || 0) + pointsToAdd;
+                        // Determine if earlier record
+                        let isEarlierRecord = false;
+                        if (dailyAttSnap.exists()) {
+                            const existingRecordedTimeMs = getTimestampMs(
+                                existingDailyData.recordedAt || existingDailyData.createdAt ||
+                                existingDailyData.updatedAt || existingDailyData.timestamp
+                            );
+                            if (taskTimeMs > 0 && (existingRecordedTimeMs === 0 || taskTimeMs < existingRecordedTimeMs)) {
+                                isEarlierRecord = true;
+                            }
+                        }
 
-                        transaction.update(studentRef, {
-                            attendance,
-                            liturgyAttendance,
-                            points: newPoints
-                        });
+                        // Liturgy check
+                        const liturgyArr = Array.isArray(studentData.liturgyAttendance) ? studentData.liturgyAttendance : [];
+                        const liturgyUpdated = task.attendedLiturgy && !liturgyArr.includes(task.dateStr);
+
+                        // Step 2: Write atomically using arrayUnion + increment (no transaction conflicts!)
+                        const batch = writeBatch(db);
+
+                        // Student doc: use arrayUnion to safely add to attendance array
+                        const studentUpdates = {};
+                        if (!isAlreadyInAttendanceArray) {
+                            studentUpdates.attendance = arrayUnion(task.dateStr);
+                        }
+                        if (liturgyUpdated) {
+                            studentUpdates.liturgyAttendance = arrayUnion(task.dateStr);
+                        }
+                        if (pointsToAdd > 0) {
+                            studentUpdates.points = increment(pointsToAdd);
+                        }
+                        // Streak/gifts (only if first attendance)
+                        let isConsecutiveGiftActive = !!task.details?.consecutiveGiftEnabled;
+                        if (!isConsecutiveGiftActive) {
+                            try {
+                                const cls = (studentData.assignedClass || studentData.class || task.details?.assignedClass || '').trim();
+                                if (cls) {
+                                    const safeCls = cls.replace(/\//g, '-');
+                                    const cfgSnap = await getDoc(doc(db, 'attendance_config', safeCls));
+                                    if (cfgSnap.exists() && cfgSnap.data()?.consecutiveGiftEnabled) {
+                                        isConsecutiveGiftActive = true;
+                                    } else {
+                                        const rawCfgSnap = await getDoc(doc(db, 'attendance_config', cls));
+                                        if (rawCfgSnap.exists() && rawCfgSnap.data()?.consecutiveGiftEnabled) {
+                                            isConsecutiveGiftActive = true;
+                                        }
+                                    }
+                                }
+                            } catch (e) {
+                                console.warn('[AutoSync] Error verifying attendance_config during sync:', e);
+                            }
+                        }
+
+                        if (!isAlreadyAttended && isConsecutiveGiftActive) {
+                            const { newStreak, newGifts } = evaluateStreakAndGiftsOnAttendance(
+                                studentData,
+                                [...currentAttendanceArr, task.dateStr],
+                                true,
+                                task.dateStr
+                            );
+                            studentUpdates.attendanceStreak = newStreak;
+                            studentUpdates.pendingGifts = newGifts;
+                        }
+                        if (Object.keys(studentUpdates).length > 0) {
+                            batch.update(studentRef, studentUpdates);
+                        }
 
                         // Daily attendance doc
-                        const dailyAttRef = doc(db, 'attendance', `${task.studentId}_${task.dateStr}`);
-                        transaction.set(dailyAttRef, {
-                            studentId: task.studentId,
-                            date: task.dateStr,
-                            status: 'present',
-                            pointsAdded: pointsToAdd,
-                            attendedLiturgy: task.attendedLiturgy || false,
-                            servantName: task.servantName || '',
-                            updatedAt: new Date()
-                        }, { merge: true });
+                        if (!dailyAttSnap.exists()) {
+                            batch.set(dailyAttRef, {
+                                studentId: task.studentId,
+                                date: task.dateStr,
+                                status: 'present',
+                                pointsAdded: pointsToAdd,
+                                attendedLiturgy: task.attendedLiturgy || false,
+                                servantName: finalServantName,
+                                lastUpdatedBy: finalServantName,
+                                stage: task.details?.stage || studentData.schoolGrade || '',
+                                class: task.details?.assignedClass || studentData.assignedClass || '',
+                                recordedAt: taskRecordedAt,
+                                createdAt: taskRecordedAt,
+                                pointsHistoryId: targetHistDocId,
+                                updatedAt: new Date()
+                            }, { merge: true });
+                        } else {
+                            const dailyUpdates = {};
+                            if (liturgyUpdated) dailyUpdates.attendedLiturgy = true;
+                            if (pointsToAdd > 0 && (existingDailyData.pointsAdded === 0 || existingDailyData.pointsAdded === undefined)) {
+                                dailyUpdates.pointsAdded = pointsToAdd;
+                                dailyUpdates.pointsHistoryId = targetHistDocId;
+                            }
+                            if (isEarlierRecord) {
+                                dailyUpdates.servantName = finalServantName;
+                                dailyUpdates.lastUpdatedBy = finalServantName;
+                                dailyUpdates.recordedAt = taskRecordedAt;
+                                if (!existingDailyData?.pointsHistoryId) dailyUpdates.pointsHistoryId = targetHistDocId;
+                            }
+                            if (Object.keys(dailyUpdates).length > 0) {
+                                dailyUpdates.updatedAt = new Date();
+                                batch.set(dailyAttRef, dailyUpdates, { merge: true });
+                            }
+                        }
 
+                        // Points history doc
                         if (pointsToAdd > 0) {
-                            const histRef = doc(collection(db, 'pointsHistory'));
-                            transaction.set(histRef, {
+                            batch.set(targetHistRef, {
                                 studentId: task.studentId,
                                 amount: pointsToAdd,
                                 points: pointsToAdd,
-                                reason: `حضور أوفلاين تم مزامنته (+${pointsToAdd})`,
-                                createdAt: new Date()
-                            });
+                                reason: `حضور أوفلاين تم مزامنته (+${pointsToAdd}) بواسطة (${finalServantName})`,
+                                servantName: finalServantName,
+                                attendanceDate: task.dateStr,
+                                createdAt: taskRecordedAt,
+                                syncedAt: new Date()
+                            }, { merge: true });
+                        } else if (isEarlierRecord) {
+                            const histSnap = await getDoc(targetHistRef);
+                            const prevAmount = histSnap.exists()
+                                ? (histSnap.data().amount || histSnap.data().points || existingDailyData?.pointsAdded || 0)
+                                : (existingDailyData?.pointsAdded || 10);
+                            const resolvedPoints = (typeof task.points === 'number' && task.points > 0) ? task.points : prevAmount;
+                            if (resolvedPoints !== prevAmount) {
+                                batch.update(studentRef, { points: increment(resolvedPoints - prevAmount) });
+                            }
+                            batch.set(targetHistRef, {
+                                studentId: task.studentId,
+                                amount: resolvedPoints,
+                                points: resolvedPoints,
+                                servantName: finalServantName,
+                                reason: `حضور أوفلاين تم مزامنته (+${resolvedPoints}) بواسطة (${finalServantName})`,
+                                attendanceDate: task.dateStr,
+                                createdAt: taskRecordedAt,
+                                updatedAt: new Date()
+                            }, { merge: true });
                         }
 
-                        return { deleted: false };
-                    });
+                        await batch.commit();
+                        return true; // success
+                    } catch (err) {
+                        const isRetryable = err?.code === 'unavailable' ||
+                            err?.code === 'resource-exhausted' ||
+                            err?.code === 'deadline-exceeded' ||
+                            err?.message?.includes('offline') ||
+                            err?.message?.includes('UNAVAILABLE') ||
+                            err?.message?.includes('RESOURCE_EXHAUSTED');
 
-                    await deleteFromStore(dbInstance, STORE_ATTENDANCE, task.id);
-                    if (!result?.deleted) {
-                        syncedStudents = true;
-                        console.log(`✅ [AutoSync] Attendance synced for student: ${task.studentId}`);
+                        if (isRetryable && retryCount < MAX_RETRIES) {
+                            const delayMs = Math.min(1000 * Math.pow(2, retryCount), 15000); // exp backoff: 1s, 2s, 4s, 8s
+                            console.warn(`[AutoSync] Retrying task for ${task.studentId} in ${delayMs}ms (attempt ${retryCount + 1}/${MAX_RETRIES})... Error: ${err.code || err.message}`);
+                            await new Promise(r => setTimeout(r, delayMs));
+                            return syncSingleAttendanceTask(task, retryCount + 1);
+                        }
+
+                        console.error(`[AutoSync] Attendance task FAILED permanently for ${task.studentId}:`, err);
+                        return false; // Keep in IndexedDB for next sync attempt
                     }
-                } catch (taskErr) {
-                    console.error(`[AutoSync] Attendance task ${task.id} error:`, taskErr);
+                };
+
+            for (const task of groupedTasksMap.values()) {
+                const success = await syncSingleAttendanceTask(task);
+                if (success) {
+                    // Remove all resolved task IDs from IndexedDB
+                    for (const taskId of task.allIds) {
+                        await deleteFromStore(dbInstance, STORE_ATTENDANCE, taskId);
+                    }
+                    console.log(`✅ [AutoSync] Attendance synced & resolved for student: ${task.studentId}`);
+                } else {
+                    console.warn(`⚠️ [AutoSync] Task for ${task.studentId} kept in queue for next retry.`);
                 }
+                // Small delay between tasks to avoid Firebase rate limiting
+                await new Promise(r => setTimeout(r, 150));
             }
         }
 
@@ -428,23 +685,6 @@ export async function processOfflineQueue() {
             console.log(`🔄 [AutoSync] Processing ${imageTasks.length} offline image upload task(s)...`);
             for (const task of imageTasks) {
                 try {
-                    if (!task.fileDataUrl || typeof task.fileDataUrl !== 'string' || !task.fileDataUrl.includes(',')) {
-                        await deleteFromStore(dbInstance, STORE_IMAGES, task.id);
-                        continue;
-                    }
-
-                    const productRef = doc(db, 'products', task.productId);
-                    const preSnap = await getDoc(productRef);
-                    if (!preSnap.exists()) {
-                        await deleteFromStore(dbInstance, STORE_IMAGES, task.id);
-                        continue;
-                    }
-
-                    if (!IMGBB_API_KEY) {
-                        console.warn('[AutoSync] Missing VITE_IMGBB_API_KEY; skipping image upload.');
-                        break;
-                    }
-
                     const blob = dataURLtoBlob(task.fileDataUrl);
                     const fd = new FormData();
                     fd.append('image', blob, task.fileName || 'image.jpg');
@@ -462,6 +702,7 @@ export async function processOfflineQueue() {
 
                     if (resData?.data?.url) {
                         const permanentUrl = resData.data.url;
+                        const productRef = doc(db, 'products', task.productId);
                         const freshSnap = await getDoc(productRef);
 
                         if (freshSnap.exists()) {
@@ -504,10 +745,11 @@ export async function processOfflineQueue() {
             }
         }
 
-        // Only invalidate student queries when student records were actually synced
-        if (syncedStudents) {
-            queryClient.invalidateQueries({ queryKey: ['students'] });
-        }
+        // Invalidate queries so UI reflects freshly synced data
+        queryClient.invalidateQueries({ queryKey: ['students'] });
+        queryClient.invalidateQueries({ queryKey: ['servants'] });
+        queryClient.invalidateQueries({ queryKey: ['attendance'] });
+        queryClient.invalidateQueries({ queryKey: ['pointsHistory'] });
     } catch (err) {
         console.error('[AutoSync] processOfflineQueue error:', err);
     } finally {
@@ -525,75 +767,50 @@ export async function processOfflineQueue() {
 export function initOfflineQueueListener() {
     if (typeof window === 'undefined') return () => {};
 
-    activeListenerSubscribers += 1;
+    const triggerSync = () => {
+        console.log('🌐 [AutoSync] Network connection active! Triggering full auto-sync for all tasks...');
+        processOfflineQueue();
+    };
 
-    if (activeListenerSubscribers === 1) {
-        let disposed = false;
-        let capacitorNetworkHandle = null;
+    // 1. Web online event listener
+    window.addEventListener('online', triggerSync);
 
-        const triggerSync = () => {
-            console.log('🌐 [AutoSync] Network connection active! Triggering full auto-sync for all tasks...');
-            processOfflineQueue();
-        };
-
-        // 1. Web online event listener
-        window.addEventListener('online', triggerSync);
-
-        // 2. Capacitor Network plugin listener (for native Android/iOS mobile)
-        try {
-            if (Network && typeof Network.addListener === 'function') {
-                Network.addListener('networkStatusChange', (status) => {
-                    if (status && status.connected) {
-                        console.log('📱 [AutoSync] Capacitor network changed to connected!');
-                        triggerSync();
-                    }
-                }).then((handle) => {
-                    if (disposed && handle && typeof handle.remove === 'function') {
-                        handle.remove().catch(() => {});
-                    } else {
-                        capacitorNetworkHandle = handle;
-                    }
-                }).catch(() => {});
-            }
-        } catch (e) {
-            console.warn('Capacitor Network listener not available in web context:', e);
+    // 2. Capacitor Network plugin listener (for native Android/iOS mobile)
+    let capacitorNetworkHandle = null;
+    try {
+        if (Network && typeof Network.addListener === 'function') {
+            Network.addListener('networkStatusChange', (status) => {
+                if (status && status.connected) {
+                    console.log('📱 [AutoSync] Capacitor network changed to connected!');
+                    triggerSync();
+                }
+            }).then((handle) => {
+                capacitorNetworkHandle = handle;
+            }).catch(() => {});
         }
+    } catch (e) {
+        console.warn('Capacitor Network listener not available in web context:', e);
+    }
 
-        // 3. Trigger immediate check if online on initialization
+    // 3. Trigger immediate check if online on initialization
+    if (navigator.onLine) {
+        processOfflineQueue();
+    }
+
+    // 4. Periodic heartbeat check every 30 seconds
+    const interval = setInterval(() => {
         if (navigator.onLine) {
             processOfflineQueue();
         }
+    }, 30 * 1000);
 
-        // 4. Periodic heartbeat check every 30 seconds
-        const interval = setInterval(() => {
-            if (navigator.onLine) {
-                processOfflineQueue();
-            }
-        }, 30 * 1000);
-
-        sharedListenerCleanup = () => {
-            disposed = true;
-            window.removeEventListener('online', triggerSync);
-            if (capacitorNetworkHandle && typeof capacitorNetworkHandle.remove === 'function') {
-                try {
-                    capacitorNetworkHandle.remove();
-                } catch {
-                    /* ignore cleanup errors */
-                }
-            }
-            clearInterval(interval);
-        };
-    }
-
-    let cleaned = false;
     return () => {
-        if (cleaned) return;
-        cleaned = true;
-        activeListenerSubscribers = Math.max(0, activeListenerSubscribers - 1);
-        if (activeListenerSubscribers === 0 && sharedListenerCleanup) {
-            const cleanup = sharedListenerCleanup;
-            sharedListenerCleanup = null;
-            cleanup();
+        window.removeEventListener('online', triggerSync);
+        if (capacitorNetworkHandle && typeof capacitorNetworkHandle.remove === 'function') {
+            try {
+                capacitorNetworkHandle.remove();
+            } catch {}
         }
+        clearInterval(interval);
     };
 }

@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { useLocation } from 'react-router-dom';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { 
     collection, 
     onSnapshot, 
@@ -10,8 +10,9 @@ import {
     setDoc, 
     query, 
     orderBy, 
-    runTransaction,
+    where, 
     serverTimestamp, 
+    increment,
     db 
 } from '../firebase';
 import { useAuth } from '../context/AuthContext';
@@ -71,13 +72,13 @@ import {
 } from 'lucide-react';
 import { STAGE_CLASSES } from '../constants';
 import { exportToExcelGeneric } from '../utils/excelExport';
-import { normalizeArabic, matchArabicText } from '../utils/arabicSearch';
+import { matchArabicText } from '../utils/arabicSearch';
 import { playSuccessSound, triggerHapticSuccess } from '../utils/feedback';
 import { logAuditEvent, AUDIT_CATEGORIES } from '../services/auditLogger';
 import BusPrintManifest from '../components/events/BusPrintManifest';
 import PullToRefresh from '../components/PullToRefresh';
 
-const TRIP_STAGES = [
+export const TRIP_STAGES = [
     { key: 'gathering', label: 'التجمع بالكنيسة', icon: '⛪', color: 'blue', desc: 'تجمع المخدومين والخدام بفناء الكنيسة ومراجعة الكشوف' },
     { key: 'on_the_way', label: 'الباصات في الطريق', icon: '🚌💨', color: 'amber', desc: 'تحركت الباصات وبدأت الرحلة بسلامة الله' },
     { key: 'arrived', label: 'الوصول للمكان', icon: '📍', color: 'emerald', desc: 'وصلنا بسلام وبدء تنفيذ البرنامج والأنشطة' },
@@ -86,23 +87,13 @@ const TRIP_STAGES = [
     { key: 'completed', label: 'الوصول بسلامة الله', icon: '✅', color: 'emerald', desc: 'وصل المخدومون للكنيسة بسلامة الله وانتهت الرحلة' }
 ];
 
-const resolveServantStages = (servantObj) => {
-    if (!servantObj) return [];
-    const stages = new Set();
-    const collect = (raw) => {
-        const n = normalizeArabic(String(raw || ''));
-        if (!n) return;
-        if (n.includes('ابتدائي') || n.includes('حضانه') || n.includes('ملائكه')) stages.add('ابتدائي');
-        if (n.includes('اعدادي')) stages.add('اعدادي');
-        if (n.includes('ثانوي')) stages.add('ثانوي');
-    };
-    if (Array.isArray(servantObj.assignedStages)) servantObj.assignedStages.forEach(collect);
-    collect(servantObj.assignedStage);
-    collect(servantObj.managedStage);
-    if (Array.isArray(servantObj.myClasses)) servantObj.myClasses.forEach(collect);
-    collect(servantObj.assignedClass);
-    collect(servantObj.role);
-    return Array.from(stages);
+const normalizeArabic = (str) => {
+    if (!str) return '';
+    return str
+        .replace(/[أإآا]/g, 'ا')
+        .replace(/[ىي]/g, 'ي')
+        .replace(/[ةه]/g, 'ه')
+        .trim();
 };
 
 const compressImage = (file, maxWidth = 900, maxHeight = 900) => {
@@ -159,14 +150,6 @@ export default function Events() {
     // ── Permissions ──
     // 1. Can create, edit, or delete full event configurations (General Admin & Stage Servants only)
     const canCreateOrEditEvent = isGeneralAdmin || isStageServant;
-    const servantStages = useMemo(() => resolveServantStages(servant), [servant]);
-    const canEditSpecificEvent = (ev) => {
-        if (isGeneralAdmin) return true;
-        if (!isStageServant || !ev) return false;
-        const targetNorms = Array.isArray(ev.targetStages) ? ev.targetStages.map(normalizeArabic).filter(Boolean) : [];
-        if (targetNorms.length === 0) return false;
-        return targetNorms.some(stg => servantStages.includes(stg));
-    };
 
     // 2. Can manage participants, update payments, manage consents, view & assign buses (General Admin, Stage Servants, and Class Servants)
     const canManageParticipants = isGeneralAdmin || isStageServant || isClassServant || isServant;
@@ -191,6 +174,8 @@ export default function Events() {
     const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
     const [editingEvent, setEditingEvent] = useState(null);
     const [isAddStudentModalOpen, setIsAddStudentModalOpen] = useState(false);
+    const [isEditRegistrationModalOpen, setIsEditRegistrationModalOpen] = useState(false);
+    const [selectedRegistration, setSelectedRegistration] = useState(null);
 
     // Excuse / Cancellation Modal State
     const [isExcuseModalOpen, setIsExcuseModalOpen] = useState(false);
@@ -278,6 +263,7 @@ export default function Events() {
     const [imageUploading, setImageUploading] = useState(false);
 
     const location = useLocation();
+    const navigate = useNavigate();
 
     // ── Auto-Select Event from URL (e.g. from Parent or Student Dashboard) ──
     useEffect(() => {
@@ -322,7 +308,7 @@ export default function Events() {
                 if (Array.isArray(parsed.children) && parsed.children.length > 0) return parsed.children;
                 if (Array.isArray(parsed.childrenList) && parsed.childrenList.length > 0) return parsed.childrenList;
             }
-        } catch { /* ignore malformed cachedParentProfile */ }
+        } catch {}
 
         return [];
     }, [isParent, parent, allStudents]);
@@ -408,6 +394,7 @@ export default function Events() {
             }
         }
 
+        const eventConfirmedCount = registrations.filter(r => r.eventId === selectedEventToBook.id && r.status !== 'waitlist' && r.status !== 'cancelled').length;
         const eventWaitlistCount = registrations.filter(r => r.eventId === selectedEventToBook.id && r.status === 'waitlist').length;
         const capacity = Number(selectedEventToBook.capacity) || 100;
 
@@ -417,7 +404,7 @@ export default function Events() {
             let currentWaitlistNum = eventWaitlistCount;
 
             for (const targetStudent of targetStudentsList) {
-                const currentTotalConfirmed = registrations.filter(r => r.eventId === selectedEventToBook.id && (r.status === 'confirmed' || (!r.status && r.status !== 'waitlist' && r.status !== 'cancelled' && r.status !== 'pending_parent_approval'))).length + bookedNames.length;
+                const currentTotalConfirmed = registrations.filter(r => r.eventId === selectedEventToBook.id && r.status === 'confirmed').length + bookedNames.length;
                 const isFull = currentTotalConfirmed >= capacity;
 
                 let assignedBusId = null;
@@ -451,11 +438,10 @@ export default function Events() {
                 const isStudentPortal = isStudent && !isParent;
                 const regStatus = isStudentPortal ? 'pending_parent_approval' : (isWaitlist ? 'waitlist' : 'confirmed');
                 const parentConsentStatus = isStudentPortal ? 'pending_parent_approval' : 'approved';
-                const shouldDeductPoints = isPoints && pointsPerStudent > 0 && !isStudentPortal && !isWaitlist;
 
                 const regDocId = `${selectedEventToBook.id}_${targetStudent.id}`;
                 const newRegRef = doc(db, 'event_registrations', regDocId);
-                const regPayload = {
+                await setDoc(newRegRef, {
                     eventId: selectedEventToBook.id,
                     eventTitle: selectedEventToBook.title || '',
                     studentId: targetStudent.id,
@@ -469,11 +455,11 @@ export default function Events() {
                     waitlistOrder: isWaitlist ? currentWaitlistNum : null,
                     busId: isWaitlist || isStudentPortal ? null : assignedBusId,
                     busName: isWaitlist ? 'في قائمة الانتظار' : (isStudentPortal ? 'بانتظار موافقة ولي الأمر' : (assignedBusName || 'باص 1')),
-                    paymentStatus: (isStudentPortal || isWaitlist) ? 'unpaid' : (isPoints ? 'points' : 'unpaid'),
+                    paymentStatus: isStudentPortal ? 'unpaid' : (isPoints ? 'points' : 'unpaid'),
                     paymentType: isPoints ? 'points' : 'cash',
                     paidAmount: 0,
-                    remainingAmount: (isPoints && !isStudentPortal && !isWaitlist) ? 0 : (Number(selectedEventToBook.priceCash) || 0),
-                    pointsUsed: shouldDeductPoints ? pointsPerStudent : 0,
+                    remainingAmount: isPoints ? 0 : (Number(selectedEventToBook.priceCash) || 0),
+                    pointsUsed: isPoints && !isStudentPortal ? pointsPerStudent : 0,
                     parentConsent: parentConsentStatus,
                     consentType: isStudentPortal ? 'student_request' : 'parent_portal',
                     consentTimestamp: new Date().toISOString(),
@@ -483,31 +469,22 @@ export default function Events() {
                     bookedByName: isParent ? 'ولي الأمر' : (student?.name || 'المخدوم'),
                     registeredAt: new Date().toISOString(),
                     createdAt: serverTimestamp()
-                };
+                });
 
-                if (shouldDeductPoints) {
-                    const studentRef = doc(db, 'students', targetStudent.id);
-                    await runTransaction(db, async (tx) => {
-                        const studentSnap = await tx.get(studentRef);
-                        const livePts = Number(studentSnap.data()?.points) || 0;
-                        if (livePts < pointsPerStudent) {
-                            throw new Error(`رصيد نقاط المخدوم (${targetStudent.name}) هو (${livePts}) نقطة، وهو غير كافٍ للاستبدال بالنقاط (${pointsPerStudent} نقطة).`);
-                        }
-                        tx.set(newRegRef, regPayload);
-                        tx.update(studentRef, { points: Math.max(0, livePts - pointsPerStudent) });
-                        const historyRef = doc(collection(db, 'pointsHistory'));
-                        tx.set(historyRef, {
-                            studentId: targetStudent.id,
-                            studentName: targetStudent.name || '',
-                            amount: -pointsPerStudent,
-                            points: -pointsPerStudent,
-                            reason: `حجز رحلة: ${selectedEventToBook.title}`,
-                            performedBy: 'بوابة ولي الأمر',
-                            createdAt: serverTimestamp()
-                        });
+                // Deduct points only if approved directly by parent
+                if (isPoints && pointsPerStudent > 0 && !isStudentPortal && !isWaitlist) {
+                    const updatedPts = Math.max(0, (targetStudent.points || 0) - pointsPerStudent);
+                    await updateDoc(doc(db, 'students', targetStudent.id), {
+                        points: updatedPts
                     });
-                } else {
-                    await setDoc(newRegRef, regPayload);
+                    await addDoc(collection(db, 'points_history'), {
+                        studentId: targetStudent.id,
+                        studentName: targetStudent.name,
+                        points: -pointsPerStudent,
+                        reason: `حجز رحلة: ${selectedEventToBook.title}`,
+                        timestamp: new Date().toISOString(),
+                        performedBy: 'بوابة ولي الأمر'
+                    });
                 }
 
                 bookedNames.push(targetStudent.name);
@@ -647,9 +624,9 @@ export default function Events() {
         return registrations.filter(r => r.eventId === selectedEventId);
     }, [registrations, selectedEventId]);
 
-    // Confirmed registered participants for the selected event (excluding waitlist, cancelled, pending_parent_approval)
+    // Confirmed registered participants for the selected event (excluding waitlist & cancelled)
     const eventRegistrations = useMemo(() => {
-        return eventAllRegistrations.filter(r => r.status === 'confirmed' || (!r.status && r.status !== 'waitlist' && r.status !== 'cancelled' && r.status !== 'pending_parent_approval'));
+        return eventAllRegistrations.filter(r => r.status === 'confirmed' || (!r.status && r.status !== 'waitlist' && r.status !== 'cancelled'));
     }, [eventAllRegistrations]);
 
     // Waitlist participants for the selected event (FIFO ordered by registration timestamp)
@@ -685,10 +662,7 @@ export default function Events() {
     const filteredEvents = useMemo(() => {
         return events.filter(e => {
             if (statusFilter !== 'all' && e.status !== statusFilter) return false;
-            if (stageFilter !== 'all') {
-                const targetNorms = Array.isArray(e.targetStages) ? e.targetStages.map(normalizeArabic) : [];
-                if (!targetNorms.includes(normalizeArabic(stageFilter))) return false;
-            }
+            if (stageFilter !== 'all' && (!e.targetStages || !e.targetStages.includes(stageFilter))) return false;
             if (searchQuery.trim()) {
                 const q = searchQuery.trim();
                 const matchTitle = matchArabicText(e.title || '', q);
@@ -700,10 +674,8 @@ export default function Events() {
     }, [events, statusFilter, stageFilter, searchQuery]);
 
     // ── Helpers & Calculations ──
-    const getEventStats = (eventId, eventCapacity = 0) => {
-        const activeRegs = registrations.filter(
-            r => r.eventId === eventId && (r.status === 'confirmed' || (!r.status && r.status !== 'waitlist' && r.status !== 'cancelled' && r.status !== 'pending_parent_approval'))
-        );
+    const getEventStats = (eventId, eventCapacity = 0, eventPrice = 0) => {
+        const activeRegs = registrations.filter(r => r.eventId === eventId && r.status !== 'waitlist' && r.status !== 'cancelled');
         const waitlistCount = registrations.filter(r => r.eventId === eventId && r.status === 'waitlist').length;
         const cancelledCount = registrations.filter(r => r.eventId === eventId && r.status === 'cancelled').length;
         
@@ -747,10 +719,6 @@ export default function Events() {
         }
 
         if (ev) {
-            if (!canEditSpecificEvent(ev)) {
-                alert('عذراً، صلاحياتك تسمح بتعديل رحلات مرحلتك فقط.');
-                return;
-            }
             setEditingEvent(ev);
             setEventFormData({
                 title: ev.title || '',
@@ -774,17 +742,11 @@ export default function Events() {
                 bookingMode: ev.bookingMode || 'online',
                 allowWaitlist: ev.allowWaitlist !== false,
                 status: ev.status || 'upcoming',
-                currentTripStage: ev.currentTripStage || 'gathering',
-                liveLocationUrl: ev.liveLocationUrl || '',
-                liveStatusNote: ev.liveStatusNote || '',
                 buses: ev.buses && ev.buses.length > 0 ? ev.buses : initialEventForm.buses
             });
         } else {
             setEditingEvent(null);
-            setEventFormData({
-                ...initialEventForm,
-                targetStages: (!isGeneralAdmin && servantStages.length > 0) ? servantStages : initialEventForm.targetStages
-            });
+            setEventFormData(initialEventForm);
         }
         setIsCreateModalOpen(true);
     };
@@ -794,10 +756,6 @@ export default function Events() {
         e.preventDefault();
         if (!canCreateOrEditEvent) {
             alert('عذراً، لا تملك صلاحية حفظ أو تعديل الرحلات.');
-            return;
-        }
-        if (editingEvent && !canEditSpecificEvent(editingEvent)) {
-            alert('عذراً، صلاحياتك تسمح بتعديل رحلات مرحلتك فقط.');
             return;
         }
 
@@ -857,9 +815,8 @@ export default function Events() {
 
     // ── Delete Event ──
     const handleDeleteEvent = async (eventId, title) => {
-        const targetEv = events.find(x => x.id === eventId);
-        if (!canCreateOrEditEvent || (targetEv && !canEditSpecificEvent(targetEv))) {
-            alert('عذراً، صلاحية حذف هذه الرحلة غير متوفرة لحسابك.');
+        if (!canCreateOrEditEvent) {
+            alert('عذراً، صلاحية حذف الرحلات مخصصة للأمين العام وأمين المرحلة فقط.');
             return;
         }
 
@@ -937,9 +894,7 @@ export default function Events() {
 
     // Filter available students to add
     const searchableStudents = useMemo(() => {
-        const existingStudentIds = new Set(
-            eventAllRegistrations.filter(r => r.status !== 'cancelled').map(r => r.studentId)
-        );
+        const existingStudentIds = new Set(eventAllRegistrations.map(r => r.studentId));
 
         if (!studentSearchTerm.trim()) {
             // For class servants, proactively suggest students from their own class
@@ -988,11 +943,8 @@ export default function Events() {
             const isWaitlist = addStudentForm.registrationType === 'waitlist';
             const busObj = selectedEvent.buses?.find(b => b.id === addStudentForm.busId);
             const busName = isWaitlist ? 'في قائمة الانتظار' : (busObj ? busObj.name : 'باص 1');
-            const isPointsPayment = !isWaitlist && addStudentForm.paymentStatus === 'points';
-            const ptsToDeduct = isPointsPayment ? (Number(addStudentForm.pointsUsed || selectedEvent.pricePoints) || 0) : 0;
 
             const regDocId = `${selectedEvent.id}_${selectedStudentToAdd.id}`;
-            const regRef = doc(db, 'event_registrations', regDocId);
             const payload = {
                 eventId: selectedEvent.id,
                 eventTitle: selectedEvent.title,
@@ -1007,9 +959,9 @@ export default function Events() {
                 waitlistOrder: isWaitlist ? eventWaitlist.length + 1 : null,
                 paymentStatus: isWaitlist ? 'unpaid' : addStudentForm.paymentStatus,
                 paymentType: addStudentForm.paymentStatus === 'points' ? 'points' : 'cash',
-                paidAmount: (isWaitlist || isPointsPayment) ? 0 : (Number(addStudentForm.paidAmount) || 0),
-                remainingAmount: isWaitlist ? (selectedEvent.priceCash || 0) : (isPointsPayment ? 0 : (Number(addStudentForm.remainingAmount) || 0)),
-                pointsUsed: ptsToDeduct,
+                paidAmount: isWaitlist ? 0 : (Number(addStudentForm.paidAmount) || 0),
+                remainingAmount: isWaitlist ? (selectedEvent.priceCash || 0) : (Number(addStudentForm.remainingAmount) || 0),
+                pointsUsed: isWaitlist ? 0 : (Number(addStudentForm.pointsUsed) || 0),
                 parentConsent: addStudentForm.parentConsent,
                 consentType: addStudentForm.consentType,
                 busId: isWaitlist ? '' : addStudentForm.busId,
@@ -1024,30 +976,7 @@ export default function Events() {
                 }
             };
 
-            if (isPointsPayment && ptsToDeduct > 0) {
-                const studentRef = doc(db, 'students', selectedStudentToAdd.id);
-                await runTransaction(db, async (tx) => {
-                    const studentSnap = await tx.get(studentRef);
-                    const livePts = Number(studentSnap.data()?.points) || 0;
-                    if (livePts < ptsToDeduct) {
-                        throw new Error(`رصيد نقاط المخدوم (${livePts}) غير كافٍ للاستبدال بالنقاط (${ptsToDeduct} نقطة).`);
-                    }
-                    tx.set(regRef, payload);
-                    tx.update(studentRef, { points: Math.max(0, livePts - ptsToDeduct) });
-                    const historyRef = doc(collection(db, 'pointsHistory'));
-                    tx.set(historyRef, {
-                        studentId: selectedStudentToAdd.id,
-                        studentName: selectedStudentToAdd.name || '',
-                        amount: -ptsToDeduct,
-                        points: -ptsToDeduct,
-                        reason: `حجز رحلة (بواسطة الخادم): ${selectedEvent.title}`,
-                        performedBy: servant?.name || 'خادم',
-                        createdAt: serverTimestamp()
-                    });
-                });
-            } else {
-                await setDoc(regRef, payload);
-            }
+            await setDoc(doc(db, 'event_registrations', regDocId), payload);
 
             playSuccessSound();
             triggerHapticSuccess();
@@ -1128,35 +1057,18 @@ export default function Events() {
             return;
         }
 
-        const headers = [
-            'ترتيب الدور',
-            'كود المخدوم',
-            'اسم المخدوم',
-            'المرحلة',
-            'الفصل',
-            'هاتف ولي الأمر',
-            'تاريخ ووقت التسجيل',
-            'ملاحظات'
-        ];
+        const dataToExport = eventWaitlist.map((r, index) => ({
+            'ترتيب الدور': index + 1,
+            'كود المخدوم': r.studentCode || '—',
+            'اسم المخدوم': r.studentName,
+            'المرحلة': r.studentStage || '—',
+            'الفصل': r.studentClass || '—',
+            'هاتف ولي الأمر': r.parentPhone || r.studentPhone || '—',
+            'تاريخ ووقت التسجيل': r.registeredAt ? new Date(r.registeredAt).toLocaleString('ar-EG') : '—',
+            'ملاحظات': r.notes || '—'
+        }));
 
-        const rows = eventWaitlist.map((r, index) => [
-            index + 1,
-            r.studentCode || '—',
-            r.studentName || '',
-            r.studentStage || '—',
-            r.studentClass || '—',
-            r.parentPhone || r.studentPhone || '—',
-            r.registeredAt ? new Date(r.registeredAt).toLocaleString('ar-EG') : '—',
-            r.notes || '—'
-        ]);
-
-        const safeTitle = (selectedEvent.title || 'الفعالية').replace(/[\\/:*?"<>|]/g, '_');
-        exportToExcelGeneric(
-            headers,
-            rows,
-            'قائمة الانتظار',
-            `قائمة_انتظار_${safeTitle}_${new Date().toISOString().split('T')[0]}`
-        );
+        exportToExcelGeneric(dataToExport, `قائمة_انتظار_${selectedEvent.title.replace(/\s+/g, '_')}`);
     };
 
     // ── Excuse / Cancellation Handlers ──
@@ -1244,47 +1156,29 @@ export default function Events() {
     // Refund Points back to student balance
     const handleRefundPointsToStudent = async (reg) => {
         const pts = Number(reg.pointsRefundAmount || reg.pointsUsed) || 0;
-        if (pts <= 0 || reg.pointsRefundStatus === 'refunded') return;
+        if (pts <= 0) return;
 
         if (!window.confirm(`هل ترغب في استرجاع (${pts}) نقطة لرصيد المخدوم "${reg.studentName}"؟`)) {
             return;
         }
 
         try {
-            const regRef = doc(db, 'event_registrations', reg.id);
-            const studentRef = doc(db, 'students', reg.studentId);
+            await updateDoc(doc(db, 'students', reg.studentId), {
+                points: increment(pts)
+            });
 
-            await runTransaction(db, async (tx) => {
-                const regSnap = await tx.get(regRef);
-                if (!regSnap.exists()) {
-                    throw new Error('لم يتم العثور على سجل الحجز.');
-                }
-                if (regSnap.data()?.pointsRefundStatus === 'refunded') {
-                    throw new Error('تم استرجاع النقاط لهذا الحجز مسبقاً.');
-                }
+            await addDoc(collection(db, 'points_history'), {
+                studentId: reg.studentId,
+                studentName: reg.studentName,
+                points: pts,
+                reason: `استرداد نقاط رحلة ملغاة: ${selectedEvent.title}`,
+                timestamp: new Date().toISOString(),
+                performedBy: servant?.name || 'مسؤول'
+            });
 
-                const studentSnap = await tx.get(studentRef);
-                const livePts = Number(studentSnap.data()?.points) || 0;
-
-                tx.update(studentRef, {
-                    points: livePts + pts
-                });
-
-                const historyRef = doc(collection(db, 'pointsHistory'));
-                tx.set(historyRef, {
-                    studentId: reg.studentId,
-                    studentName: reg.studentName || '',
-                    amount: pts,
-                    points: pts,
-                    reason: `استرداد نقاط رحلة ملغاة: ${selectedEvent?.title || reg.eventTitle || ''}`,
-                    performedBy: servant?.name || 'مسؤول',
-                    createdAt: serverTimestamp()
-                });
-
-                tx.update(regRef, {
-                    pointsRefundStatus: 'refunded',
-                    pointsRefundedAt: new Date().toISOString()
-                });
+            await updateDoc(doc(db, 'event_registrations', reg.id), {
+                pointsRefundStatus: 'refunded',
+                pointsRefundedAt: new Date().toISOString()
             });
 
             playSuccessSound();
@@ -1307,29 +1201,14 @@ export default function Events() {
         }
 
         try {
-            const wasCashRefunded = reg.refundStatus === 'refunded';
-            const wasPointsRefunded = reg.pointsRefundStatus === 'refunded';
-            const resetPayment = wasCashRefunded || wasPointsRefunded;
-
-            const restorePayload = {
+            await updateDoc(doc(db, 'event_registrations', reg.id), {
                 status: 'confirmed',
                 cancellationReason: null,
                 cancelledAt: null,
                 refundStatus: 'none',
-                pointsRefundStatus: 'none',
                 busId: reg.busId || defaultBus,
                 busName: reg.busName && reg.busName !== 'في قائمة الانتظار' ? reg.busName : (busObj ? busObj.name : 'باص 1')
-            };
-
-            if (resetPayment) {
-                restorePayload.paymentStatus = 'unpaid';
-                restorePayload.paymentType = 'cash';
-                restorePayload.paidAmount = 0;
-                restorePayload.pointsUsed = 0;
-                restorePayload.remainingAmount = Number(selectedEvent.priceCash) || 0;
-            }
-
-            await updateDoc(doc(db, 'event_registrations', reg.id), restorePayload);
+            });
             playSuccessSound();
             triggerHapticSuccess();
             alert(`تمت إعادة تفعيل حجز المخدوم (${reg.studentName}) بنجاح 🟢`);
@@ -1346,43 +1225,22 @@ export default function Events() {
             return;
         }
 
-        const headers = [
-            'م',
-            'كود المخدوم',
-            'اسم المخدوم',
-            'المرحلة',
-            'الفصل',
-            'هاتف ولي الأمر',
-            'سبب الاعتذار',
-            'تاريخ الاعتذار',
-            'المبلغ المسدد (ج)',
-            'حالة استرداد المبلغ',
-            'النقاط المستخدمة',
-            'حالة استرداد النقاط'
-        ];
+        const dataToExport = eventCancellations.map((r, idx) => ({
+            'م': idx + 1,
+            'كود المخدوم': r.studentCode || '—',
+            'اسم المخدوم': r.studentName,
+            'المرحلة': r.studentStage || '—',
+            'الفصل': r.studentClass || '—',
+            'هاتف ولي الأمر': r.parentPhone || r.studentPhone || '—',
+            'سبب الاعتذار': r.cancellationReason || '—',
+            'تاريخ الاعتذار': r.cancelledAt ? new Date(r.cancelledAt).toLocaleString('ar-EG') : '—',
+            'المبلغ المسدد (ج)': r.paidAmount || 0,
+            'حالة استرداد المبلغ': r.refundStatus === 'refunded' ? 'تم الرد' : (r.refundStatus === 'pending' ? 'مستحق استرداد' : 'لا يوجد'),
+            'النقاط المستخدمة': r.pointsUsed || 0,
+            'حالة استرداد النقاط': r.pointsRefundStatus === 'refunded' ? 'تم استرجاع النقاط' : '—'
+        }));
 
-        const rows = eventCancellations.map((r, idx) => [
-            idx + 1,
-            r.studentCode || '—',
-            r.studentName || '',
-            r.studentStage || '—',
-            r.studentClass || '—',
-            r.parentPhone || r.studentPhone || '—',
-            r.cancellationReason || '—',
-            r.cancelledAt ? new Date(r.cancelledAt).toLocaleString('ar-EG') : '—',
-            r.paidAmount || 0,
-            r.refundStatus === 'refunded' ? 'تم الرد' : (r.refundStatus === 'pending' ? 'مستحق استرداد' : 'لا يوجد'),
-            r.pointsUsed || 0,
-            r.pointsRefundStatus === 'refunded' ? 'تم استرجاع النقاط' : '—'
-        ]);
-
-        const safeTitle = (selectedEvent.title || 'الفعالية').replace(/[\\/:*?"<>|]/g, '_');
-        exportToExcelGeneric(
-            headers,
-            rows,
-            'كشف الاعتذارات',
-            `كشف_اعتذارات_${safeTitle}_${new Date().toISOString().split('T')[0]}`
-        );
+        exportToExcelGeneric(dataToExport, `كشف_اعتذارات_${selectedEvent.title.replace(/\s+/g, '_')}`);
     };
 
     // ── Quick Exact Payment Handlers ──
@@ -1980,11 +1838,14 @@ export default function Events() {
         );
     };
 
-    // Check if the currently logged in student has an active registration
+    // Check if the currently logged in student or parent's student is registered
     const currentStudentRegistration = useMemo(() => {
-        if (!student || !selectedEventId) return null;
-        return registrations.find(r => r.studentId === student.id && r.eventId === selectedEventId && r.status !== 'cancelled') || null;
-    }, [student, registrations, selectedEventId]);
+        if (!student && !parent) return null;
+        if (student) {
+            return registrations.find(r => r.studentId === student.id && r.eventId === selectedEventId);
+        }
+        return null;
+    }, [student, parent, registrations, selectedEventId]);
 
     return (
         <PullToRefresh onRefresh={async () => {}}>
@@ -2095,11 +1956,10 @@ export default function Events() {
                         ) : (
                             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
                                 {filteredEvents.map((ev) => {
-                                    const stats = getEventStats(ev.id, ev.capacity);
-                                    const studentActiveReg = student
-                                        ? registrations.find(r => r.studentId === student.id && r.eventId === ev.id && r.status !== 'cancelled')
-                                        : null;
-                                    const isRegisteredStudent = Boolean(studentActiveReg);
+                                    const stats = getEventStats(ev.id, ev.capacity, ev.priceCash);
+                                    const isRegisteredStudent = Boolean(
+                                        student && registrations.some(r => r.studentId === student.id && r.eventId === ev.id)
+                                    );
 
                                     return (
                                         <div
@@ -2229,21 +2089,9 @@ export default function Events() {
 
                                                 {/* Student Registered Banner */}
                                                 {isRegisteredStudent && (
-                                                    <div className={`border rounded-xl p-2.5 text-center text-xs font-black flex items-center justify-center gap-1.5 ${
-                                                        studentActiveReg?.status === 'waitlist'
-                                                            ? 'bg-amber-500/10 border-amber-500/30 text-amber-600 dark:text-amber-400'
-                                                            : studentActiveReg?.status === 'pending_parent_approval'
-                                                            ? 'bg-purple-500/10 border-purple-500/30 text-purple-600 dark:text-purple-400'
-                                                            : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-600 dark:text-emerald-400'
-                                                    }`}>
+                                                    <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-2.5 text-center text-xs font-black text-emerald-600 dark:text-emerald-400 flex items-center justify-center gap-1.5">
                                                         <CheckCircle2 size={16} />
-                                                        <span>
-                                                            {studentActiveReg?.status === 'waitlist'
-                                                                ? 'مسجل في قائمة الانتظار ⏳'
-                                                                : studentActiveReg?.status === 'pending_parent_approval'
-                                                                ? 'بانتظار موافقة ولي الأمر 📩'
-                                                                : 'أنت مسجل في هذه الرحلة ✅'}
-                                                        </span>
+                                                        <span>أنت مسجل في هذه الرحلة ✅</span>
                                                     </div>
                                                 )}
 
@@ -2260,7 +2108,7 @@ export default function Events() {
                                                         <ChevronLeft size={16} />
                                                     </button>
 
-                                                    {!canManageParticipants && !isRegisteredStudent && (ev.status === 'upcoming' || ev.status === 'active') && (
+                                                    {!canManageParticipants && ev.status !== 'completed' && ev.status !== 'cancelled' && (
                                                         ev.bookingMode === 'offline_only' ? (
                                                             <span className="py-2.5 px-3 bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 rounded-xl text-xs font-black inline-flex items-center gap-1 border border-purple-200 dark:border-purple-800 shrink-0">
                                                                 <span>الحجز مع الخادم 👤</span>
@@ -2277,7 +2125,7 @@ export default function Events() {
                                                         )
                                                     )}
 
-                                                    {canEditSpecificEvent(ev) && (
+                                                    {canCreateOrEditEvent && (
                                                         <>
                                                             <button
                                                                 onClick={() => handleOpenCreateModal(ev)}
@@ -2687,7 +2535,7 @@ export default function Events() {
 
                                 {/* Summary Stats Cards (For Admins/Servants) */}
                                 {canManageParticipants && (() => {
-                                    const stats = getEventStats(selectedEvent.id, selectedEvent.capacity);
+                                    const stats = getEventStats(selectedEvent.id, selectedEvent.capacity, selectedEvent.priceCash);
                                     return (
                                         <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
                                             <div className="bg-white dark:bg-[#1e293b] p-4.5 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-sm">
@@ -2860,45 +2708,21 @@ export default function Events() {
 
                                         {/* ── PROMINENT BLUE BOOKING BUTTON ── */}
                                         <div className="pt-2">
-                                            {(isParent || isStudent) ? (
-                                                (selectedEvent.status !== 'upcoming' && selectedEvent.status !== 'active') ? (
-                                                    <div className="w-full py-3.5 px-5 bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 font-black text-sm rounded-2xl border border-slate-200 dark:border-slate-700 text-center">
-                                                        الحجز مغلق لهذه الفعالية حالياً 🔒
-                                                    </div>
-                                                ) : selectedEvent.bookingMode === 'offline_only' ? (
-                                                    <div className="w-full py-3.5 px-5 bg-purple-50 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300 font-black text-sm rounded-2xl border border-purple-200 dark:border-purple-800 text-center">
-                                                        الحجز لهذه الرحلة متاح فقط عن طريق خادم الفصل 👤
-                                                    </div>
-                                                ) : isStudent && currentStudentRegistration ? (
-                                                    <div className="w-full py-3.5 px-5 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 font-black text-sm rounded-2xl border border-emerald-200 dark:border-emerald-800 text-center">
-                                                        {currentStudentRegistration.status === 'pending_parent_approval'
-                                                            ? 'تم إرسال طلبك وهو الآن بانتظار موافقة ولي الأمر 📩'
-                                                            : currentStudentRegistration.status === 'waitlist'
-                                                            ? 'أنت مسجل في قائمة انتظار هذه الرحلة ⏳'
-                                                            : 'أنت مسجل بالفعل في هذه الرحلة ✅'}
-                                                    </div>
-                                                ) : (
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => handleOpenBookingModal(selectedEvent)}
-                                                        className="w-full py-4 px-6 bg-gradient-to-r from-blue-600 via-indigo-600 to-blue-700 hover:from-blue-700 hover:via-indigo-700 hover:to-blue-800 text-white font-black text-base sm:text-lg rounded-2xl shadow-xl shadow-blue-500/25 transition-all transform active:scale-[0.99] flex items-center justify-center gap-3 cursor-pointer border border-blue-400/30"
-                                                    >
-                                                        <span className="text-2xl">🎒</span>
-                                                        <span>حجز الرحلة الآن</span>
-                                                        <ArrowRight size={20} className="rotate-180" />
-                                                    </button>
-                                                )
-                                            ) : (
-                                                <button
-                                                    type="button"
-                                                    onClick={() => handleOpenAddStudentModal()}
-                                                    className="w-full py-4 px-6 bg-gradient-to-r from-blue-600 via-indigo-600 to-blue-700 hover:from-blue-700 hover:via-indigo-700 hover:to-blue-800 text-white font-black text-base sm:text-lg rounded-2xl shadow-xl shadow-blue-500/25 transition-all transform active:scale-[0.99] flex items-center justify-center gap-3 cursor-pointer border border-blue-400/30"
-                                                >
-                                                    <span className="text-2xl">🎒</span>
-                                                    <span>إضافة مشترك للرحلة</span>
-                                                    <ArrowRight size={20} className="rotate-180" />
-                                                </button>
-                                            )}
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    if (isParent || isStudent) {
+                                                        handleOpenBookingModal(selectedEvent);
+                                                    } else {
+                                                        handleOpenAddStudentModal();
+                                                    }
+                                                }}
+                                                className="w-full py-4 px-6 bg-gradient-to-r from-blue-600 via-indigo-600 to-blue-700 hover:from-blue-700 hover:via-indigo-700 hover:to-blue-800 text-white font-black text-base sm:text-lg rounded-2xl shadow-xl shadow-blue-500/25 transition-all transform active:scale-[0.99] flex items-center justify-center gap-3 cursor-pointer border border-blue-400/30"
+                                            >
+                                                <span className="text-2xl">🎒</span>
+                                                <span>حجز الرحلة / إضافة مشترك للرحلة</span>
+                                                <ArrowRight size={20} className="rotate-180" />
+                                            </button>
                                         </div>
                                     </div>
                                 </div>
@@ -5902,7 +5726,7 @@ export default function Events() {
                     event={selectedEvent}
                     bus={selectedBusForPrint}
                     passengers={eventRegistrations.filter(r => r.busId === selectedBusForPrint?.id)}
-                    churchName={appSettings?.churchName || 'كنيسة السيدة العذراء مريم ببنها'}
+                    churchName={appSettings?.churchName || 'كنيسة الشهيد العظيم مارجرجس'}
                 />
 
             </div>

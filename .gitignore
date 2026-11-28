@@ -25,6 +25,7 @@ dist-ssr
 src/service-account.json
 server/service-account.json
 .vercel
+.firebase/
 .env
 .env.*
 !.env.example

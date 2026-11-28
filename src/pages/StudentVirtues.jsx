@@ -1,16 +1,15 @@
-import { useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useAuth } from '../context/AuthContext';
-import { Star, Trophy, Award, BookOpen, Heart, Activity, Lock } from 'lucide-react';
+import { doc, onSnapshot, db } from '../firebase';
+import { Star, Trophy, Award, BookOpen, Heart, Activity } from 'lucide-react';
 
-const VirtueCard = ({ title, points, icon, color, description }) => {
+const VirtueCard = ({ title, points, icon: Icon, color, description }) => {
     const isPremium = points >= 100;
-    const IconComponent = icon;
     
     return (
         <div className={`relative overflow-hidden p-8 rounded-3xl border-2 transition-all duration-500 group ${
             isPremium 
-            ? 'bg-gradient-to-br from-amber-50 to-amber-100 dark:from-amber-950/20 dark:to-amber-900/10 border-amber-200 dark:border-amber-800 shadow-xl scale-105' 
+            ? 'bg-gradient-to-br from-amber-50 to-amber-100 dark:from-amber-955/20 dark:to-amber-900/10 border-amber-200 dark:border-amber-800 shadow-xl scale-105' 
             : 'bg-white dark:bg-[#1e293b] border-slate-100 dark:border-slate-800 shadow-sm hover:shadow-md text-slate-800 dark:text-slate-200'
         }`}>
             {isPremium && (
@@ -22,7 +21,7 @@ const VirtueCard = ({ title, points, icon, color, description }) => {
             <div className={`w-16 h-16 rounded-2xl flex items-center justify-center mb-6 transition-transform duration-500 group-hover:rotate-12 ${
                 isPremium ? 'bg-amber-400 text-white' : `${color} text-white`
             }`}>
-                {IconComponent ? <IconComponent size={32} /> : null}
+                <Icon size={32} />
             </div>
             
             <h3 className={`text-xl font-black mb-2 ${isPremium ? 'text-amber-900 dark:text-amber-300' : 'text-slate-800 dark:text-white'}`}>
@@ -55,45 +54,37 @@ const VirtueCard = ({ title, points, icon, color, description }) => {
 };
 
 export default function StudentVirtues() {
-    const { student, loading, storeVisible } = useAuth();
+    const [student, setStudent] = useState(null);
+    const [loading, setLoading] = useState(true);
     const navigate = useNavigate();
 
     useEffect(() => {
-        if (!loading && !student) {
+        const studentId = localStorage.getItem('studentId');
+        if (!studentId) {
             navigate('/login');
+            return;
         }
-    }, [loading, student, navigate]);
+
+        const unsub = onSnapshot(doc(db, 'students', studentId), (docSnap) => {
+            if (docSnap.exists()) {
+                setStudent({ id: docSnap.id, ...docSnap.data() });
+            } else {
+                navigate('/login');
+            }
+            setLoading(false);
+        }, (error) => {
+            console.error("Error fetching virtues:", error);
+            setLoading(false);
+        });
+
+        return () => unsub();
+    }, [navigate]);
 
     if (loading) {
         return (
             <div className="flex flex-col items-center justify-center min-h-[60vh] gap-4">
                 <div className="animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-blue-600"></div>
                 <p className="text-lg font-black text-slate-400">جاري فتح معرض الصفات...</p>
-            </div>
-        );
-    }
-
-    if (!student) return null;
-
-    if (storeVisible === false) {
-        return (
-            <div className="max-w-lg mx-auto px-4 py-16 text-center" dir="rtl">
-                <div className="bg-white dark:bg-[#1e293b] rounded-3xl p-8 border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
-                    <div className="w-16 h-16 mx-auto rounded-2xl bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center">
-                        <Lock size={30} />
-                    </div>
-                    <h2 className="text-2xl font-black text-slate-900 dark:text-white">معرض الصفات مغلق حالياً</h2>
-                    <p className="text-sm font-bold text-slate-500 dark:text-slate-400">
-                        معرض الصفات والنقاط غير متاح حالياً بقرار من إدارة الخدمة، يرجى المحاولة لاحقاً.
-                    </p>
-                    <button
-                        type="button"
-                        onClick={() => navigate('/student/dashboard')}
-                        className="px-6 py-2.5 bg-blue-600 hover:bg-blue-700 text-white text-sm font-black rounded-xl shadow transition cursor-pointer"
-                    >
-                        العودة إلى لوحة المخدوم
-                    </button>
-                </div>
             </div>
         );
     }

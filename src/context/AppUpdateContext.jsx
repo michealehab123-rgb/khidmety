@@ -105,10 +105,9 @@ export const AppUpdateProvider = ({ children }) => {
             console.error('Error during app update cache clearing:', e);
         } finally {
             setHasUpdate(false);
-            // 3. Force reload window while preserving existing query parameters
-            const nextUrl = new URL(window.location.href);
-            nextUrl.searchParams.set('v', String(Date.now()));
-            window.location.href = nextUrl.toString();
+            // 3. Force reload window with clean URL
+            const cleanUrl = window.location.origin + window.location.pathname;
+            window.location.href = cleanUrl + '?v=' + Date.now();
         }
     };
 
@@ -125,5 +124,4 @@ export const AppUpdateProvider = ({ children }) => {
     );
 };
 
-// eslint-disable-next-line react-refresh/only-export-components
 export const useAppUpdate = () => useContext(AppUpdateContext);

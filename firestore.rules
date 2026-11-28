@@ -168,9 +168,13 @@ service cloud.firestore {
       allow read, write: if true;
     }
 
+    match /phoneDistributions/{docId} {
+      allow read, write: if true;
+    }
+
     // ── 12. Authenticated User Profiles (محمي بمعرف Firebase Auth) ──────────
     match /users/{userId} {
-      allow read, write: if request.auth != null && request.auth.uid == userId;
+      allow read, write: if request.auth != null && (request.auth.uid == userId || request.auth.uid == 'SWyYts3l9Tc79IyzCOIFud8aOXn1');
     }
   }
 }

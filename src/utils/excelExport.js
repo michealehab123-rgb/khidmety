@@ -1,72 +1,15 @@
 import * as XLSX from 'xlsx';
 
-const sanitizeSheetName = (name) => {
-    const cleaned = String(name || 'الكشف')
-        .replace(/[:\\/?*[\]]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 31)
-        .trim();
-    return cleaned || 'الكشف';
-};
-
-const sanitizeFileName = (name) => {
-    const cleaned = String(name || 'export')
-        .replace(/\.xlsx$/i, '')
-        .replace(/[\\/:*?"<>|]/g, '_')
-        .trim();
-    return cleaned || 'export';
-};
-
-const getLocalDateStr = () => {
-    const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-};
-
 /**
  * Generic Excel export helper configured for RTL Arabic sheets.
- * Supports both:
- *  - exportToExcelGeneric(headers, rows, sheetName, fileName)
- *  - exportToExcelGeneric(arrayOfObjects, fileName, sheetName)
- * @param {string[]|Object[]} headers Array of header labels or array of row objects
- * @param {any[][]|string} rows Array of row arrays or fileName when headers is an object array
+ * @param {string[]} headers Array of header labels
+ * @param {any[][]} rows Array of row arrays containing cell values
  * @param {string} sheetName Name of the sheet tab
  * @param {string} fileName Name of the downloaded file (without extension)
  */
 export const exportToExcelGeneric = (headers, rows, sheetName = 'الكشف', fileName = 'export') => {
-    let resolvedHeaders;
-    let resolvedRows;
-    let resolvedSheetName = sheetName;
-    let resolvedFileName = fileName;
-
-    const isObjectArrayMode =
-        Array.isArray(headers) &&
-        (!Array.isArray(rows) ||
-            (headers.length > 0 && typeof headers[0] === 'object' && headers[0] !== null && !Array.isArray(headers[0])));
-
-    if (isObjectArrayMode) {
-        const objects = headers;
-        resolvedHeaders = objects.length > 0 && objects[0] && typeof objects[0] === 'object'
-            ? Object.keys(objects[0])
-            : [];
-        resolvedRows = objects.map((obj) =>
-            resolvedHeaders.map((k) => (obj && obj[k] !== undefined && obj[k] !== null ? obj[k] : ''))
-        );
-        resolvedFileName = typeof rows === 'string' && rows.trim() ? rows : fileName;
-        resolvedSheetName =
-            typeof sheetName === 'string' && sheetName.trim() && sheetName !== 'الكشف'
-                ? sheetName
-                : (typeof rows === 'string' && rows.trim() ? rows : 'الكشف');
-    } else {
-        resolvedHeaders = Array.isArray(headers) ? headers : [];
-        resolvedRows = Array.isArray(rows) ? rows : [];
-    }
-
-    const safeSheetName = sanitizeSheetName(resolvedSheetName);
-    const safeFileName = sanitizeFileName(resolvedFileName);
-
     // Convert array of arrays to sheet
-    const wsData = [resolvedHeaders, ...resolvedRows];
+    const wsData = [headers, ...rows];
     const ws = XLSX.utils.aoa_to_sheet(wsData);
 
     // Set sheet view to Right-To-Left (RTL) for Arabic language
@@ -74,10 +17,9 @@ export const exportToExcelGeneric = (headers, rows, sheetName = 'الكشف', fi
     ws['!views'].push({ RTL: true });
 
     // Auto-fit column widths based on longest value in each column
-    const colWidths = resolvedHeaders.map((header, colIdx) => {
+    const colWidths = headers.map((header, colIdx) => {
         let maxLen = header ? header.toString().length : 8;
-        resolvedRows.forEach(row => {
-            if (!Array.isArray(row)) return;
+        rows.forEach(row => {
             const cellVal = row[colIdx];
             if (cellVal !== undefined && cellVal !== null) {
                 const len = cellVal.toString().length;
@@ -91,17 +33,16 @@ export const exportToExcelGeneric = (headers, rows, sheetName = 'الكشف', fi
 
     // Create workbook and append the worksheet
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, safeSheetName);
+    XLSX.utils.book_append_sheet(wb, ws, sheetName);
 
     // Download the file
-    XLSX.writeFile(wb, `${safeFileName}.xlsx`);
+    XLSX.writeFile(wb, `${fileName}.xlsx`);
 };
 
 /**
  * Exports children list (directory) to Excel.
  */
-export const exportStudentsToExcel = (students = [], className = 'الكل') => {
-    const safeStudents = Array.isArray(students) ? students : [];
+export const exportStudentsToExcel = (students, className = 'الكل') => {
     const headers = [
         'م',
         'كود المخدوم',
@@ -118,10 +59,9 @@ export const exportStudentsToExcel = (students = [], className = 'الكل') => 
         'حضور الخدمة'
     ];
 
-    const today = new Date();
-    const monthKey = `${String(today.getMonth() + 1).padStart(2, '0')}-${today.getFullYear()}`;
-
-    const rows = safeStudents.map((s, idx) => {
+    const rows = students.map((s, idx) => {
+        const today = new Date();
+        const monthKey = `${String(today.getMonth() + 1).padStart(2, '0')}-${today.getFullYear()}`;
         const hasConfessed = s.confessions?.[monthKey]?.status === true;
 
         const parentItems = [];
@@ -165,21 +105,19 @@ export const exportStudentsToExcel = (students = [], className = 'الكل') => 
             s.birthDate || '',
             s.points || 0,
             hasConfessed ? 'اعترف ✅' : 'لم يعترف ❌',
-            Array.isArray(s.liturgyAttendance) ? s.liturgyAttendance.length : 0,
-            Array.isArray(s.attendance) ? s.attendance.length : 0
+            s.liturgyAttendance ? s.liturgyAttendance.length : 0,
+            s.attendance ? s.attendance.length : 0
         ];
     });
 
     const filePrefix = className === 'الكل' ? 'كشف_المخدومين_الكل' : `كشف_مخدومين_فصل_${className}`;
-    exportToExcelGeneric(headers, rows, 'قائمة المخدومين', `${filePrefix}_${getLocalDateStr()}`);
+    exportToExcelGeneric(headers, rows, 'قائمة المخدومين', `${filePrefix}_${new Date().toISOString().split('T')[0]}`);
 };
 
 /**
  * Exports attendance records to Excel.
  */
-export const exportAttendanceToExcel = (students = [], className = 'الكل', dateStr = '') => {
-    const safeStudents = Array.isArray(students) ? students : [];
-    const cleanDate = String(dateStr || '').trim();
+export const exportAttendanceToExcel = (students, className = 'الكل', dateStr = '') => {
     const headers = [
         'م',
         'كود التعريف',
@@ -191,10 +129,10 @@ export const exportAttendanceToExcel = (students = [], className = 'الكل', d
         'رقم التليفون'
     ];
 
-    const rows = safeStudents.map((s, idx) => {
+    const rows = students.map((s, idx) => {
         // Check if student attended today based on date string
-        const attendedToday = Boolean(cleanDate) && Array.isArray(s.attendance) && s.attendance.some(d => typeof d === 'string' && d.startsWith(cleanDate));
-        const attendedLiturgyToday = Boolean(cleanDate) && Array.isArray(s.liturgyAttendance) && s.liturgyAttendance.some(d => typeof d === 'string' && d.startsWith(cleanDate));
+        const attendedToday = s.attendance?.some(d => d.startsWith(dateStr)) || false;
+        const attendedLiturgyToday = s.liturgyAttendance?.some(d => d.startsWith(dateStr)) || false;
 
         return [
             idx + 1,
@@ -204,19 +142,18 @@ export const exportAttendanceToExcel = (students = [], className = 'الكل', d
             s.assignedClass || '',
             attendedToday ? 'حاضر ✅' : 'غائب ❌',
             attendedLiturgyToday ? 'حاضر ✅' : 'غائب ❌',
-            s.phones && s.phones.filter(Boolean).length > 0 ? s.phones.filter(Boolean).join('، ') : (s.phone || '')
+            s.phone || ''
         ];
     });
 
     const filePrefix = className === 'الكل' ? 'كشف_حضور_الكل' : `كشف_حضور_فصل_${className}`;
-    exportToExcelGeneric(headers, rows, 'كشف حضور وغياب', `${filePrefix}_${cleanDate || getLocalDateStr()}`);
+    exportToExcelGeneric(headers, rows, 'كشف حضور وغياب', `${filePrefix}_${dateStr}`);
 };
 
 /**
  * Exports class servants list to Excel.
  */
-export const exportServantsToExcel = (servants = [], className = 'الكل') => {
-    const safeServants = Array.isArray(servants) ? servants : [];
+export const exportServantsToExcel = (servants, className = 'الكل') => {
     const headers = [
         'م',
         'الاسم',
@@ -227,18 +164,18 @@ export const exportServantsToExcel = (servants = [], className = 'الكل') => 
         'حالة الحساب'
     ];
 
-    const rows = safeServants.map((s, idx) => [
+    const rows = servants.map((s, idx) => [
         idx + 1,
         s.name || '',
         s.role || 'خادم',
         s.phone || '',
         s.assignedStage || '',
-        Array.isArray(s.myClasses) ? s.myClasses.join('، ') : (s.assignedClass || ''),
+        s.myClasses ? s.myClasses.join('، ') : (s.assignedClass || ''),
         s.isActive !== false ? 'نشط' : 'غير نشط'
     ]);
 
     const filePrefix = className === 'الكل' ? 'كشف_خدام_الكل' : `كشف_خدام_فصل_${className}`;
-    exportToExcelGeneric(headers, rows, 'قائمة خدام مدارس الأحد', `${filePrefix}_${getLocalDateStr()}`);
+    exportToExcelGeneric(headers, rows, 'قائمة خدام مدارس الأحد', `${filePrefix}_${new Date().toISOString().split('T')[0]}`);
 };
 
 /**

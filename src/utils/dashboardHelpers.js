@@ -7,17 +7,16 @@
 
 // ── 1. تطبيع النص العربي ─────────────────────────────────────────────────────
 export const normalizeArabic = (str) => {
-    if (str === null || str === undefined) return '';
-    return String(str)
-        .replace(/[\u064B-\u0652\u0640]/g, '')
-        .replace(/[أإآٱا]/g, 'ا')
+    if (!str) return '';
+    return str
+        .replace(/[أإآا]/g, 'ا')
         .replace(/[ىي]/g, 'ي')
         .replace(/[ةه]/g, 'ه')
         .trim();
 };
 
 export const convertArabicNumerals = (s) =>
-    String(s ?? '').replace(/[٠١٢٣٤٥٦٧٨٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
+    String(s || '').replace(/[٠١٢٣٤٥٦٧٨٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
 
 // ── 2. تنظيف تاريخ الميلاد من أي صيغة ممكنة ──────────────────────────────
 export const sanitizeBirthDate = (rawDate, stage) => {
@@ -25,51 +24,46 @@ export const sanitizeBirthDate = (rawDate, stage) => {
     const str = String(rawDate).trim();
     if (!str) return '';
 
+    const convertArabicNumerals = (s) =>
+        s.replace(/[٠١٢٣٤٥٦٧٨٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
+
+    const cleanArabicText = (text) =>
+        text
+            .replace(/[أإآا]/g, 'ا')
+            .replace(/[ىي]/g, 'ي')
+            .replace(/[ةه]/g, 'ه')
+            .trim();
+
     const getApproximateYearForStage = (stg) => {
         const currentYear = new Date().getFullYear();
-        const normStage = normalizeArabic(stg || '');
+        const normStage = cleanArabicText(stg || '');
         if (normStage.includes('حضانه') || normStage.includes('ملائكه')) return currentYear - 4;
-        if (normStage.includes('ابتدائي')) return currentYear - 9;
-        if (normStage.includes('اعدادي')) return currentYear - 13;
-        if (normStage.includes('ثانوي')) return currentYear - 16;
+        if (normStage.includes('ابتدائي') || normStage.includes('ابتدائى')) return currentYear - 9;
+        if (normStage.includes('اعدادي') || normStage.includes('اعدادى')) return currentYear - 13;
+        if (normStage.includes('ثانوي') || normStage.includes('ثانوى')) return currentYear - 16;
         return currentYear - 10;
     };
 
-    const cleanedStr = convertArabicNumerals(str);
-    const normalized = cleanedStr.replace(/[/\\]/g, '-');
+    let cleanedStr = convertArabicNumerals(str);
+    let normalized = cleanedStr.replace(/[/\\]/g, '-');
 
-    // Excel serial number (UTC epoch to avoid local timezone drift)
+    // Excel serial number
     if (/^\d{5}$/.test(normalized)) {
         const excelDate = Number(normalized);
         const dateObj = new Date((excelDate - 25569) * 86400 * 1000);
-        if (!Number.isNaN(dateObj.getTime())) {
-            const y = dateObj.getUTCFullYear();
-            const m = String(dateObj.getUTCMonth() + 1).padStart(2, '0');
-            const d = String(dateObj.getUTCDate()).padStart(2, '0');
-            return `${y}-${m}-${d}`;
-        }
+        if (!isNaN(dateObj.getTime())) return dateObj.toISOString().split('T')[0];
     }
 
-    // YYYY-MM-DD (or YYYY-DD-MM when middle segment > 12)
+    // YYYY-MM-DD
     if (/^\d{4}-\d{1,2}-\d{1,2}$/.test(normalized)) {
-        const [y, rawM, rawD] = normalized.split('-');
-        let m = Number(rawM);
-        let d = Number(rawD);
-        if (m > 12 && d <= 12) {
-            [m, d] = [d, m];
-        }
-        return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+        const [y, m, d] = normalized.split('-');
+        return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
     }
 
-    // DD-MM-YYYY (or MM-DD-YYYY when middle segment > 12)
+    // DD-MM-YYYY
     if (/^\d{1,2}-\d{1,2}-\d{4}$/.test(normalized)) {
-        const [rawD, rawM, y] = normalized.split('-');
-        let d = Number(rawD);
-        let m = Number(rawM);
-        if (m > 12 && d <= 12) {
-            [m, d] = [d, m];
-        }
-        return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+        const [d, m, y] = normalized.split('-');
+        return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
     }
 
     // Arabic Month Names
@@ -90,10 +84,10 @@ export const sanitizeBirthDate = (rawDate, stage) => {
 
     const normalizedMonthsMap = {};
     Object.keys(rawMonthsMap).forEach(key => {
-        normalizedMonthsMap[normalizeArabic(key)] = rawMonthsMap[key];
+        normalizedMonthsMap[cleanArabicText(key)] = rawMonthsMap[key];
     });
 
-    const normInput = normalizeArabic(cleanedStr.toLowerCase());
+    const normInput = cleanArabicText(cleanedStr.toLowerCase());
     const monthKeys = Object.keys(normalizedMonthsMap).sort((a, b) => b.length - a.length);
     let matchedMonthNum = null;
     let matchedMonthKey = null;
@@ -154,12 +148,7 @@ export const sanitizeBirthDate = (rawDate, stage) => {
     }
 
     const parsed = new Date(normalized);
-    if (!Number.isNaN(parsed.getTime())) {
-        const y = parsed.getFullYear();
-        const m = String(parsed.getMonth() + 1).padStart(2, '0');
-        const d = String(parsed.getDate()).padStart(2, '0');
-        return `${y}-${m}-${d}`;
-    }
+    if (!isNaN(parsed.getTime())) return parsed.toISOString().split('T')[0];
 
     return str;
 };
@@ -175,8 +164,6 @@ export const autoDetectMappings = (headers) => {
         fatherPhone: '',
         motherPhone: ''
     };
-
-    if (!Array.isArray(headers)) return mappings;
 
     headers.forEach(h => {
         const cleanH = normalizeArabic(String(h || ''));
@@ -207,50 +194,65 @@ export const autoDetectMappings = (headers) => {
     return mappings;
 };
 
-// ── 4. حساب streak المواظبة ──────────────────────────────────────────────────
-const parseLocalDate = (d) => {
-    if (!d) return null;
-    if (typeof d === 'string') {
-        const match = d.trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-        if (match) {
-            const dt = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
-            return Number.isNaN(dt.getTime()) ? null : dt;
-        }
+// ── 4. حساب streak المواظبة (نظام الـ 4 أسابيع والشعلة) ──────────────────────────
+export const parseLocalDate = (dateInput) => {
+    if (!dateInput) return null;
+    if (dateInput instanceof Date) {
+        const d = new Date(dateInput);
+        d.setHours(0, 0, 0, 0);
+        return isNaN(d.getTime()) ? null : d;
     }
-    const dt = d?.toDate ? d.toDate() : new Date(d);
-    if (Number.isNaN(dt.getTime())) return null;
-    dt.setHours(0, 0, 0, 0);
-    return dt;
+    const str = String(dateInput).trim().split('T')[0];
+    const parts = str.split('-');
+    if (parts.length >= 3) {
+        const y = Number(parts[0]);
+        const m = Number(parts[1]) - 1;
+        const d = Number(parts[2]);
+        const dt = new Date(y, m, d, 0, 0, 0, 0);
+        return isNaN(dt.getTime()) ? null : dt;
+    }
+    const fallback = new Date(dateInput);
+    fallback.setHours(0, 0, 0, 0);
+    return isNaN(fallback.getTime()) ? null : fallback;
 };
 
-export const calculateStreak = (dates) => {
-    if (!Array.isArray(dates) || dates.length === 0) return 0;
+export const calculateStreak = (dates, referenceDate = new Date()) => {
+    if (!dates || dates.length === 0) return 0;
 
-    const sortedDates = dates
+    const validDates = dates
         .map(parseLocalDate)
         .filter(Boolean)
-        .sort((a, b) => b - a);
+        .sort((a, b) => b.getTime() - a.getTime());
 
-    if (sortedDates.length === 0) return 0;
+    if (validDates.length === 0) return 0;
 
-    let streak = 0;
-    let current = sortedDates[0];
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const ref = parseLocalDate(referenceDate) || new Date();
+    ref.setHours(0, 0, 0, 0);
 
-    const diffDays = Math.round((today - current) / (1000 * 60 * 60 * 24));
-    if (diffDays > 8) return 0;
+    const latest = validDates[0];
+    const diffDays = Math.round((ref.getTime() - latest.getTime()) / (1000 * 60 * 60 * 24));
 
-    streak = 1;
-    for (let i = 1; i < sortedDates.length; i++) {
-        const prev = sortedDates[i];
-        const diff = Math.round((current - prev) / (1000 * 60 * 60 * 24));
+    // إذا مر أكثر من 7 أيام (مثلاً يوم السبت بعد الجمعة حيث diffDays = 8):
+    // تتلغي الشعلة ليلة الجمعة الساعة 12 منتصف الليل (مع بداية السبت)
+    if (diffDays > 7) {
+        return 0;
+    }
+
+    let streak = 1;
+    let current = latest;
+
+    for (let i = 1; i < validDates.length; i++) {
+        const prev = validDates[i];
+        const diff = Math.round((current.getTime() - prev.getTime()) / (1000 * 60 * 60 * 24));
+
         if (diff >= 6 && diff <= 8) {
             streak++;
             current = prev;
         } else if (diff < 6) {
+            // نفس الأسبوع (تكرار أو حضور قداس)، نتخطى
             continue;
         } else {
+            // انقطاع في المواظبة
             break;
         }
     }
@@ -258,9 +260,121 @@ export const calculateStreak = (dates) => {
     return streak;
 };
 
-export const getEffectiveStreak = (student) => {
+export const getEffectiveStreak = (student, referenceDate = new Date()) => {
     if (!student) return 0;
-    return calculateStreak(student.attendance || []);
+    return calculateStreak(student.attendance || [], referenceDate);
+};
+
+/**
+ * حساب تفاصيل المكافأة لكل محطة من مضاعفات الـ 4 أسابيع:
+ * - المحطة الفردية (1 = 4 أسابيع، 3 = 12 أسبوع، 5 = 20 أسبوع...): مكافأة الـ 4 أسابيع (افتراضياً 25 صفة)
+ * - المحطة الزوجية (2 = 8 أسابيع، 4 = 16 أسبوع، 6 = 24 أسبوع...): مكافأة الـ 8 أسابيع (افتراضياً 50 صفة)
+ */
+export const getStreakMilestoneInfo = (milestoneNumber, config = {}) => {
+    const num = Math.max(1, Number(milestoneNumber) || 1);
+    const fourWeeksPoints = config?.fourWeeksPoints !== undefined && config?.fourWeeksPoints !== ''
+        ? Number(config.fourWeeksPoints)
+        : 25;
+    const eightWeeksPoints = config?.eightWeeksPoints !== undefined && config?.eightWeeksPoints !== ''
+        ? Number(config.eightWeeksPoints)
+        : 50;
+    const isEightWeeks = num % 2 === 0;
+    const points = isEightWeeks ? eightWeeksPoints : fourWeeksPoints;
+    const cycleWeeks = isEightWeeks ? 8 : 4;
+    const cycleLabel = isEightWeeks ? '8 أسابيع' : '4 أسابيع';
+    const totalWeeks = num * 4;
+
+    return {
+        milestoneNumber: num,
+        isEightWeeks,
+        points,
+        cycleWeeks,
+        cycleLabel,
+        totalWeeks,
+        fourWeeksPoints,
+        eightWeeksPoints
+    };
+};
+
+/**
+ * حساب موقع الطالب الحالي داخل دورة الـ (4 أسابيع ثم 8 أسابيع ثم تعاد من الـ 4 أسابيع عند الأسبوع 9..12 وهكذا)
+ */
+export const getStreakCycleProgress = (effectiveStreak, config = {}) => {
+    const streak = Math.max(0, Number(effectiveStreak) || 0);
+    const fourWeeksPoints = config?.fourWeeksPoints !== undefined && config?.fourWeeksPoints !== ''
+        ? Number(config.fourWeeksPoints)
+        : 25;
+    const eightWeeksPoints = config?.eightWeeksPoints !== undefined && config?.eightWeeksPoints !== ''
+        ? Number(config.eightWeeksPoints)
+        : 50;
+
+    if (streak === 0) {
+        return {
+            streak: 0,
+            cycleStreak: 0,
+            targetWeeks: 4,
+            targetLabel: '4 أسابيع',
+            targetPoints: fourWeeksPoints,
+            remainingWeeks: 4,
+            cycleRound: 1
+        };
+    }
+
+    const cycleStreak = ((streak - 1) % 8) + 1; // 1..8
+    const cycleRound = Math.floor((streak - 1) / 8) + 1;
+    const isEightWeeksPhase = cycleStreak > 4;
+    const targetWeeks = isEightWeeksPhase ? 8 : 4;
+    const targetLabel = isEightWeeksPhase ? '8 أسابيع' : '4 أسابيع';
+    const targetPoints = isEightWeeksPhase ? eightWeeksPoints : fourWeeksPoints;
+    const remainingWeeks = targetWeeks - cycleStreak;
+
+    return {
+        streak,
+        cycleStreak,
+        targetWeeks,
+        targetLabel,
+        targetPoints,
+        remainingWeeks,
+        isEightWeeksPhase,
+        cycleRound
+    };
+};
+
+export const evaluateStreakAndGiftsOnAttendance = (student, newAttendance, consecutiveGiftEnabled, referenceDate = new Date()) => {
+    const currentAttendance = student?.attendance || [];
+    const currentGifts = student?.pendingGifts || 0;
+
+    if (!consecutiveGiftEnabled) {
+        return {
+            newStreak: student?.attendanceStreak || 0,
+            newGifts: currentGifts
+        };
+    }
+
+    const currentStreak = calculateStreak(currentAttendance, referenceDate);
+    const newStreak = calculateStreak(newAttendance, referenceDate);
+    let newGifts = currentGifts;
+
+    // إضافة هدية عند الوصول لمضاعف 4 جديد
+    if (newStreak > currentStreak && newStreak > 0 && newStreak % 4 === 0) {
+        newGifts = currentGifts + 1;
+    }
+    // حالة تعويضية: إذا حقق الطالب 4 أسابيع متتالية ولم تكن مسجلة له أي هدية سابقة ولم يستلمها
+    else if (
+        newStreak >= 4 &&
+        newStreak % 4 === 0 &&
+        currentGifts === 0 &&
+        (student?.attendanceStreak || 0) < newStreak &&
+        (student?.consecutiveGiftsClaimed || 0) < Math.floor(newStreak / 4)
+    ) {
+        newGifts = 1;
+    }
+    // خصم الهدية غير المستلمة عند إلغاء الأسبوع الرابع
+    else if (newStreak < currentStreak && currentStreak > 0 && currentStreak % 4 === 0) {
+        newGifts = Math.max(0, currentGifts - 1);
+    }
+
+    return { newStreak, newGifts };
 };
 
 // ── 5. الكود الأساسي للمرحلة ─────────────────────────────────────────────────
@@ -290,12 +404,13 @@ export const getBaseCodeForStage = (stage, existingStages = []) => {
 // ── 6. تحويل اسم الفصل لـ ID آمن في Firestore ────────────────────────────────
 export const getSafeClassId = (className) => {
     if (!className) return '';
-    return String(className).replace(/\//g, '-');
+    return className.replace(/\//g, '-');
 };
 
 // ── 7. تصفية المخدومين حسب صلاحيات الخادم ─────────────────────────────────────
-export const filterStudentsForServant = (list, servantData, authorizedClasses = []) => {
-    if (!servantData || !Array.isArray(list)) return [];
+export const filterStudentsForServant = (list, servantData) => {
+    if (!Array.isArray(list)) return [];
+    if (!servantData) return list;
 
     // 1. أمين عام أو خادم عام أو أدمن يرى جميع المخدومين
     const roleNorm = servantData.role ? normalizeArabic(servantData.role) : '';
@@ -305,10 +420,7 @@ export const filterStudentsForServant = (list, servantData, authorizedClasses = 
         roleNorm === 'امين عام' ||
         roleNorm === 'خادم عام' ||
         roleNorm === 'عام' ||
-        roleNorm === 'admin' ||
-        roleNorm.includes('امين عام') ||
-        roleNorm.includes('خادم عام') ||
-        roleNorm.includes('امين خدمه')
+        roleNorm === 'admin'
     ) {
         return list;
     }
@@ -320,9 +432,7 @@ export const filterStudentsForServant = (list, servantData, authorizedClasses = 
             try {
                 const parsed = JSON.parse(field);
                 if (Array.isArray(parsed)) return parsed;
-            } catch {
-                /* plain string rather than JSON */
-            }
+            } catch {}
             if (field.includes(',')) return field.split(',').map(s => s.trim());
             return [field];
         }
@@ -356,7 +466,6 @@ export const filterStudentsForServant = (list, servantData, authorizedClasses = 
         ...parseField(servantData.myClasses),
         ...parseField(servantData.managedClasses),
         ...parseField(servantData.assignedClasses),
-        ...(Array.isArray(authorizedClasses) ? authorizedClasses : []),
         ...(servantData.assignedClass ? [servantData.assignedClass] : []),
         ...(servantData.assignment ? [servantData.assignment] : [])
     ].filter(Boolean);
@@ -372,6 +481,5 @@ export const filterStudentsForServant = (list, servantData, authorizedClasses = 
         return list.filter(s => normalizeArabic(s.schoolGrade || '') === normStage);
     }
 
-    // Fail-closed: unassigned non-admin servants should not see the entire church list
-    return [];
+    return list;
 };

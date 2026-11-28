@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { doc, onSnapshot, updateDoc, db, collection, setDoc } from '../firebase';
-import { Save, ArrowRight, ClipboardList, Activity, CheckCircle2 } from 'lucide-react';
+import { Save, ArrowRight, ClipboardList, Activity, Phone, CheckCircle2, ChevronLeft, User, Sparkles } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { getLastFridayDate } from '../utils/dateHelpers';
 
@@ -25,19 +25,19 @@ const getCleanCreatedAtTime = (s) => {
         }
         return new Date(s.createdAt).getTime();
     } catch (e) {
-        console.error('Error parsing createdAt:', e);
+        console.error("Error parsing createdAt:", e);
         return 0;
     }
 };
 
 const isServantActiveInWeek = (s, fridayStr) => {
     const createdTime = getCleanCreatedAtTime(s);
-    if (createdTime === 0) return true;
-
+    if (createdTime === 0) return true; // default active
+    
     const parts = fridayStr.split('-');
     const friday = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
     friday.setHours(23, 59, 59, 999);
-
+    
     return createdTime <= friday.getTime();
 };
 
@@ -53,7 +53,7 @@ const getFridayKeyForDate = (dateObj) => {
         const m = String(friday.getMonth() + 1).padStart(2, '0');
         const day = String(friday.getDate()).padStart(2, '0');
         return `${y}-${m}-${day}`;
-    } catch {
+    } catch (e) {
         return '';
     }
 };
@@ -61,41 +61,41 @@ const getFridayKeyForDate = (dateObj) => {
 const generateWeeks = () => {
     const weeks = [];
     const today = new Date();
-
+    
     const currentFridayKey = getLastFridayDate(today);
     const parts = currentFridayKey ? currentFridayKey.split('-') : [];
-    const currentFriday = parts.length === 3
-        ? new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]))
+    const currentFriday = parts.length === 3 
+        ? new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])) 
         : new Date();
     currentFriday.setHours(23, 59, 59, 999);
-
+    
     const minFriday = new Date(2026, 5, 19); // Friday June 19, 2026
     minFriday.setHours(0, 0, 0, 0);
-
+    
     for (let i = 0; i < 52; i++) {
         const friday = new Date(currentFriday);
         friday.setDate(currentFriday.getDate() - (i * 7));
         friday.setHours(23, 59, 59, 999);
-
+        
         if (friday.getTime() < minFriday.getTime()) {
             break;
         }
-
+        
         const saturday = new Date(friday);
         saturday.setDate(friday.getDate() - 6);
         saturday.setHours(0, 0, 0, 0);
-
+        
         const y = friday.getFullYear();
         const m = String(friday.getMonth() + 1).padStart(2, '0');
         const dStr = String(friday.getDate()).padStart(2, '0');
         const fridayStr = `${y}-${m}-${dStr}`;
-
+        
         const options = { month: 'short', day: 'numeric' };
         const label = `أسبوع الجمعة ${friday.toLocaleDateString('ar-EG', options)} (${saturday.toLocaleDateString('ar-EG', options)} - ${friday.toLocaleDateString('ar-EG', options)})`;
-
+        
         weeks.push({
             key: fridayStr,
-            label,
+            label: label,
             fridayDate: friday,
             saturdayDate: saturday
         });
@@ -107,21 +107,21 @@ const getFridaysInMonth = (year, month) => {
     const fridays = [];
     const minFriday = new Date(2026, 5, 19); // Friday June 19, 2026
     minFriday.setHours(0, 0, 0, 0);
-
+    
     const date = new Date(year, month - 1, 1);
     while (date.getDay() !== 5) {
         date.setDate(date.getDate() + 1);
     }
-
+    
     while (date.getMonth() === month - 1) {
         const y = date.getFullYear();
         const m = String(date.getMonth() + 1).padStart(2, '0');
         const dStr = String(date.getDate()).padStart(2, '0');
         const fridayStr = `${y}-${m}-${dStr}`;
-
+        
         const tempDate = new Date(date);
         tempDate.setHours(0, 0, 0, 0);
-
+        
         if (tempDate.getTime() >= minFriday.getTime()) {
             fridays.push(fridayStr);
         }
@@ -163,26 +163,24 @@ export default function ServantFollowUpReport() {
             }
             setLoading(false);
         }, (err) => {
-            console.error('Error fetching servant profile:', err);
+            console.error("Error fetching servant profile:", err);
             setLoading(false);
         });
 
         return () => unsub();
-    }, [authServant, authLoading, navigate]);
+    }, [authServant?.id, authLoading, navigate]);
 
-    // Fetch active (non-deleted) students to aggregate visitation data
+    // Fetch students to aggregate visitation data
     useEffect(() => {
         const unsub = onSnapshot(collection(db, 'students'), (snap) => {
             const list = [];
-            snap.forEach((docSnap) => {
-                const data = docSnap.data();
-                if (data.isDeleted === true) return;
-                list.push({ id: docSnap.id, ...data });
+            snap.forEach(docSnap => {
+                list.push({ id: docSnap.id, ...docSnap.data() });
             });
             setStudents(list);
             setStudentsLoading(false);
         }, (error) => {
-            console.error('Error fetching students:', error);
+            console.error("Error fetching students:", error);
             setStudentsLoading(false);
         });
         return unsub;
@@ -212,12 +210,12 @@ export default function ServantFollowUpReport() {
     const monthlyStats = useMemo(() => {
         const fCount = activeFridays.length;
         if (fCount === 0) return { service: 0, liturgy: 0, meeting: 0, prep: 0, fCount: 0 };
-
+        
         let service = 0;
         let liturgy = 0;
         let meeting = 0;
         let prep = 0;
-
+        
         activeFridays.forEach(fKey => {
             const data = servant?.weeklyFollowUp?.[fKey] || {};
             if (data.attendanceService) service++;
@@ -225,7 +223,7 @@ export default function ServantFollowUpReport() {
             if (data.attendanceMeeting) meeting++;
             if (data.preparation) prep++;
         });
-
+        
         return {
             service,
             liturgy,
@@ -245,7 +243,7 @@ export default function ServantFollowUpReport() {
 
         const isMatchServant = (record) => {
             if (!record) return false;
-
+            
             const servantIdStr = String(servant.id || '').trim();
             const servantCode = String(servant.code || servant.servantCode || servant.id || '').trim();
             const rawName = typeof servant.name === 'object' ? servant.name?.name : servant.name;
@@ -256,12 +254,14 @@ export default function ServantFollowUpReport() {
             const recordServantId = String(record.servantId || '').trim();
             const recordServantName = String(record.servantName || '').trim();
 
+            // 1. Direct ID / Code / UID matching
             if (recordServantId) {
                 if (servantIdStr && recordServantId === servantIdStr) return true;
                 if (servantCode && recordServantId === servantCode) return true;
                 if (servantUid && recordServantId === servantUid) return true;
             }
 
+            // 2. Array of IDs (for home visitation partners)
             if (Array.isArray(record.visitedByIds) && record.visitedByIds.some(vId => {
                 const sVId = String(vId || '').trim();
                 return (servantIdStr && sVId === servantIdStr) || (servantCode && sVId === servantCode) || (servantUid && sVId === servantUid);
@@ -269,6 +269,7 @@ export default function ServantFollowUpReport() {
                 return true;
             }
 
+            // 3. Array of servant names (visitedBy) with Arabic Normalization
             if (Array.isArray(record.visitedBy) && record.visitedBy.some(nameStr => {
                 if (!nameStr) return false;
                 const normNameStr = normalizeArabic(nameStr);
@@ -279,6 +280,7 @@ export default function ServantFollowUpReport() {
                 return true;
             }
 
+            // 4. Servant name string (servantName) - handle "Name - Code" format with Arabic Normalization
             if (recordServantName) {
                 const normRecordName = normalizeArabic(recordServantName);
                 if (normServantName && normRecordName.includes(normServantName)) return true;
@@ -428,7 +430,7 @@ export default function ServantFollowUpReport() {
 
     const handleToggleWeeklyFollowUp = async (weekKey, field, currentValue) => {
         if (!servant?.id || servant.allowSelfFollowUp === false) return;
-
+        
         const updatedWeeklyFollowUp = {
             ...(servant.weeklyFollowUp || {}),
             [weekKey]: {
@@ -437,6 +439,7 @@ export default function ServantFollowUpReport() {
             }
         };
 
+        // Update local state immediately for instant responsive UI
         setServant(prev => ({
             ...prev,
             weeklyFollowUp: updatedWeeklyFollowUp
@@ -454,7 +457,7 @@ export default function ServantFollowUpReport() {
             if (targetData.attendanceLiturgy) activities.push('حضور القداس');
             if (targetData.attendanceMeeting) activities.push('حضور اجتماع الخدام');
             if (targetData.preparation) activities.push('التحضير للدرس');
-
+            
             setDoc(doc(db, 'servantActivityLogs', `${servant.id}_${weekKey}`), {
                 servantId: String(servant?.id || servant?.code || ''),
                 servantName: typeof servant?.name === 'object' ? servant?.name?.name : (servant?.name || ''),
@@ -467,7 +470,7 @@ export default function ServantFollowUpReport() {
                 submittedAt: new Date().toISOString()
             }, { merge: true }).catch(() => {});
         } catch (error) {
-            console.error('Error updating weekly follow-up:', error);
+            console.error("Error updating weekly follow-up:", error);
             alert('حدث خطأ أثناء تحديث المتابعة');
         }
     };
@@ -483,7 +486,7 @@ export default function ServantFollowUpReport() {
                 if (targetData.attendanceLiturgy) activities.push('حضور القداس');
                 if (targetData.attendanceMeeting) activities.push('حضور اجتماع الخدام');
                 if (targetData.preparation) activities.push('التحضير للدرس');
-
+                
                 await setDoc(doc(db, 'servantActivityLogs', `${servant.id}_${selectedWeekKey}`), {
                     servantId: String(servant?.id || servant?.code || ''),
                     servantName: typeof servant?.name === 'object' ? servant?.name?.name : (servant?.name || ''),
@@ -500,7 +503,7 @@ export default function ServantFollowUpReport() {
             setSaveSuccess(true);
             setTimeout(() => setSaveSuccess(false), 3000);
         } catch (error) {
-            console.error('Error saving follow up:', error);
+            console.error("Error saving follow up:", error);
             alert('حدث خطأ أثناء حفظ التعديلات');
         } finally {
             setSaving(false);
@@ -572,6 +575,7 @@ export default function ServantFollowUpReport() {
 
             {/* Main Content Card */}
             <div className="bg-white dark:bg-[#1e293b] rounded-3xl p-6 sm:p-8 shadow-sm border border-slate-200 dark:border-slate-800 mb-8 space-y-8">
+                
                 {/* Header & Filter Controls */}
                 <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 pb-6 border-b border-slate-100 dark:border-slate-800">
                     <div className="flex items-center gap-3">
@@ -632,7 +636,7 @@ export default function ServantFollowUpReport() {
                     (() => {
                         const fData = servant?.weeklyFollowUp?.[selectedWeekKey] || {};
                         const isWeekActive = isServantActiveInWeek(servant, selectedWeekKey);
-
+                        
                         if (!isWeekActive) {
                             return (
                                 <div className="bg-slate-50 dark:bg-[#0f172a]/60 border border-slate-200 dark:border-slate-800 p-5 rounded-2xl text-slate-500 dark:text-slate-400 text-sm font-bold flex items-center gap-2">
@@ -651,70 +655,74 @@ export default function ServantFollowUpReport() {
                                     </div>
                                 )}
                                 <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
-                                    <div className="flex flex-col gap-2 p-5 bg-slate-50 dark:bg-[#0f172a]/60 border border-slate-200 dark:border-slate-800 rounded-2xl items-center text-center shadow-sm">
-                                        <span className="text-slate-600 dark:text-slate-300 font-bold text-sm">حضور الخدمة</span>
-                                        <button
-                                            type="button"
-                                            disabled={!isSelfFollowUpAllowed}
-                                            onClick={() => isSelfFollowUpAllowed && handleToggleWeeklyFollowUp(selectedWeekKey, 'attendanceService', !!fData.attendanceService)}
-                                            className={`mt-2 w-full inline-flex items-center justify-center px-4 py-2.5 rounded-xl font-black text-sm transition-all border-0 ${!isSelfFollowUpAllowed ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer active:scale-95'} ${
-                                                fData.attendanceService
-                                                ? 'bg-emerald-100 hover:bg-emerald-200 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400 shadow-sm'
-                                                : 'bg-slate-200 hover:bg-slate-300 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
-                                            }`}
-                                        >
-                                            {fData.attendanceService ? '✅ حضر' : '❌ غياب / لم يسجل'}
-                                        </button>
-                                    </div>
-
-                                    <div className="flex flex-col gap-2 p-5 bg-slate-50 dark:bg-[#0f172a]/60 border border-slate-200 dark:border-slate-800 rounded-2xl items-center text-center shadow-sm">
-                                        <span className="text-slate-600 dark:text-slate-300 font-bold text-sm">حضور القداس</span>
-                                        <button
-                                            type="button"
-                                            disabled={!isSelfFollowUpAllowed}
-                                            onClick={() => isSelfFollowUpAllowed && handleToggleWeeklyFollowUp(selectedWeekKey, 'attendanceLiturgy', !!fData.attendanceLiturgy)}
-                                            className={`mt-2 w-full inline-flex items-center justify-center px-4 py-2.5 rounded-xl font-black text-sm transition-all border-0 ${!isSelfFollowUpAllowed ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer active:scale-95'} ${
-                                                fData.attendanceLiturgy
-                                                ? 'bg-emerald-100 hover:bg-emerald-200 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400 shadow-sm'
-                                                : 'bg-slate-200 hover:bg-slate-300 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
-                                            }`}
-                                        >
-                                            {fData.attendanceLiturgy ? '✅ حضر' : '❌ غياب / لم يسجل'}
-                                        </button>
-                                    </div>
-
-                                    <div className="flex flex-col gap-2 p-5 bg-slate-50 dark:bg-[#0f172a]/60 border border-slate-200 dark:border-slate-800 rounded-2xl items-center text-center shadow-sm">
-                                        <span className="text-slate-600 dark:text-slate-300 font-bold text-sm">حضور اجتماع الخدام</span>
-                                        <button
-                                            type="button"
-                                            disabled={!isSelfFollowUpAllowed}
-                                            onClick={() => isSelfFollowUpAllowed && handleToggleWeeklyFollowUp(selectedWeekKey, 'attendanceMeeting', !!fData.attendanceMeeting)}
-                                            className={`mt-2 w-full inline-flex items-center justify-center px-4 py-2.5 rounded-xl font-black text-sm transition-all border-0 ${!isSelfFollowUpAllowed ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer active:scale-95'} ${
-                                                fData.attendanceMeeting
-                                                ? 'bg-emerald-100 hover:bg-emerald-200 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400 shadow-sm'
-                                                : 'bg-slate-200 hover:bg-slate-300 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
-                                            }`}
-                                        >
-                                            {fData.attendanceMeeting ? '✅ حضر' : '❌ غياب / لم يسجل'}
-                                        </button>
-                                    </div>
-
-                                    <div className="flex flex-col gap-2 p-5 bg-slate-50 dark:bg-[#0f172a]/60 border border-slate-200 dark:border-slate-800 rounded-2xl items-center text-center shadow-sm">
-                                        <span className="text-slate-600 dark:text-slate-300 font-bold text-sm">التحضير للدرس</span>
-                                        <button
-                                            type="button"
-                                            disabled={!isSelfFollowUpAllowed}
-                                            onClick={() => isSelfFollowUpAllowed && handleToggleWeeklyFollowUp(selectedWeekKey, 'preparation', !!fData.preparation)}
-                                            className={`mt-2 w-full inline-flex items-center justify-center px-4 py-2.5 rounded-xl font-black text-sm transition-all border-0 ${!isSelfFollowUpAllowed ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer active:scale-95'} ${
-                                                fData.preparation
-                                                ? 'bg-emerald-100 hover:bg-emerald-200 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400 shadow-sm'
-                                                : 'bg-slate-200 hover:bg-slate-300 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
-                                            }`}
-                                        >
-                                            {fData.preparation ? '✅ حضر' : '❌ غياب / لم يسجل'}
-                                        </button>
-                                    </div>
+                                {/* 1. حضور الخدمة */}
+                                <div className="flex flex-col gap-2 p-5 bg-slate-50 dark:bg-[#0f172a]/60 border border-slate-200 dark:border-slate-800 rounded-2xl items-center text-center shadow-xs">
+                                    <span className="text-slate-600 dark:text-slate-300 font-bold text-sm">حضور الخدمة</span>
+                                    <button
+                                        type="button"
+                                        disabled={!isSelfFollowUpAllowed}
+                                        onClick={() => isSelfFollowUpAllowed && handleToggleWeeklyFollowUp(selectedWeekKey, 'attendanceService', !!fData.attendanceService)}
+                                        className={`mt-2 w-full inline-flex items-center justify-center px-4 py-2.5 rounded-xl font-black text-sm transition-all border-0 ${!isSelfFollowUpAllowed ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer active:scale-95'} ${
+                                            fData.attendanceService
+                                            ? 'bg-emerald-100 hover:bg-emerald-200 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400 shadow-xs'
+                                            : 'bg-slate-200 hover:bg-slate-300 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                                        }`}
+                                    >
+                                        {fData.attendanceService ? '✅ حضر' : '❌ غياب / لم يسجل'}
+                                    </button>
                                 </div>
+
+                                {/* 2. حضور القداس */}
+                                <div className="flex flex-col gap-2 p-5 bg-slate-50 dark:bg-[#0f172a]/60 border border-slate-200 dark:border-slate-800 rounded-2xl items-center text-center shadow-xs">
+                                    <span className="text-slate-600 dark:text-slate-300 font-bold text-sm">حضور القداس</span>
+                                    <button
+                                        type="button"
+                                        disabled={!isSelfFollowUpAllowed}
+                                        onClick={() => isSelfFollowUpAllowed && handleToggleWeeklyFollowUp(selectedWeekKey, 'attendanceLiturgy', !!fData.attendanceLiturgy)}
+                                        className={`mt-2 w-full inline-flex items-center justify-center px-4 py-2.5 rounded-xl font-black text-sm transition-all border-0 ${!isSelfFollowUpAllowed ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer active:scale-95'} ${
+                                            fData.attendanceLiturgy
+                                            ? 'bg-emerald-100 hover:bg-emerald-200 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400 shadow-xs'
+                                            : 'bg-slate-200 hover:bg-slate-300 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                                        }`}
+                                    >
+                                        {fData.attendanceLiturgy ? '✅ حضر' : '❌ غياب / لم يسجل'}
+                                    </button>
+                                </div>
+
+                                {/* 3. حضور اجتماع الخدام */}
+                                <div className="flex flex-col gap-2 p-5 bg-slate-50 dark:bg-[#0f172a]/60 border border-slate-200 dark:border-slate-800 rounded-2xl items-center text-center shadow-xs">
+                                    <span className="text-slate-600 dark:text-slate-300 font-bold text-sm">حضور اجتماع الخدام</span>
+                                    <button
+                                        type="button"
+                                        disabled={!isSelfFollowUpAllowed}
+                                        onClick={() => isSelfFollowUpAllowed && handleToggleWeeklyFollowUp(selectedWeekKey, 'attendanceMeeting', !!fData.attendanceMeeting)}
+                                        className={`mt-2 w-full inline-flex items-center justify-center px-4 py-2.5 rounded-xl font-black text-sm transition-all border-0 ${!isSelfFollowUpAllowed ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer active:scale-95'} ${
+                                            fData.attendanceMeeting
+                                            ? 'bg-emerald-100 hover:bg-emerald-200 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400 shadow-xs'
+                                            : 'bg-slate-200 hover:bg-slate-300 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                                        }`}
+                                    >
+                                        {fData.attendanceMeeting ? '✅ حضر' : '❌ غياب / لم يسجل'}
+                                    </button>
+                                </div>
+
+                                {/* 4. التحضير للدرس */}
+                                <div className="flex flex-col gap-2 p-5 bg-slate-50 dark:bg-[#0f172a]/60 border border-slate-200 dark:border-slate-800 rounded-2xl items-center text-center shadow-xs">
+                                    <span className="text-slate-600 dark:text-slate-300 font-bold text-sm">التحضير للدرس</span>
+                                    <button
+                                        type="button"
+                                        disabled={!isSelfFollowUpAllowed}
+                                        onClick={() => isSelfFollowUpAllowed && handleToggleWeeklyFollowUp(selectedWeekKey, 'preparation', !!fData.preparation)}
+                                        className={`mt-2 w-full inline-flex items-center justify-center px-4 py-2.5 rounded-xl font-black text-sm transition-all border-0 ${!isSelfFollowUpAllowed ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer active:scale-95'} ${
+                                            fData.preparation
+                                            ? 'bg-emerald-100 hover:bg-emerald-200 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400 shadow-xs'
+                                            : 'bg-slate-200 hover:bg-slate-300 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                                        }`}
+                                    >
+                                        {fData.preparation ? '✅ حضر' : '❌ غياب / لم يسجل'}
+                                    </button>
+                                </div>
+                            </div>
                             </>
                         );
                     })()
@@ -741,7 +749,7 @@ export default function ServantFollowUpReport() {
                                 {statsList.map(st => {
                                     const pct = Math.round((st.value / monthlyStats.fCount) * 100);
                                     return (
-                                        <div key={st.label} className="bg-slate-50 dark:bg-[#0f172a]/60 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 flex flex-col justify-between shadow-sm">
+                                        <div key={st.label} className="bg-slate-50 dark:bg-[#0f172a]/60 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 flex flex-col justify-between shadow-xs">
                                             <span className="text-slate-800 dark:text-white font-bold text-sm mb-2 block">{st.label}</span>
                                             <div className="flex items-baseline gap-2 mb-3">
                                                 <span className="text-2xl font-black text-slate-900 dark:text-white">{pct}%</span>
@@ -774,7 +782,7 @@ export default function ServantFollowUpReport() {
 
                     {/* Summary Cards */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-6">
-                        <div className="bg-slate-50 dark:bg-[#0f172a]/60 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 flex flex-col justify-between relative overflow-hidden shadow-sm">
+                        <div className="bg-slate-50 dark:bg-[#0f172a]/60 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 flex flex-col justify-between relative overflow-hidden shadow-xs">
                             <div>
                                 <span className="text-slate-500 dark:text-slate-400 font-bold text-sm block mb-1">الافتقاد المنزلي</span>
                                 <h4 className="text-2xl font-black text-slate-900 dark:text-white">
@@ -784,7 +792,7 @@ export default function ServantFollowUpReport() {
                             <div className="absolute bottom-0 left-0 right-0 h-1.5 bg-gradient-to-r from-emerald-500 to-teal-600"></div>
                         </div>
 
-                        <div className="bg-slate-50 dark:bg-[#0f172a]/60 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 flex flex-col justify-between relative overflow-hidden shadow-sm">
+                        <div className="bg-slate-50 dark:bg-[#0f172a]/60 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 flex flex-col justify-between relative overflow-hidden shadow-xs">
                             <div>
                                 <span className="text-slate-500 dark:text-slate-400 font-bold text-sm block mb-1">الافتقاد التلفوني</span>
                                 <h4 className="text-2xl font-black text-slate-900 dark:text-white">
@@ -796,11 +804,11 @@ export default function ServantFollowUpReport() {
                     </div>
 
                     {/* Detailed Log Table */}
-                    <div className="bg-white dark:bg-[#1e293b] rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-sm">
+                    <div className="bg-white dark:bg-[#1e293b] rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-xs">
                         <div className="p-4 bg-slate-50 dark:bg-slate-900/60 border-b border-slate-200 dark:border-slate-800">
                             <h4 className="font-bold text-slate-800 dark:text-white text-sm">سجل تفاصيل الافتقاد</h4>
                         </div>
-
+                        
                         {studentsLoading ? (
                             <div className="p-8 text-center text-slate-400 font-bold text-sm">جاري تحميل بيانات الافتقاد...</div>
                         ) : (visitationActivity.homeVisits.length === 0 && visitationActivity.phoneVisits.length === 0) ? (
@@ -830,8 +838,8 @@ export default function ServantFollowUpReport() {
                                                 <td className="py-3.5 px-4 font-bold">{v.className}</td>
                                                 <td className="py-3.5 px-4 text-center">
                                                     <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-black ${
-                                                        v.type === 'home'
-                                                        ? 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-600 dark:text-emerald-400'
+                                                        v.type === 'home' 
+                                                        ? 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-600 dark:text-emerald-400' 
                                                         : 'bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400'
                                                     }`}>
                                                         {v.type === 'home' ? '🏠 زيارة منزلية' : '📞 مكالمة تلفونية'}
@@ -860,8 +868,8 @@ export default function ServantFollowUpReport() {
 
                 {/* Action Save Button */}
                 {isSelfFollowUpAllowed && (
-                    <button
-                        onClick={handleSaveAll}
+                    <button 
+                        onClick={handleSaveAll} 
                         disabled={saving}
                         className="w-full bg-blue-600 dark:bg-blue-500 text-white py-4 rounded-2xl font-black shadow-lg hover:bg-blue-700 dark:hover:bg-blue-600 transition-all flex items-center justify-center gap-2 text-lg active:scale-[0.99] cursor-pointer disabled:opacity-50"
                     >

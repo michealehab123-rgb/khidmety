@@ -1,19 +1,205 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
-import { collection, onSnapshot, doc, writeBatch, db, updateDoc, deleteField } from '../firebase';
+import { collection, onSnapshot, doc, writeBatch, db, query, where, updateDoc, deleteField, setDoc, getDoc, getDocFromCache } from '../firebase';
 import { useNavigate, useLocation, Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { Home, PhoneCall, CheckCircle, Clock, AlertCircle, Phone, MapPin, UserCheck, Calendar, Users, X, Printer, FileSpreadsheet, Undo2, Search, User, ZoomIn, Camera, Plus } from 'lucide-react';
+import { Home, PhoneCall, CheckCircle, XCircle, Clock, AlertCircle, Phone, MapPin, UserCheck, Calendar, Users, X, Printer, FileSpreadsheet, Undo2, Navigation, Search, FileText, Edit3, HelpCircle, User, ZoomIn, Plus, Camera, Lock, RefreshCw } from 'lucide-react';
 import { exportToExcelGeneric } from '../utils/excelExport';
 import { matchArabicText } from '../utils/arabicSearch';
 import PullToRefresh from '../components/PullToRefresh';
-import StudentPhotoModal from '../components/StudentPhotoModal';
-import { addPendingVisitationTask } from '../services/offlineQueue';
+import { addPendingVisitationTask, cancelOrUndoVisitationTask } from '../services/offlineQueue';
 import { playSuccessSound, triggerHapticSuccess } from '../utils/feedback';
 import { useQueryClient } from '@tanstack/react-query';
-import { STAGE_CLASS_MAP } from '../constants';
-import { normalizeArabic } from '../utils/dashboardHelpers';
+import StudentPhotoModal from '../components/StudentPhotoModal';
 
-const MODULE_LOAD_TIME = Date.now();
+const STAGE_CLASS_MAP = {
+    'ابتدائي': ['حضانة/ملائكة', 'أولى ابتدائى', 'ثانية ابتدائى', 'ثالثة ابتدائى', 'رابعة ابتدائى', 'خامسة ابتدائى', 'سادسة ابتدائي'],
+    'اعدادي': ['اولي اعدادي', 'تانيه اعدادي', 'تالته اعدادي'],
+    'ثانوي': ['اولي ثانوي', 'تانيه ثانوي', 'تالته ثانوي'],
+};
+
+const normalizeArabic = (str) => {
+    if (!str) return '';
+    return str
+        .replace(/[أإآا]/g, 'ا')
+        .replace(/[ىي]/g, 'ي')
+        .replace(/[ةه]/g, 'ه')
+        .trim();
+};
+
+const getDistributionDocId = (fridayStr, cls) => {
+    if (!fridayStr || !cls) return '';
+    const cleanClass = normalizeArabic(cls).replace(/[\/\s\\#?%*:]+/g, '_');
+    return `${fridayStr}_${cleanClass}`;
+};
+
+const isSameLocalDate = (isoStr, localDateStr) => {
+    if (!isoStr || !localDateStr) return false;
+    try {
+        const date = new Date(isoStr);
+        const y = date.getFullYear();
+        const m = String(date.getMonth() + 1).padStart(2, '0');
+        const d = String(date.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}` === localDateStr;
+    } catch (e) {
+        return false;
+    }
+};
+
+const getCleanCreatedAtTime = (st) => {
+    if (!st) return 0;
+    if (st.createdAt === null) return Date.now();
+    if (typeof st.createdAt === 'undefined') return 0;
+    if (typeof st.createdAt.toDate === 'function') return st.createdAt.toDate().getTime();
+    if (st.createdAt && typeof st.createdAt.seconds === 'number') {
+        return st.createdAt.seconds * 1000;
+    }
+    const t = new Date(st.createdAt).getTime();
+    return isNaN(t) ? 0 : t;
+};
+
+// بداية الفترة الخدمية الحالية / مسح الموقع 18/9/2026
+const SEASON_START_DATE = '2026-09-18';
+
+// عدد مرات الافتقاد المنزلي منذ بداية الموسم (يُستخدم لترتيب الأولوية)
+const getHomeVisitCountSinceSeason = (st) => {
+    if (!st) return 0;
+    const hv = st.homeVisitations || {};
+    const seasonStart = new Date(SEASON_START_DATE);
+    let count = 0;
+    Object.entries(hv).forEach(([monthKey, rec]) => {
+        if (!monthKey || !rec || rec.status !== 'visited') return;
+        // monthKey format: "YYYY-MM"
+        const parts = monthKey.split('-');
+        if (parts.length < 2) return;
+        const monthDate = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, 1);
+        if (monthDate >= new Date(seasonStart.getFullYear(), seasonStart.getMonth(), 1)) {
+            count++;
+        }
+    });
+    return count;
+};
+
+// فحص سبب غياب الجمعة السابقة (إن وُجد) لمتابعة المخدوم
+const getPreviousFridayAbsenceInfo = (student, currentFridayStr) => {
+    if (!student || !currentFridayStr) return null;
+
+    // حساب تاريخ الجمعة السابقة مباشرة (7 أيام قبل الجمعة المحددة)
+    const parts = currentFridayStr.split('-');
+    if (parts.length < 3) return null;
+    const currentFridayDate = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
+    const prevFridayDate = new Date(currentFridayDate);
+    prevFridayDate.setDate(currentFridayDate.getDate() - 7);
+
+    const prevY = prevFridayDate.getFullYear();
+    const prevM = String(prevFridayDate.getMonth() + 1).padStart(2, '0');
+    const prevD = String(prevFridayDate.getDate()).padStart(2, '0');
+    const prevFridayStr = `${prevY}-${prevM}-${prevD}`;
+
+    // لا يتم الرجوع قبل تاريخ مسح الموقع وبداية العام الخدمي الجديد (18/9/2026)
+    if (prevFridayStr < SEASON_START_DATE) return null;
+
+    // لا يتم الفحص إذا كان المخدوم قد سُجل بعد تاريخ الجمعة السابقة
+    const studentCreatedTime = getCleanCreatedAtTime(student);
+    if (studentCreatedTime > 0) {
+        const prevFridayEnd = new Date(parseInt(prevY, 10), parseInt(prevM, 10) - 1, parseInt(prevD, 10), 23, 59, 59).getTime();
+        if (prevFridayEnd < studentCreatedTime) return null;
+    }
+
+    // فحص ما إذا كان المخدوم حاضرًا الجمعة السابقة
+    const att = student.attendance || [];
+    const wasPresentPrev = att.some(dStr => isSameLocalDate(dStr, prevFridayStr));
+
+    // إذا كان المخدوم حاضرًا في الجمعة السابقة: لا نعرض أي سبب غياب (لأنه لم يكن غائباً ولا ينطبق عليه غياب سابق)
+    if (wasPresentPrev) {
+        return null;
+    }
+
+    // المخدوم غاب الجمعة السابقة أيضاً!
+    // فحص سجل الافتقاد التليفوني لتلك الجمعة
+    const pv = student.phoneVisitations || {};
+    const prevRecord = pv[prevFridayStr];
+
+    if (prevRecord && prevRecord.status === 'called') {
+        const note = (prevRecord.note || prevRecord.notes || '').trim();
+        if (note) {
+            return {
+                status: 'has_reason',
+                reason: note,
+                prevFridayStr,
+                servantName: prevRecord.servantName || ''
+            };
+        }
+        return {
+            status: 'not_specified',
+            reason: 'لم يُذكر',
+            prevFridayStr,
+            servantName: prevRecord.servantName || ''
+        };
+    }
+
+    // لم يتم افتقاده تليفونياً في الجمعة السابقة
+    return {
+        status: 'not_visited',
+        reason: 'لم يُفتقد',
+        prevFridayStr
+    };
+};
+
+// جلب تفاصيل وملاحظات آخر افتقاد منزلي للمخدوم (لمتابعة تحسنه والاطمئنان عليه)
+const getLastHomeVisitationInfo = (st) => {
+    if (!st) return null;
+    const hv = st.homeVisitations || {};
+
+    const seasonStart = new Date(SEASON_START_DATE);
+    const seasonMonthKey = `${seasonStart.getFullYear()}-${String(seasonStart.getMonth() + 1).padStart(2, '0')}`;
+
+    // فلترة الزيارات المنزلية التي تم تأكيدها (status === 'visited') منذ بداية العام الخدمي (18/9/2026)
+    const validEntries = Object.entries(hv).filter(([key, rec]) => {
+        if (!key || !rec || rec.status !== 'visited') return false;
+        return key >= seasonMonthKey;
+    });
+
+    if (validEntries.length === 0) {
+        return {
+            status: 'never_visited',
+            label: 'لم يُفتقد منزلياً هذا العام بعد'
+        };
+    }
+
+    // ترتيب تنازلي حسب التاريخ (YYYY-MM) للحصول على أحدث افتقاد منزلي
+    validEntries.sort((a, b) => b[0].localeCompare(a[0]));
+    const [latestMonthKey, latestRec] = validEntries[0];
+
+    const note = (latestRec.note || latestRec.notes || '').trim();
+    const visitedByList = Array.isArray(latestRec.visitedBy)
+        ? latestRec.visitedBy.join(' ، ')
+        : (latestRec.visitedBy || latestRec.servantName || '');
+
+    // تحويل الشهر لاسم عربي مفهوم (مثال: سبتمبر 2026)
+    const [yStr, mStr] = latestMonthKey.split('-');
+    const monthDate = new Date(parseInt(yStr, 10), parseInt(mStr, 10) - 1, 1);
+    const monthName = monthDate.toLocaleDateString('ar-EG', { month: 'long', year: 'numeric' });
+
+    if (note) {
+        return {
+            status: 'has_note',
+            note,
+            monthKey: latestMonthKey,
+            monthName,
+            visitedBy: visitedByList,
+            date: latestRec.timestamp ? new Date(latestRec.timestamp).toLocaleDateString('ar-EG') : null
+        };
+    }
+
+    return {
+        status: 'no_note',
+        label: 'لم تُسجل ملاحظات',
+        monthKey: latestMonthKey,
+        monthName,
+        visitedBy: visitedByList,
+        date: latestRec.timestamp ? new Date(latestRec.timestamp).toLocaleDateString('ar-EG') : null
+    };
+};
 
 const generateWeeks = (count = 12) => {
     const weeks = [];
@@ -48,7 +234,12 @@ const generateWeeks = (count = 12) => {
     return weeks;
 };
 
-const weeksList = generateWeeks(12);
+// لا تتضمن أي أسابيع سابقة لتاريخ مسح الموقع وبداية العام الخدمي (18/9/2026)
+const weeksList = (() => {
+    const all = generateWeeks(20);
+    const filtered = all.filter(w => w.key >= SEASON_START_DATE);
+    return filtered.length > 0 ? filtered : all.slice(0, 4);
+})();
 
 export default function Visitation({ isEmbedded = false, embeddedStage = '', embeddedClass = '' }) {
     const { user, servant, isGeneralAdmin, isServant, loading: authLoading, authorizedClasses } = useAuth();
@@ -59,6 +250,8 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         await queryClient.invalidateQueries({ queryKey: ['servants'] });
     };
     
+    const roleNorm = servant?.role ? normalizeArabic(servant.role) : '';
+    
     const allowedStages = useMemo(() => {
         if (isGeneralAdmin) return Object.keys(STAGE_CLASS_MAP);
         if (!servant) return [];
@@ -67,11 +260,10 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
             if (stages.length > 0) return stages;
         }
         const rawStage = servant.assignedStage || servant.grade || '';
-        const normRawStage = normalizeArabic(rawStage);
         const stages = [];
-        if (normRawStage.includes('ابتدائي')) stages.push('ابتدائي');
-        if (normRawStage.includes('اعدادي')) stages.push('اعدادي');
-        if (normRawStage.includes('ثانوي')) stages.push('ثانوي');
+        if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) stages.push('ابتدائي');
+        if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) stages.push('اعدادي');
+        if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) stages.push('ثانوي');
         
         const allClasses = [
             ...(Array.isArray(servant.managedClasses) ? servant.managedClasses : []),
@@ -89,15 +281,31 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         return stages.length > 0 ? stages : Object.keys(STAGE_CLASS_MAP);
     }, [isGeneralAdmin, servant, authorizedClasses]);
 
+    const myStage = allowedStages[0] || '';
+
     const allAuthorizedClasses = useMemo(() => {
         if (isGeneralAdmin) return Object.values(STAGE_CLASS_MAP).flat();
         if (!servant) return [];
         const currentRoleNorm = servant?.role ? normalizeArabic(servant.role) : '';
-        if (currentRoleNorm.includes('مرحله')) {
+        if (currentRoleNorm === 'امين مرحله') {
+            // 1. الأولوية: managedClasses (الفصول التي كُلّف بها صراحةً)
             const managed = Array.isArray(servant.managedClasses) && servant.managedClasses.length > 0
                 ? servant.managedClasses
                 : [];
             if (managed.length > 0) return managed;
+            // 2. myClasses (الفصول المسجلة في بياناته)
+            const myClassesDirect = Array.isArray(servant.myClasses) && servant.myClasses.length > 0
+                ? servant.myClasses
+                : (typeof servant.myClasses === 'string' && servant.myClasses.trim()
+                    ? servant.myClasses.split(',').map(c => c.trim()).filter(Boolean)
+                    : []);
+            if (myClassesDirect.length > 0) return myClassesDirect;
+            // 3. assignedClass
+            if (servant.assignedClass) {
+                const cls = Array.isArray(servant.assignedClass) ? servant.assignedClass : [servant.assignedClass];
+                if (cls.length > 0) return cls;
+            }
+            // 4. Fallback أخير: كل فصول المرحلة (لو ما فيش تحديد فصول على الإطلاق)
             return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
         }
         const myClassesList = authorizedClasses && authorizedClasses.length > 0
@@ -115,23 +323,24 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
     const navigate = useNavigate();
     const location = useLocation();
     const [servantsInClass, setServantsInClass] = useState([]);
+    const [allServants, setAllServants] = useState([]);
 
     const allClassServants = useMemo(() => {
         const list = [];
 
         const isClassServantRole = (roleStr) => {
             const r = roleStr ? normalizeArabic(roleStr) : '';
-            if (r.includes('مرحله') || r.includes('امين عام') || r === 'ادمن' || r === 'مشرف عام') return false;
+            if (r === 'امين مرحله' || r === 'امين عام' || r === 'ادمن' || r === 'مشرف عام') return false;
             return true;
         };
 
         const currentRoleNorm = servant?.role ? normalizeArabic(servant.role) : '';
-        const isCurrentClassServant = !isGeneralAdmin && !currentRoleNorm.includes('مرحله') && !currentRoleNorm.includes('امين عام');
+        const isCurrentClassServant = !isGeneralAdmin && currentRoleNorm !== 'امين مرحله' && currentRoleNorm !== 'امين عام';
 
         if (isCurrentClassServant && servant && servant.id && isClassServantRole(servant.role)) {
             list.push({
                 id: servant.id,
-                name: servant.nameStr || (typeof servant.name === 'object' ? servant.name?.name : servant.name) || user?.email || 'خادم',
+                name: servant.nameStr || servant.name || user?.email || 'خادم',
                 code: servant.code || servant.servantCode || ''
             });
         }
@@ -139,7 +348,7 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
             if (s && s.id && isClassServantRole(s.role) && !list.some(existing => existing.id === s.id)) {
                 list.push({
                     id: s.id,
-                    name: s.nameStr || (typeof s.name === 'object' ? s.name?.name : s.name) || 'خادم',
+                    name: s.nameStr || s.name || 'خادم',
                     code: s.code || s.servantCode || ''
                 });
             }
@@ -159,14 +368,17 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
     const [selectedServants, setSelectedServants] = useState([]);
     const [lateModal, setLateModal] = useState({ show: false, studentId: null, isPhone: false, periodKey: null });
     const [lateNote, setLateNote] = useState('');
+    const [visitationNote, setVisitationNote] = useState('');
+    const [editNoteModal, setEditNoteModal] = useState({ show: false, studentId: null, studentName: '', isPhone: false, periodKey: null, note: '' });
 
     // Geolocation Modal State
     const [locationModal, setLocationModal] = useState({ show: false, student: null });
     const [locationInput, setLocationInput] = useState('');
     const [locationLoading, setLocationLoading] = useState(false);
 
-    // Student Photo Lightbox & Cropper Modal
+    // Student Photo Modal State
     const [photoModalStudent, setPhotoModalStudent] = useState(null);
+
     const handlePhotoUpdatedInVisitation = (newPhotoUrl) => {
         if (!photoModalStudent) return;
         setStudents(prev => prev.map(s => s.id === photoModalStudent.id ? { ...s, photoUrl: newPhotoUrl } : s));
@@ -174,6 +386,20 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
     };
 
     // Phone Distribution State
+    const lastFridayStr = useMemo(() => {
+        const d = new Date();
+        d.setDate(d.getDate() - ((d.getDay() + 2) % 7));
+        const y = d.getFullYear();
+        const m = String(d.getMonth() + 1).padStart(2, '0');
+        const dStr = String(d.getDate()).padStart(2, '0');
+        return `${y}-${m}-${dStr}`;
+    }, []);
+
+    const [phoneDistributions, setPhoneDistributions] = useState({});
+    const [distributionsLoaded, setDistributionsLoaded] = useState(false);
+    const [servantsLoaded, setServantsLoaded] = useState(false);
+    const [recreateDistModal, setRecreateDistModal] = useState({ show: false, className: '' });
+    const lockingInProgressRef = useRef(new Set());
     const [showOnlyMyAssigned, setShowOnlyMyAssigned] = useState(false);
 
     // Reports State
@@ -183,37 +409,17 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
     const [selectedMonth, setSelectedMonth] = useState(new Date().getMonth() + 1);
     const [selectedYear, setSelectedYear] = useState(new Date().getFullYear());
     const [selectedWeekKey, setSelectedWeekKey] = useState('');
+    const [reportStudents, setReportStudents] = useState([]);
+    const [reportLoading, setReportLoading] = useState(false);
 
     const isFilterInitialized = useRef(false);
     const prevUserIdRef = useRef(null);
-    const hasRunAutoMigrationRef = useRef(false);
-
-    const updateStageFilter = (nextStage) => {
-        setFilterStage(nextStage);
-        setReportStage(nextStage);
-        setFilterClass('');
-        setSelectedClass('');
-        localStorage.setItem('selectedStageFilter', nextStage || '');
-        localStorage.setItem('selectedClassFilter', '');
-    };
-
-    const updateClassFilter = (nextClass) => {
-        setFilterClass(nextClass);
-        setSelectedClass(nextClass);
-        localStorage.setItem('selectedClassFilter', nextClass || '');
-    };
 
     // Synchronize filters when embedded
     useEffect(() => {
         if (isEmbedded) {
-            if (embeddedStage !== undefined && embeddedStage !== '') {
-                setFilterStage(embeddedStage);
-                setReportStage(embeddedStage);
-            }
-            if (embeddedClass !== undefined && embeddedClass !== '') {
-                setFilterClass(embeddedClass);
-                setSelectedClass(embeddedClass);
-            }
+            if (embeddedStage) setFilterStage(embeddedStage);
+            if (embeddedClass) setFilterClass(embeddedClass);
         }
     }, [isEmbedded, embeddedStage, embeddedClass]);
 
@@ -222,18 +428,19 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         const rows = list.map((st, idx) => {
             let details = '';
             if (listName.includes('تم')) {
+                // If visited, get the visitation record details
                 const record = selectedReportType === 'home' 
                     ? st.homeVisitations?.[`${selectedYear}-${String(selectedMonth).padStart(2, '0')}`]
                     : st.phoneVisitations?.[selectedWeekKey];
                 
                 if (record) {
-                    const servantLabel = record.visitedBy ? record.visitedBy.join(' ، ') : (record.servantName || '');
+                    const servant = record.visitedBy ? record.visitedBy.join(' ، ') : (record.servantName || '');
                     const date = record.timestamp ? new Date(record.timestamp).toLocaleDateString('ar-EG') : '';
-                    details = `افتُقد بواسطة: ${servantLabel} بتاريخ: ${date} ${record.note ? ` - ملاحظة: ${record.note}` : ''}`;
+                    details = `افتُقد بواسطة: ${servant} بتاريخ: ${date} ${record.note ? ` - ملاحظة: ${record.note}` : ''}`;
                 } else if (st.homeVisitations?.[currentMonth]) {
                     const rec = st.homeVisitations[currentMonth];
-                    const servantLabel = rec.visitedBy ? rec.visitedBy.join(' ، ') : (rec.servantName || '');
-                    details = `تم الافتقاد بواسطة: ${servantLabel} ${rec.note ? ` - ملاحظة: ${rec.note}` : ''}`;
+                    const servant = rec.visitedBy ? rec.visitedBy.join(' ، ') : (rec.servantName || '');
+                    details = `تم الافتقاد بواسطة: ${servant} ${rec.note ? ` - ملاحظة: ${rec.note}` : ''}`;
                 } else if (st.phoneVisitations?.[lastFridayStr]) {
                     const rec = st.phoneVisitations[lastFridayStr];
                     details = `تم الاتصال بواسطة: ${rec.servantName || ''} ${rec.note ? ` - ملاحظة: ${rec.note}` : ''}`;
@@ -243,16 +450,14 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
             } else {
                 details = 'لم يفتقد بعد';
             }
-            const firstPhone = (Array.isArray(st.phones) && st.phones[0]) || st.phone || '';
-            const firstAddress = (Array.isArray(st.addresses) && st.addresses[0]) || st.address || '';
             return [
                 idx + 1,
                 st.code || '',
                 st.name || '',
                 st.schoolGrade || st.assignedStage || '',
                 st.assignedClass || '',
-                firstPhone,
-                firstAddress,
+                st.phone || '',
+                st.address || '',
                 details
             ];
         });
@@ -260,9 +465,375 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         exportToExcelGeneric(headers, rows, listName, `تقرير_افتقاد_${listName.replace(/\s+/g, '_')}_فصل_${clsName.replace(/\s+/g, '_')}_${new Date().toISOString().split('T')[0]}`);
     };
 
+    // فحص ما إذا كان الخادم مسجلاً لخدمة فصل معين
+    const isServantInClass = (s, targetClass) => {
+        if (!s || !targetClass) return false;
+        const normTarget = normalizeArabic(targetClass);
+
+        const checkList = [];
+        if (s.assignedClass) {
+            if (Array.isArray(s.assignedClass)) {
+                checkList.push(...s.assignedClass);
+            } else if (typeof s.assignedClass === 'string') {
+                checkList.push(...s.assignedClass.split(/[,،]/));
+            }
+        }
+        if (s.myClasses) {
+            if (Array.isArray(s.myClasses)) {
+                checkList.push(...s.myClasses);
+            } else if (typeof s.myClasses === 'string') {
+                checkList.push(...s.myClasses.split(/[,،]/));
+            }
+        }
+        if (s.managedClasses && Array.isArray(s.managedClasses)) {
+            checkList.push(...s.managedClasses);
+        }
+        if (s.assignment && typeof s.assignment === 'string') {
+            checkList.push(...s.assignment.split(/[,،]/));
+        }
+
+        return checkList.some(c => normalizeArabic(c.trim()) === normTarget);
+    };
+
+    // جلب خدام الفصل المعتمدين النشطين حصراً لهذا الفصل (مع إمكانية مشاركة أمين المرحلة إذا فعّل خيار المشاركة)
+    const getClassServants = (targetClass) => {
+        if (!targetClass) return [];
+        const list = [];
+        const seenIds = new Set();
+        const normTarget = normalizeArabic(targetClass);
+
+        const isServantEligibleForClass = (s) => {
+            if (!s || !s.id) return false;
+            if (s.isActive === false || s.status !== 'approved') return false;
+
+            const rNorm = s.role ? normalizeArabic(s.role) : '';
+            const isStageServant = rNorm === 'امين مرحله';
+
+            // إذا كان أمين مرحلة: يشارك فقط في الفصول التي اختارها صراحةً في phoneVisitationClasses
+            if (isStageServant) {
+                const chosenClasses = Array.isArray(s.phoneVisitationClasses) ? s.phoneVisitationClasses : [];
+                if (chosenClasses.length === 0) return false;
+                // هل الفصل المستهدف ضمن الفصول المختارة؟
+                return chosenClasses.some(c => normalizeArabic(c) === normTarget);
+            }
+
+            // الخادم العادي (خادم فصل)
+            if (rNorm === 'امين عام' || rNorm === 'ادمن' || rNorm === 'مشرف عام') return false;
+
+            return isServantInClass(s, targetClass);
+        };
+
+        if (servant && servant.id && isServantEligibleForClass(servant)) {
+            list.push({
+                id: servant.id,
+                name: servant.nameStr || servant.name || user?.email || 'خادم',
+                code: servant.code || servant.servantCode || ''
+            });
+            seenIds.add(servant.id);
+        }
+
+        allServants.forEach(s => {
+            if (!s || !s.id || seenIds.has(s.id)) return;
+            if (isServantEligibleForClass(s)) {
+                list.push({
+                    id: s.id,
+                    name: s.nameStr || s.name || 'خادم',
+                    code: s.code || s.servantCode || ''
+                });
+                seenIds.add(s.id);
+            }
+        });
+
+        return list.sort((a, b) => (a.id || '').localeCompare(b.id || ''));
+    };
+
+    // قائمة الطلاب المتاحة لحساب غائبي الفصل بدقة
+    const allAvailableStudents = useMemo(() => {
+        const map = new Map();
+        students.forEach(st => map.set(st.id, st));
+        reportStudents.forEach(st => {
+            if (!map.has(st.id)) map.set(st.id, st);
+        });
+        return Array.from(map.values());
+    }, [students, reportStudents]);
+
+    // تحديد الخادم المكلف بافتقاد مخدوم معين من بين خدام فصله حصراً (مع أولوية التوزيع المثبت المحفوظ)
+    const getAssignedServantForStudent = (student, targetFridayStr = lastFridayStr) => {
+        if (!student) return null;
+        const studentClass = student.assignedClass || student.schoolGrade;
+        if (!studentClass) return null;
+
+        // 1. التحقق أولاً من وجود توزيع مثبت ومحفوظ في قاعدة البيانات لهذه الجمعة وهذا الفصل
+        const docId = getDistributionDocId(targetFridayStr, studentClass);
+        const lockedDist = phoneDistributions[docId];
+
+        if (lockedDist && lockedDist.assignments) {
+            // أ) المخدوم كان موجوداً ومكلفاً ضمن التوزيع المثبت
+            if (lockedDist.assignments[student.id]) {
+                return {
+                    id: lockedDist.assignments[student.id].servantId,
+                    name: lockedDist.assignments[student.id].servantName,
+                    code: lockedDist.assignments[student.id].servantCode || '',
+                    isLocked: true
+                };
+            }
+
+            // ب) مخدوم استثنائي أُضيف أو رُصد غيابه بعد التثبيت: يُسند للخادم صاحب الحصة الأقل دون زحزحة باقي المخدومين
+            if (lockedDist.servantsList && lockedDist.servantsList.length > 0) {
+                const counts = {};
+                lockedDist.servantsList.forEach(s => { counts[s.id] = 0; });
+                Object.values(lockedDist.assignments).forEach(as => {
+                    if (as && as.servantId && counts[as.servantId] !== undefined) {
+                        counts[as.servantId]++;
+                    }
+                });
+
+                let leastServant = lockedDist.servantsList[0];
+                let minCount = counts[leastServant.id] ?? 0;
+                lockedDist.servantsList.forEach(s => {
+                    const c = counts[s.id] ?? 0;
+                    if (c < minCount) {
+                        minCount = c;
+                        leastServant = s;
+                    }
+                });
+
+                return {
+                    id: leastServant.id,
+                    name: leastServant.name,
+                    code: leastServant.code || '',
+                    isLocked: true,
+                    isSupplemental: true
+                };
+            }
+        }
+
+        // عدم عرض حساب لحظي مؤقت قبل اكتمال تحميل التوزيعات والخدام من قاعدة البيانات لمنع تغير الاسم أمام المستخدم
+        if (!distributionsLoaded || !servantsLoaded) return null;
+
+        // 2. الحساب اللحظي التلقائي كـ Fallback في حال عدم وجود توزيع مثبت بعد
+        const classServants = getClassServants(studentClass);
+        if (classServants.length === 0) return null;
+        if (classServants.length === 1) return classServants[0];
+
+        const normClass = normalizeArabic(studentClass);
+        const targetFridayEnd = (() => {
+            const parts = (targetFridayStr || '').split('-');
+            if (parts.length < 3) return 0;
+            return new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10), 23, 59, 59).getTime();
+        })();
+
+        // غائبو هذا الفصل تحديداً لنفس الجمعة
+        const classMissed = allAvailableStudents.filter(st => {
+            const stClass = normalizeArabic(st.assignedClass || st.schoolGrade || '');
+            if (stClass !== normClass) return false;
+
+            const stCreated = getCleanCreatedAtTime(st);
+            if (targetFridayEnd > 0 && stCreated > 0 && targetFridayEnd < stCreated) return false;
+
+            const att = st.attendance || [];
+            const wasPresent = att.some(dStr => isSameLocalDate(dStr, targetFridayStr));
+            return !wasPresent;
+        });
+
+        classMissed.sort((a, b) => (a.id || '').localeCompare(b.id || ''));
+
+        const studentIndex = classMissed.findIndex(s => s.id === student.id);
+        if (studentIndex === -1) return null;
+
+        const totalMissed = classMissed.length;
+        const totalServants = classServants.length;
+
+        const hash = (targetFridayStr || '').split('-').reduce((acc, p) => acc + (parseInt(p, 10) || 0), 0);
+        const rotationOffset = hash % totalServants;
+
+        const baseQuota = Math.floor(totalMissed / totalServants);
+        const remainder = totalMissed % totalServants;
+
+        let currentOffset = 0;
+        for (let i = 0; i < totalServants; i++) {
+            const sIndex = (rotationOffset + i) % totalServants;
+            const quota = baseQuota + (i < remainder ? 1 : 0);
+            const start = currentOffset;
+            const end = currentOffset + quota;
+            if (studentIndex >= start && studentIndex < end) {
+                return classServants[sIndex];
+            }
+            currentOffset = end;
+        }
+
+        return null;
+    };
+
+    // تثبيت وتخزين توزيع الافتقاد التليفوني في Firestore (Snapshot)
+    const lockDistributionForClass = async (targetFridayStr, targetClass, forceRecreate = false) => {
+        if (!forceRecreate && (!distributionsLoaded || !servantsLoaded || loading)) return;
+        if (!targetFridayStr || !targetClass) return;
+        const docId = getDistributionDocId(targetFridayStr, targetClass);
+        if (!docId) return;
+
+        if (!forceRecreate && phoneDistributions[docId]?.isLocked) return;
+        if (lockingInProgressRef.current.has(docId) && !forceRecreate) return;
+        lockingInProgressRef.current.add(docId);
+
+        try {
+            const existingDocRef = doc(db, 'phoneDistributions', docId);
+            if (!forceRecreate) {
+                try {
+                    const cachedSnap = await getDocFromCache(existingDocRef);
+                    if (cachedSnap.exists() && cachedSnap.data()?.isLocked) return;
+                } catch (_) {}
+                try {
+                    const serverSnap = await getDoc(existingDocRef);
+                    if (serverSnap.exists() && serverSnap.data()?.isLocked) return;
+                } catch (readErr) {
+                    return;
+                }
+            }
+            const classServants = getClassServants(targetClass);
+            if (classServants.length === 0) return;
+
+            const normClass = normalizeArabic(targetClass);
+            const parts = targetFridayStr.split('-');
+            if (parts.length < 3) return;
+            const targetFridayEnd = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10), 23, 59, 59).getTime();
+
+            const classMissed = allAvailableStudents.filter(st => {
+                const stClass = normalizeArabic(st.assignedClass || st.schoolGrade || '');
+                if (stClass !== normClass) return false;
+
+                const stCreated = getCleanCreatedAtTime(st);
+                if (targetFridayEnd > 0 && stCreated > 0 && targetFridayEnd < stCreated) return false;
+
+                const att = st.attendance || [];
+                const wasPresent = att.some(dStr => isSameLocalDate(dStr, targetFridayStr));
+                return !wasPresent;
+            });
+
+            if (classMissed.length === 0) return;
+
+            classMissed.sort((a, b) => (a.id || '').localeCompare(b.id || ''));
+
+            const totalMissed = classMissed.length;
+            const totalServants = classServants.length;
+
+            const hash = targetFridayStr.split('-').reduce((acc, p) => acc + (parseInt(p, 10) || 0), 0);
+            const rotationOffset = hash % totalServants;
+
+            const baseQuota = Math.floor(totalMissed / totalServants);
+            const remainder = totalMissed % totalServants;
+
+            const assignments = {};
+            const servantsListWithQuotas = [];
+
+            // في حالة إعادة التوزيع: نحافظ على المخدومين الذين تم الاتصال بهم بالفعل
+            const existingCalls = {};
+            if (true) {
+                classMissed.forEach(st => {
+                    const pv = st.phoneVisitations?.[targetFridayStr];
+                    if (pv && pv.status === 'called' && pv.servantId) {
+                        existingCalls[st.id] = {
+                            servantId: pv.servantId,
+                            servantName: pv.servantName || 'خادم',
+                            servantCode: pv.servantCode || ''
+                        };
+                    }
+                });
+            }
+
+            let currentOffset = 0;
+            for (let i = 0; i < totalServants; i++) {
+                const sIndex = (rotationOffset + i) % totalServants;
+                const quota = baseQuota + (i < remainder ? 1 : 0);
+                const start = currentOffset;
+                const end = currentOffset + quota;
+
+                const currentServantObj = classServants[sIndex];
+                servantsListWithQuotas.push({
+                    id: currentServantObj.id,
+                    name: currentServantObj.name,
+                    code: currentServantObj.code || '',
+                    quota
+                });
+
+                for (let j = start; j < end; j++) {
+                    const st = classMissed[j];
+                    if (st) {
+                        if (existingCalls[st.id]) {
+                            assignments[st.id] = existingCalls[st.id];
+                        } else {
+                            assignments[st.id] = {
+                                servantId: currentServantObj.id,
+                                servantName: currentServantObj.name,
+                                servantCode: currentServantObj.code || ''
+                            };
+                        }
+                    }
+                }
+                currentOffset = end;
+            }
+
+            const stageName = Object.keys(STAGE_CLASS_MAP).find(stg => (STAGE_CLASS_MAP[stg] || []).includes(targetClass)) || '';
+            const docRef = doc(db, 'phoneDistributions', docId);
+
+            const payload = {
+                fridayDate: targetFridayStr,
+                className: targetClass,
+                stage: stageName,
+                createdAt: new Date().toISOString(),
+                createdBy: isGeneralAdmin ? (user?.email || 'الأمين العام') : (servant?.nameStr || servant?.name || 'تلقائي'),
+                isLocked: true,
+                totalMissed,
+                servantsCount: totalServants,
+                servantsList: servantsListWithQuotas,
+                assignments
+            };
+
+            await setDoc(docRef, payload);
+        } catch (err) {
+            console.error('Error locking distribution:', err);
+        } finally {
+            lockingInProgressRef.current.delete(docId);
+        }
+    };
+
+    const handleRecreateDistribution = async (cls) => {
+        if (!isGeneralAdmin || !cls) return;
+        await lockDistributionForClass(lastFridayStr, cls, true);
+        setRecreateDistModal({ show: false, className: '' });
+        playSuccessSound();
+        triggerHapticSuccess();
+    };
+
+    // حساب عدد أسابيع الغياب المتتالية (بدءاً من 18/9/2026 أو تاريخ إنشاء المخدوم)
+    const getConsecutiveMissedWeeks = (st) => {
+        if (!st) return 0;
+        const att = st.attendance || [];
+        const studentCreatedTime = getCleanCreatedAtTime(st);
+        let count = 0;
+        for (let i = 0; i < weeksList.length; i++) {
+            const wKey = weeksList[i].key;
+            // لا يتم الرجوع قبل تاريخ مسح الموقع وبداية العام الخدمي الجديد
+            if (wKey < SEASON_START_DATE) break;
+
+            // لا يتم احتساب أي جمعة انتهت قبل تسجيل المخدوم في النظام
+            if (studentCreatedTime > 0) {
+                const wParts = wKey.split('-');
+                const fridayEnd = new Date(parseInt(wParts[0], 10), parseInt(wParts[1], 10) - 1, parseInt(wParts[2], 10), 23, 59, 59).getTime();
+                if (fridayEnd < studentCreatedTime) break;
+            }
+
+            const wasPresent = att.some(dStr => isSameLocalDate(dStr, wKey));
+            if (wasPresent) break;
+            count++;
+        }
+        return count;
+    };
+
     const handleExportReportExcel = () => {
         const listName = selectedReportType === 'home' ? 'تقرير الافتقاد المنزلي' : 'تقرير الافتقاد التليفوني';
-        const reportMonthKey = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}`;
+
+        const isPhone = selectedReportType === 'phone';
 
         const headers = [
             'م',
@@ -270,25 +841,37 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
             'كود المخدوم',
             'الفصل',
             'الحالة',
+            ...(isPhone ? ['عدد أسابيع الغياب', 'الخادم المكلف بالافتقاد', 'سبب غياب الجمعة الماضية'] : []),
             'تاريخ تسجيل الافتقاد',
             'بواسطة',
             'تفاصيل الافتقاد'
         ];
 
+        // Combine visited and not visited
         const allRows = [];
         let idx = 1;
 
         visitedList.forEach(st => {
-            const rec = selectedReportType === 'home'
-                ? (st.homeVisitations?.[reportMonthKey] || {})
-                : (st.phoneVisitations?.[selectedWeekKey] || {});
-            const recordDate = rec.timestamp
-                ? new Date(rec.timestamp).toLocaleDateString('ar-EG', { year: 'numeric', month: 'short', day: 'numeric' })
-                : (rec.date || '—');
-            const recordBy = selectedReportType === 'home'
-                ? (rec.visitedBy ? rec.visitedBy.join(' ، ') : (rec.servantName || '—'))
-                : (rec.servantName || '—');
-            const details = rec.note || rec.notes || '—';
+            let recordDate = '—';
+            let recordBy = '—';
+            let details = '—';
+
+            if (selectedReportType === 'home') {
+                const rec = st.homeVisitations?.[currentMonth] || {};
+                recordDate = rec.date || '—';
+                recordBy = rec.visitedBy ? rec.visitedBy.join(' ، ') : (rec.servantName || '—');
+                details = rec.note || rec.notes || '—';
+            } else {
+                const rec = st.phoneVisitations?.[selectedWeekKey] || {};
+                recordDate = rec.date || '—';
+                recordBy = rec.servantName || '—';
+                details = rec.note || rec.notes || '—';
+            }
+
+            const assigned = isPhone ? getAssignedServantForStudent(st, selectedWeekKey) : null;
+            const assignedName = assigned?.name || (recordBy !== '—' ? recordBy : '—');
+            const prevAbs = isPhone ? getPreviousFridayAbsenceInfo(st, selectedWeekKey) : null;
+            const prevReason = prevAbs ? prevAbs.reason : '—';
 
             allRows.push([
                 idx++,
@@ -296,6 +879,7 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                 st.code || '',
                 st.assignedClass || '',
                 'تم الافتقاد ✅',
+                ...(isPhone ? [getConsecutiveMissedWeeks(st), assignedName, prevReason] : []),
                 recordDate,
                 recordBy,
                 details
@@ -303,15 +887,28 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         });
 
         notVisitedList.forEach(st => {
+            const assigned = isPhone ? getAssignedServantForStudent(st, selectedWeekKey) : null;
+            const assignedName = assigned?.name || 'غير محدد';
+            const prevAbs = isPhone ? getPreviousFridayAbsenceInfo(st, selectedWeekKey) : null;
+            const prevReason = prevAbs ? prevAbs.reason : '—';
+
+            const lastHome = !isPhone ? getLastHomeVisitationInfo(st) : null;
+            const lastHomeDetails = lastHome && lastHome.status === 'has_note'
+                ? `آخر افتقاد (${lastHome.monthName}): ${lastHome.note}`
+                : (lastHome && lastHome.status === 'no_note' ? `آخر افتقاد (${lastHome.monthName}): بدون ملاحظات` : '—');
+            const lastHomeBy = lastHome && lastHome.visitedBy ? lastHome.visitedBy : '—';
+            const lastHomeDate = lastHome && lastHome.monthName ? lastHome.monthName : '—';
+
             allRows.push([
                 idx++,
                 st.name || '',
                 st.code || '',
                 st.assignedClass || '',
                 'لم يتم الافتقاد ❌',
-                '—',
-                '—',
-                '—'
+                ...(isPhone ? [getConsecutiveMissedWeeks(st), assignedName, prevReason] : []),
+                isPhone ? '—' : lastHomeDate,
+                isPhone ? '—' : lastHomeBy,
+                isPhone ? '—' : lastHomeDetails
             ]);
         });
 
@@ -322,35 +919,6 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
             listName, 
             `تقرير_افتقاد_${selectedReportType === 'home' ? 'منزلي' : 'تليفوني'}_فصل_${clsName.replace(/\s+/g, '_')}_تاريخ_${selectedReportType === 'home' ? `${selectedYear}_${selectedMonth}` : selectedWeekKey}`
         );
-    };
-
-    // Helpers
-    const isSameLocalDate = (isoStr, localDateStr) => {
-        if (!isoStr || !localDateStr) return false;
-        try {
-            if (typeof isoStr === 'string' && /^\d{4}-\d{2}-\d{2}/.test(isoStr.trim())) {
-                return isoStr.trim().slice(0, 10) === localDateStr;
-            }
-            const date = new Date(isoStr);
-            const y = date.getFullYear();
-            const m = String(date.getMonth() + 1).padStart(2, '0');
-            const d = String(date.getDate()).padStart(2, '0');
-            return `${y}-${m}-${d}` === localDateStr;
-        } catch {
-            return false;
-        }
-    };
-
-    const getCleanCreatedAtTime = (st) => {
-        if (!st) return 0;
-        if (st.createdAt === null) return MODULE_LOAD_TIME;
-        if (typeof st.createdAt === 'undefined') return 0;
-        if (typeof st.createdAt.toDate === 'function') return st.createdAt.toDate().getTime();
-        if (st.createdAt && typeof st.createdAt.seconds === 'number') {
-            return st.createdAt.seconds * 1000;
-        }
-        const t = new Date(st.createdAt).getTime();
-        return isNaN(t) ? 0 : t;
     };
 
     const getStudentPhones = (st) => {
@@ -439,15 +1007,6 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         return options;
     };
 
-    const lastFridayStr = useMemo(() => {
-        const d = new Date();
-        d.setDate(d.getDate() - ((d.getDay() + 2) % 7));
-        const y = d.getFullYear();
-        const m = String(d.getMonth() + 1).padStart(2, '0');
-        const dStr = String(d.getDate()).padStart(2, '0');
-        return `${y}-${m}-${dStr}`;
-    }, []);
-
     // Initialize selected week to the most recent week key
     useEffect(() => {
         if (weeksList.length > 0 && !selectedWeekKey) {
@@ -463,7 +1022,6 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         
         if (prevUserIdRef.current !== currentUserId) {
             isFilterInitialized.current = false;
-            hasRunAutoMigrationRef.current = false;
             prevUserIdRef.current = currentUserId;
         }
 
@@ -499,13 +1057,43 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         isFilterInitialized.current = true;
     }, [isServant, isGeneralAdmin, authLoading, user?.uid, servant?.id, servant?.role, servant?.assignedStage, servant?.grade, classesKey, location, allAuthorizedClasses, allowedStages]);
 
+    // Keep main filters and report filters in sync securely
+    useEffect(() => {
+        if (filterStage) {
+            localStorage.setItem('selectedStageFilter', filterStage);
+            if (reportStage !== filterStage) setReportStage(filterStage);
+        }
+    }, [filterStage]);
+
+    useEffect(() => {
+        localStorage.setItem('selectedClassFilter', filterClass || '');
+        if (selectedClass !== filterClass) setSelectedClass(filterClass);
+    }, [filterClass]);
+
+    useEffect(() => {
+        if (reportStage) {
+            localStorage.setItem('selectedStageFilter', reportStage);
+            if (filterStage !== reportStage) setFilterStage(reportStage);
+        }
+    }, [reportStage]);
+
+    useEffect(() => {
+        localStorage.setItem('selectedClassFilter', selectedClass || '');
+        if (filterClass !== selectedClass) setFilterClass(selectedClass);
+    }, [selectedClass]);
+
+
+
+    const uniqueClasses = [...new Set(students.map(st => st.assignedClass).filter(Boolean))].sort();
+
     const getServantsForCurrentStudent = () => {
         const student = students.find(s => s.id === partnerModal.studentId);
         if (!student) return [];
         const studentClass = student.assignedClass || student.schoolGrade;
         if (!studentClass) return [];
         
-        const targetClass = normalizeArabic(studentClass).toLowerCase();
+        const normalize = (str) => str?.trim()?.toLowerCase() || '';
+        const targetClass = normalize(studentClass);
 
         return servantsInClass.filter(s => {
             let otherServantClasses = [];
@@ -531,116 +1119,79 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                 }
             }
             
-            return otherServantClasses.some(c => normalizeArabic(c).toLowerCase() === targetClass);
+            return otherServantClasses.some(c => normalize(c) === targetClass);
         });
     };
 
-    // Derive reportStudents from already-loaded authorized students (eliminates redundant snapshot & scope leak)
-    const reportStudents = useMemo(() => {
-        if (activeTab !== 'reports') return [];
+    // Fetch reports data with a strict state loading gate to avoid re-render loop
+    useEffect(() => {
+        if (activeTab !== 'reports') {
+            if (reportStudents.length > 0) {
+                setReportStudents([]);
+            }
+            return;
+        }
+
+        if (!authLoading && !isGeneralAdmin && isServant && servant) {
+            const roleNorm = servant.role ? normalizeArabic(servant.role) : '';
+            if (roleNorm === 'امين مرحله') {
+                const allowedClasses = allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+                if (selectedClass && !allowedClasses.includes(selectedClass)) {
+                    if (reportStudents.length > 0) setReportStudents([]);
+                    return;
+                }
+            } else {
+                if (selectedClass && !allAuthorizedClasses.includes(selectedClass)) {
+                    if (reportStudents.length > 0) setReportStudents([]);
+                    return;
+                }
+            }
+        }
+
+        let q;
         if (selectedClass) {
-            const normSelected = normalizeArabic(selectedClass);
-            return students.filter(st => normalizeArabic(st.assignedClass || '') === normSelected);
+            q = query(collection(db, 'students'), where('assignedClass', '==', selectedClass));
+        } else if (reportStage) {
+            q = query(collection(db, 'students'), where('schoolGrade', '==', reportStage));
+        } else {
+            setReportStudents([]);
+            return;
         }
-        if (reportStage) {
-            const normStage = normalizeArabic(reportStage);
-            const stageClasses = (STAGE_CLASS_MAP[reportStage] || []).map(normalizeArabic);
-            return students.filter(st =>
-                normalizeArabic(st.schoolGrade || '') === normStage ||
-                stageClasses.includes(normalizeArabic(st.assignedClass || ''))
-            );
-        }
-        return [];
-    }, [activeTab, students, selectedClass, reportStage]);
 
-    const getPreviousMonthKey = () => {
-        const d = new Date();
-        d.setDate(1);
-        d.setMonth(d.getMonth() - 1);
-        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-    };
-
-    const getLastFridays = (count) => {
-        const fridays = [];
-        const d = new Date();
-        d.setDate(d.getDate() - ((d.getDay() + 2) % 7));
-        for (let i = 0; i < count; i++) {
-            fridays.push(new Date(d));
-            d.setDate(d.getDate() - 7);
-        }
-        return fridays.map(dt => {
-            const y = dt.getFullYear();
-            const m = String(dt.getMonth() + 1).padStart(2, '0');
-            const dStr = String(dt.getDate()).padStart(2, '0');
-            return `${y}-${m}-${dStr}`;
-        });
-    };
-
-    const runAutoMigrations = async (visibleStudents) => {
-        const pendingOps = [];
-        const prevMonth = getPreviousMonthKey();
-        const pastFridays = getLastFridays(4);
-
-        const prevParts = prevMonth.split('-');
-        const prevMonthEnd = new Date(parseInt(prevParts[0], 10), parseInt(prevParts[1], 10), 0, 23, 59, 59);
-        const prevMonthEndTime = prevMonthEnd.getTime();
-        const nowIso = new Date().toISOString();
-
-        visibleStudents.forEach(st => {
-            const studentCreatedTime = getCleanCreatedAtTime(st);
-            const updates = {};
-
-            const hv = st.homeVisitations || {};
-            if (!hv[prevMonth] && prevMonthEndTime >= studentCreatedTime) {
-                updates[`homeVisitations.${prevMonth}`] = { status: 'missed', timestamp: nowIso };
-            }
-
-            const pv = st.phoneVisitations || {};
-            const att = st.attendance || [];
+        setReportLoading(true);
+        const unsub = onSnapshot(q, (snapshot) => {
+            let list = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
             
-            for (let i = 1; i < pastFridays.length; i++) {
-                const fDate = pastFridays[i];
-                const fParts = fDate.split('-');
-                const fDateEnd = new Date(parseInt(fParts[0], 10), parseInt(fParts[1], 10) - 1, parseInt(fParts[2], 10), 23, 59, 59);
-                const fridayEndTime = fDateEnd.getTime();
-                if (fridayEndTime < studentCreatedTime) {
-                    continue;
-                }
-
-                const wasPresent = att.some(dStr => isSameLocalDate(dStr, fDate));
-                if (!wasPresent && !pv[fDate]) {
-                    updates[`phoneVisitations.${fDate}`] = { status: 'missed', timestamp: nowIso };
+            // If they are a class servant and selectedClass is empty, filter by myClasses
+            if (!selectedClass && !isGeneralAdmin && isServant && servant) {
+                const roleNorm = servant.role ? normalizeArabic(servant.role) : '';
+                if (roleNorm === 'خادم فصل' || roleNorm === 'امين فصل' || roleNorm === 'خادم') {
+                    list = list.filter(st => myClasses.includes(st.assignedClass));
                 }
             }
 
-            if (Object.keys(updates).length > 0) {
-                pendingOps.push({ ref: doc(db, 'students', st.id), updates });
-            }
+            setReportStudents(list);
+            setReportLoading(false);
+        }, (error) => {
+            setReportLoading(false);
         });
 
-        for (let i = 0; i < pendingOps.length; i += 450) {
-            const chunk = pendingOps.slice(i, i + 450);
-            const batch = writeBatch(db);
-            chunk.forEach(({ ref, updates }) => batch.update(ref, updates));
-            try {
-                await batch.commit();
-            } catch (err) {
-                console.error("Migration error: ", err);
-            }
-        }
-    };
+        return () => unsub();
+    }, [selectedClass, reportStage, activeTab, isGeneralAdmin, isServant, servant?.id, servant?.role, servant?.assignedStage, servant?.grade, authLoading, classesKey, myClasses]);
 
     // Live Database Synchronization Core Hook
     useEffect(() => {
         if (authLoading) return;
 
         if (!isGeneralAdmin && !isServant) {
-            navigate('/admin/login');
+            navigate('/login');
             return;
         }
 
         const unsubServants = onSnapshot(collection(db, 'servants'), snap => {
             const svts = snap.docs.map(d => ({id: d.id, ...d.data()}));
+            setAllServants(svts);
+            setServantsLoaded(true);
             const filteredSvts = svts.filter(s => {
                 if (s.isActive === false || s.status !== 'approved' || s.id === servant?.id) return false;
                 if (isGeneralAdmin) return true;
@@ -668,19 +1219,19 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                     }
                 }
 
-                const normOtherClasses = otherServantClasses.map(normalizeArabic);
-                const roleNormStr = servant?.role ? normalizeArabic(servant.role) : '';
-                if (roleNormStr.includes('مرحله')) {
-                    const allowedClassesNorm = allAuthorizedClasses.map(normalizeArabic);
-                    return normOtherClasses.some(c => allowedClassesNorm.includes(c));
+                const roleNorm = servant?.role ? normalizeArabic(servant.role) : '';
+                if (roleNorm === 'امين مرحله') {
+                    const allowedClasses = allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+                    return otherServantClasses.some(c => allowedClasses.includes(c));
+                } else {
+                    return otherServantClasses.some(c => allAuthorizedClasses.includes(c));
                 }
-                const normAuthClasses = allAuthorizedClasses.map(normalizeArabic);
-                return normOtherClasses.some(c => normAuthClasses.includes(c));
+                return false;
             });
             setServantsInClass(filteredSvts);
         });
 
-        const unsubStudents = onSnapshot(collection(db, 'students'), (snap) => {
+        const unsubStudents = onSnapshot(collection(db, 'students'), async (snap) => {
             const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
             
             const visibleStudentsList = isGeneralAdmin 
@@ -688,31 +1239,61 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                 : list.filter(st => {
                     const studentClass = normalizeArabic(st.assignedClass || '');
                     const studentGrade = normalizeArabic(st.schoolGrade || '');
-                    const normAuthClasses = allAuthorizedClasses.map(normalizeArabic);
-                    if (normAuthClasses.includes(studentClass)) return true;
-                    const roleNormStr = servant?.role ? normalizeArabic(servant.role) : '';
-                    if (roleNormStr.includes('مرحله') && (!Array.isArray(servant?.managedClasses) || servant.managedClasses.length === 0)) {
+                    const roleNorm = servant?.role ? normalizeArabic(servant.role) : '';
+                    if (roleNorm.includes('مرحله')) {
+                        // إذا كان أمين المرحلة لديه فصول محددة (managedClasses) → نفلتر بها حصراً
+                        // وإلا نرجع لكل فصول المرحلة المسموح بها
+                        const normAuthClasses = allAuthorizedClasses.map(normalizeArabic);
+                        if (normAuthClasses.length > 0) {
+                            return normAuthClasses.includes(studentClass);
+                        }
+                        // fallback: لو ما فيش فصول محددة، نفلتر بالمراحل المسموح بها فقط
+                        const allowedClassesFallback = allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []).map(normalizeArabic);
                         const normAllowedStages = allowedStages.map(normalizeArabic);
-                        return normAllowedStages.includes(studentGrade);
+                        return normAllowedStages.includes(studentGrade) || allowedClassesFallback.includes(studentClass);
+                    } else {
+                        const normAuthClasses = allAuthorizedClasses.map(normalizeArabic);
+                        return normAuthClasses.includes(studentClass);
                     }
-                    return false;
                 });
 
+            await runAutoMigrations(visibleStudentsList);
             setStudents(visibleStudentsList);
             setLoading(false);
+        });
 
-            if (navigator.onLine && !hasRunAutoMigrationRef.current) {
-                hasRunAutoMigrationRef.current = true;
-                runAutoMigrations(visibleStudentsList);
-            }
+        const unsubDistributions = onSnapshot(collection(db, 'phoneDistributions'), (snap) => {
+            const map = {};
+            snap.docs.forEach(docSnap => {
+                map[docSnap.id] = { id: docSnap.id, ...docSnap.data() };
+            });
+            setPhoneDistributions(map);
+            setDistributionsLoaded(true);
         });
 
         return () => {
             unsubServants();
             unsubStudents();
+            unsubDistributions();
         };
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [isGeneralAdmin, isServant, servant?.id, servant?.role, servant?.assignedStage, servant?.grade, authLoading, navigate, classesKey]);
+    }, [isGeneralAdmin, isServant, servant?.id, servant?.role, servant?.assignedStage, servant?.grade, authLoading, navigate, classesKey, myClasses]);
+
+    // التثبيت التلقائي الذكي لتوزيع الافتقاد التليفوني عند الدخول لتبويب الافتقاد التليفوني
+    useEffect(() => {
+        if (loading || authLoading || !distributionsLoaded || !servantsLoaded || activeTab !== 'phone') return;
+        if (allAvailableStudents.length === 0 || allServants.length === 0) return;
+
+        const classesToLock = filterClass 
+            ? [filterClass] 
+            : (allAuthorizedClasses && allAuthorizedClasses.length > 0 ? allAuthorizedClasses : []);
+
+        classesToLock.forEach(cls => {
+            const docId = getDistributionDocId(lastFridayStr, cls);
+            if (docId && !phoneDistributions[docId]?.isLocked) {
+                lockDistributionForClass(lastFridayStr, cls, false);
+            }
+        });
+    }, [activeTab, filterClass, allAuthorizedClasses, loading, authLoading, distributionsLoaded, servantsLoaded, allAvailableStudents.length, allServants.length, phoneDistributions, lastFridayStr]);
 
     useEffect(() => {
         const originalTitle = document.title;
@@ -743,6 +1324,81 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
     const getCurrentMonthKey = () => {
         const d = new Date();
         return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    };
+
+    const getPreviousMonthKey = () => {
+        const d = new Date();
+        d.setMonth(d.getMonth() - 1);
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    };
+
+    const getLastFridays = (count) => {
+        const fridays = [];
+        const d = new Date();
+        d.setDate(d.getDate() - ((d.getDay() + 2) % 7));
+        for (let i = 0; i < count; i++) {
+            fridays.push(new Date(d));
+            d.setDate(d.getDate() - 7);
+        }
+        return fridays.map(dt => {
+            const y = dt.getFullYear();
+            const m = String(dt.getMonth() + 1).padStart(2, '0');
+            const dStr = String(dt.getDate()).padStart(2, '0');
+            return `${y}-${m}-${dStr}`;
+        });
+    };
+
+    const runAutoMigrations = async (visibleStudents) => {
+        const batch = writeBatch(db);
+        let hasChanges = false;
+        
+        const prevMonth = getPreviousMonthKey();
+        const pastFridays = getLastFridays(4);
+
+        visibleStudents.forEach(st => {
+            const studentCreatedTime = getCleanCreatedAtTime(st);
+            const stRef = doc(db, 'students', st.id);
+            let updates = {};
+
+            const hv = st.homeVisitations || {};
+            const prevParts = prevMonth.split('-');
+            const prevMonthEnd = new Date(parseInt(prevParts[0], 10), parseInt(prevParts[1], 10), 0, 23, 59, 59);
+            const prevMonthEndTime = prevMonthEnd.getTime();
+            if (!hv[prevMonth] && prevMonthEndTime >= studentCreatedTime) {
+                updates[`homeVisitations.${prevMonth}`] = { status: 'missed', timestamp: new Date().toISOString() };
+            }
+
+            const pv = st.phoneVisitations || {};
+            const att = st.attendance || [];
+            
+            for (let i = 1; i < pastFridays.length; i++) {
+                const fDate = pastFridays[i];
+                const fParts = fDate.split('-');
+                const fDateEnd = new Date(parseInt(fParts[0], 10), parseInt(fParts[1], 10) - 1, parseInt(fParts[2], 10), 23, 59, 59);
+                const fridayEndTime = fDateEnd.getTime();
+                if (fridayEndTime < studentCreatedTime) {
+                    continue;
+                }
+
+                const wasPresent = att.some(dStr => isSameLocalDate(dStr, fDate));
+                if (!wasPresent && !pv[fDate]) {
+                    updates[`phoneVisitations.${fDate}`] = { status: 'missed', timestamp: new Date().toISOString() };
+                }
+            }
+
+            if (Object.keys(updates).length > 0) {
+                batch.update(stRef, updates);
+                hasChanges = true;
+            }
+        });
+
+        if (hasChanges) {
+            try {
+                await batch.commit();
+            } catch (err) {
+                console.error("Migration error: ", err);
+            }
+        }
     };
 
     if (loading) {
@@ -801,6 +1457,9 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         }
     });
 
+    // ترتيب قائمة "لم يُفتقد بعد" حسب الأولوية: الأقل افتقاداً منذ بداية الموسم يظهر أولاً
+    homeNeedsVisit.sort((a, b) => getHomeVisitCountSinceSeason(a) - getHomeVisitCountSinceSeason(b));
+
     // Compute Phone Visitation Lists
     const phoneNeedsCall = [];
     const phoneCalled = [];
@@ -848,73 +1507,70 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
     phoneAllMissed.sort((a, b) => (a.id || '').localeCompare(b.id || ''));
 
     const currentRoleNorm = servant?.role ? normalizeArabic(servant.role) : '';
+    const isStageAdmin = !isGeneralAdmin && currentRoleNorm === 'امين مرحله';
     const isCurrentClassServant = !isGeneralAdmin && currentRoleNorm !== 'امين مرحله' && currentRoleNorm !== 'امين عام';
 
-    // Equal Distribution & Rotation Logic for Phone Visitation (Class Servants Only)
-    const myPhoneAssignment = (() => {
-        const totalMissed = phoneAllMissed.length;
-        const totalServants = allClassServants.length;
+    // أمين المرحلة يُعتبر مشاركًا إذا اختار فصلاً واحداً على الأقل
+    const stageAdminPhoneClasses = (() => {
+        const fromServant = Array.isArray(servant?.phoneVisitationClasses) ? servant.phoneVisitationClasses : [];
+        if (fromServant.length > 0) return fromServant;
+        const fromAll = allServants.find(s => s.id === servant?.id);
+        return Array.isArray(fromAll?.phoneVisitationClasses) ? fromAll.phoneVisitationClasses : [];
+    })();
+    const stageAdminParticipates = isStageAdmin && stageAdminPhoneClasses.length > 0;
 
-        if (totalMissed === 0 || totalServants === 0 || !isCurrentClassServant) {
+    const isEligibleForPhoneDistribution = isCurrentClassServant || stageAdminParticipates;
+
+
+    // Equal Distribution & Rotation Logic for Phone Visitation (Class Servants & Participating Stage Admins - Per Class)
+    const myPhoneAssignment = (() => {
+        if (!isEligibleForPhoneDistribution) {
             return {
                 myNeedsCall: phoneNeedsCall,
                 myCalled: phoneCalled,
-                servantIndex: 0,
-                totalServants: Math.max(totalServants, 1),
                 myQuota: phoneNeedsCall.length,
-                totalMissed,
-                isClassServant: isCurrentClassServant
+                totalMissed: phoneAllMissed.length,
+                totalServants: 1,
+                isClassServant: false
             };
         }
 
-        const currentServantId = servant?.id;
-        let servantIdx = allClassServants.findIndex(s => s.id === currentServantId);
-        if (servantIdx === -1) servantIdx = 0;
-
-        const hash = (lastFridayStr || '').split('-').reduce((acc, p) => acc + (parseInt(p, 10) || 0), 0);
-        const rotationOffset = hash % totalServants;
-
-        const baseQuota = Math.floor(totalMissed / totalServants);
-        const remainder = totalMissed % totalServants;
-
-        let currentOffset = 0;
-        const servantRanges = {};
-
-        for (let i = 0; i < totalServants; i++) {
-            const sIndex = (rotationOffset + i) % totalServants;
-            const quota = baseQuota + (i < remainder ? 1 : 0);
-            const start = currentOffset;
-            const end = currentOffset + quota;
-            servantRanges[sIndex] = { start, end, quota };
-            currentOffset = end;
-        }
-
-        const myRange = servantRanges[servantIdx] || { start: 0, end: totalMissed, quota: totalMissed };
-        const myAssignedAllMissed = phoneAllMissed.slice(myRange.start, myRange.end);
-
-        const myNeedsCall = myAssignedAllMissed.filter(st => {
-            const pv = st.phoneVisitations || {};
-            return pv[lastFridayStr]?.status !== 'called';
+        const myNeedsCall = phoneNeedsCall.filter(st => {
+            const assigned = getAssignedServantForStudent(st, lastFridayStr);
+            return assigned?.id === servant?.id;
         });
 
-        const myCalled = myAssignedAllMissed.filter(st => {
-            const pv = st.phoneVisitations || {};
-            return pv[lastFridayStr]?.status === 'called';
+        const myCalled = phoneCalled.filter(st => {
+            const assigned = getAssignedServantForStudent(st, lastFridayStr);
+            return assigned?.id === servant?.id;
         });
+
+        const targetClasses = filterClass ? [filterClass] : (myClasses.length > 0 ? myClasses : []);
+        const sIds = new Set();
+        targetClasses.forEach(c => {
+            getClassServants(c).forEach(s => sIds.add(s.id));
+        });
+        const totalServants = Math.max(sIds.size, 1);
 
         return {
             myNeedsCall,
             myCalled,
-            servantIndex: servantIdx,
+            myQuota: myNeedsCall.length + myCalled.length,
+            totalMissed: phoneAllMissed.length,
             totalServants,
-            myQuota: myAssignedAllMissed.length,
-            totalMissed,
             isClassServant: true
         };
     })();
 
-    const displayedPhoneNeedsCall = (showOnlyMyAssigned && isCurrentClassServant) ? myPhoneAssignment.myNeedsCall : phoneNeedsCall;
-    const displayedPhoneCalled = (showOnlyMyAssigned && isCurrentClassServant) ? myPhoneAssignment.myCalled : phoneCalled;
+    // Sort phoneNeedsCall: most missed weeks first (ascending attendance = most urgent first)
+    const sortedPhoneNeedsCall = [...phoneNeedsCall].sort((a, b) => {
+        const missedA = getConsecutiveMissedWeeks(a);
+        const missedB = getConsecutiveMissedWeeks(b);
+        return missedB - missedA; // most missed first
+    });
+
+    const displayedPhoneNeedsCall = (showOnlyMyAssigned && isEligibleForPhoneDistribution) ? myPhoneAssignment.myNeedsCall.sort((a, b) => getConsecutiveMissedWeeks(b) - getConsecutiveMissedWeeks(a)) : sortedPhoneNeedsCall;
+    const displayedPhoneCalled = (showOnlyMyAssigned && isEligibleForPhoneDistribution) ? myPhoneAssignment.myCalled : phoneCalled;
 
     const markVisitation = async () => {
         if (!partnerModal.studentId) return;
@@ -923,20 +1579,22 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         const updates = {};
         const timestamp = new Date().toISOString();
 
-        const rawServantName = typeof servant?.name === 'object' ? servant?.name?.name : (servant?.nameStr || servant?.name);
-        const sId = (isGeneralAdmin ? (user?.uid || servant?.id || 'general_admin') : servant?.id) || 'unknown';
+        const sId = isGeneralAdmin ? (user?.uid || servant?.id || 'admin') : servant?.id;
         
-        const currentCode = isGeneralAdmin ? (servant?.code || '') : (servant?.code || servant?.servantCode || '');
+        const currentCode = isGeneralAdmin ? '' : (servant?.code || servant?.servantCode || '');
         const sNameWithCode = isGeneralAdmin 
-            ? (rawServantName || user?.email || 'الأمين العام') 
-            : `${rawServantName || 'خادم غير معروف'}${currentCode ? ` - ${currentCode}` : ''}`;
+            ? (servant?.nameStr || servant?.name || user?.email || 'الأمين العام') 
+            : `${servant?.nameStr || servant?.name || 'خادم غير معروف'}${currentCode ? ` - ${currentCode}` : ''}`;
+
+        const trimmedNote = visitationNote.trim();
 
         if (partnerModal.isPhone) {
             updates[`phoneVisitations.${partnerModal.missedFriday}`] = {
                 status: 'called',
                 servantId: sId,
                 servantName: sNameWithCode,
-                timestamp
+                timestamp,
+                ...(trimmedNote ? { note: trimmedNote } : {})
             };
         } else {
             const selectedNames = selectedServants.map(id => {
@@ -955,7 +1613,8 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                 visitedBy: [sNameWithCode, ...selectedNames],
                 visitedByIds: [sId, ...selectedServants],
                 partnerId: selectedServants.length > 0 ? 'multi_partner' : null,
-                timestamp
+                timestamp,
+                ...(trimmedNote ? { note: trimmedNote } : {})
             };
         }
 
@@ -982,6 +1641,7 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         const studentIdToUpdate = partnerModal.studentId;
         setPartnerModal({ show: false, studentId: null, isPhone: false, missedFriday: null });
         setSelectedServants([]);
+        setVisitationNote('');
 
         if (!navigator.onLine) {
             addPendingVisitationTask({ studentId: studentIdToUpdate, updates });
@@ -1001,6 +1661,56 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         }
     };
 
+    const saveEditedNote = async () => {
+        if (!editNoteModal.studentId || !editNoteModal.periodKey) return;
+
+        const fieldKey = editNoteModal.isPhone
+            ? `phoneVisitations.${editNoteModal.periodKey}.note`
+            : `homeVisitations.${editNoteModal.periodKey}.note`;
+
+        const trimmedNote = editNoteModal.note.trim();
+        const updates = { [fieldKey]: trimmedNote };
+
+        // Optimistic local state update
+        setStudents(prev => prev.map(s => {
+            if (s.id !== editNoteModal.studentId) return s;
+            const copy = { ...s };
+            if (editNoteModal.isPhone) {
+                const pv = { ...(copy.phoneVisitations || {}) };
+                if (pv[editNoteModal.periodKey]) {
+                    pv[editNoteModal.periodKey] = { ...pv[editNoteModal.periodKey], note: trimmedNote };
+                }
+                copy.phoneVisitations = pv;
+            } else {
+                const hv = { ...(copy.homeVisitations || {}) };
+                if (hv[editNoteModal.periodKey]) {
+                    hv[editNoteModal.periodKey] = { ...hv[editNoteModal.periodKey], note: trimmedNote };
+                }
+                copy.homeVisitations = hv;
+            }
+            return copy;
+        }));
+
+        playSuccessSound();
+        triggerHapticSuccess();
+
+        const studentIdToUpdate = editNoteModal.studentId;
+        setEditNoteModal({ show: false, studentId: null, studentName: '', isPhone: false, periodKey: null, note: '' });
+
+        if (!navigator.onLine) {
+            addPendingVisitationTask({ studentId: studentIdToUpdate, updates });
+            return;
+        }
+
+        try {
+            const stRef = doc(db, 'students', studentIdToUpdate);
+            await updateDoc(stRef, updates);
+        } catch (error) {
+            console.warn("Failed to update note online, queuing offline:", error);
+            addPendingVisitationTask({ studentId: studentIdToUpdate, updates });
+        }
+    };
+
     const saveLateVisitation = async () => {
         if (!lateModal.studentId || !lateModal.periodKey) return;
         
@@ -1008,13 +1718,12 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         const updates = {};
         const timestamp = new Date().toISOString();
 
-        const rawServantName = typeof servant?.name === 'object' ? servant?.name?.name : (servant?.nameStr || servant?.name);
-        const sId = (isGeneralAdmin ? (user?.uid || servant?.id || 'general_admin') : servant?.id) || 'unknown';
+        const sId = isGeneralAdmin ? (user?.uid || servant?.id || 'admin') : servant?.id;
         
-        const currentCode = isGeneralAdmin ? (servant?.code || '') : (servant?.code || servant?.servantCode || '');
+        const currentCode = isGeneralAdmin ? '' : (servant?.code || servant?.servantCode || '');
         const sNameWithCode = isGeneralAdmin 
-            ? (rawServantName || user?.email || 'الأمين العام') 
-            : `${rawServantName || 'خادم غير معروف'}${currentCode ? ` - ${currentCode}` : ''}`;
+            ? (servant?.nameStr || servant?.name || user?.email || 'الأمين العام') 
+            : `${servant?.nameStr || servant?.name || 'خادم غير معروف'}${currentCode ? ` - ${currentCode}` : ''}`;
 
         if (lateModal.isPhone) {
             updates[`phoneVisitations.${lateModal.periodKey}`] = {
@@ -1252,8 +1961,7 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         ? Math.round((visitedList.length / denominator) * 100) 
         : 100;
 
-    const currentYr = new Date().getFullYear();
-    const years = [currentYr - 2, currentYr - 1, currentYr, currentYr + 1];
+    const years = [2024, 2025, 2026];
     const months = [
         { value: 1, label: 'يناير (1)' },
         { value: 2, label: 'فبراير (2)' },
@@ -1286,7 +1994,7 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                     <select
                         className="p-3 bg-white dark:bg-[#0f172a] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl outline-none focus:ring-2 focus:ring-blue-500 font-bold max-w-sm w-full transition-colors duration-300 disabled:opacity-75 disabled:cursor-not-allowed cursor-pointer"
                         value={filterStage}
-                        onChange={e => updateStageFilter(e.target.value)}
+                        onChange={e => { setFilterStage(e.target.value); setFilterClass(''); }}
                         disabled={!isGeneralAdmin && allowedStages.length <= 1}
                     >
                         {allowedStages.length > 1 && <option value="">كل المراحل</option>}
@@ -1299,7 +2007,7 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                     <select
                         className="p-3 bg-white dark:bg-[#0f172a] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl outline-none focus:ring-2 focus:ring-blue-500 font-bold max-w-sm w-full transition-colors duration-300 cursor-pointer disabled:opacity-75 disabled:cursor-not-allowed"
                         value={filterClass}
-                        onChange={e => updateClassFilter(e.target.value)}
+                        onChange={e => setFilterClass(e.target.value)}
                         disabled={!isGeneralAdmin && ((filterStage ? (STAGE_CLASS_MAP[filterStage] || []).filter(cls => isGeneralAdmin || allAuthorizedClasses.includes(cls)) : allAuthorizedClasses).length <= 1)}
                     >
                         <option value="">{filterStage ? 'كل فصول المرحلة' : 'كل الفصول'}</option>
@@ -1374,9 +2082,10 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                             <div className="space-y-4 max-h-[60vh] overflow-y-auto mt-4 pr-1">
                                 {homeNeedsVisit.length === 0 ? <p className="text-center text-slate-400 text-sm py-8">لا يوجد مخدومين هنا</p> : 
                                     homeNeedsVisit.map(st => (
-                                        <div key={st.id} className="relative bg-white dark:bg-[#1e293b] hover:bg-slate-50 dark:hover:bg-[#243146] border border-slate-200 dark:border-slate-700/50 rounded-xl p-4 shadow-sm transition-all duration-200">
-                                            {/* Top Bar: Photo on right, Map actions on left */}
+                                        <div key={st.id} className="bg-white dark:bg-[#1e293b] hover:bg-slate-50 dark:hover:bg-[#243146] border border-slate-200 dark:border-slate-700/50 rounded-xl p-4 shadow-sm transition-all duration-200">
+                                            {/* Top Dedicated Bar: Photo on right, Actions/Badges on left */}
                                             <div className="flex items-center justify-between gap-3 pb-3 mb-3 border-b border-slate-100 dark:border-slate-800/80">
+                                                {/* Student Photo Box */}
                                                 <button
                                                     type="button"
                                                     onClick={() => setPhotoModalStudent(st)}
@@ -1385,10 +2094,10 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                                                 >
                                                     <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl overflow-hidden border-2 border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 shadow-sm flex items-center justify-center transition-all duration-200 group-hover:scale-105 group-hover:border-blue-500 group-hover:shadow-md">
                                                         {st.photoUrl ? (
-                                                            <img
-                                                                src={st.photoUrl}
-                                                                alt={st.name}
-                                                                className="w-full h-full object-cover"
+                                                            <img 
+                                                                src={st.photoUrl} 
+                                                                alt={st.name} 
+                                                                className="w-full h-full object-cover" 
                                                             />
                                                         ) : (
                                                             <User className="w-8 h-8 sm:w-10 sm:h-10 text-slate-400 dark:text-slate-500 group-hover:text-blue-500 transition-colors" />
@@ -1397,19 +2106,20 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                                                             <ZoomIn size={18} />
                                                         </div>
                                                     </div>
-                                                    <span className={`absolute -bottom-1 -left-1 text-white p-1 rounded-full shadow-sm group-hover:scale-110 transition-transform ${st.photoUrl ? 'bg-blue-600' : 'bg-amber-500'}`} title={st.photoUrl ? 'تعديل الصورة' : 'إضافة صورة'}>
+                                                    <span className={`absolute -bottom-1 -left-1 text-white p-1 rounded-full shadow-xs group-hover:scale-110 transition-transform ${st.photoUrl ? 'bg-blue-600' : 'bg-amber-500'}`} title={st.photoUrl ? 'تعديل الصورة' : 'إضافة صورة'}>
                                                         {st.photoUrl ? <Camera size={11} /> : <Plus size={11} />}
                                                     </span>
                                                 </button>
 
-                                                <div className="flex items-center gap-1.5 shrink-0">
+                                                {/* أزرار الموقع والأولوية */}
+                                                <div className="flex flex-col items-end gap-1.5 shrink-0">
                                                     {st.homeLocation ? (
-                                                        <>
-                                                            <a
+                                                        <div className="flex items-center gap-1">
+                                                            <a 
                                                                 href={`https://www.google.com/maps/dir/?api=1&destination=${st.homeLocation.latitude},${st.homeLocation.longitude}`}
                                                                 target="_blank"
                                                                 rel="noopener noreferrer"
-                                                                className="flex items-center gap-1 bg-blue-50 text-blue-600 dark:bg-blue-950/40 dark:text-blue-400 border border-blue-200 dark:border-blue-900/40 px-2 py-0.5 rounded-lg text-xs font-black hover:bg-blue-100 dark:hover:bg-blue-900/60 shadow-sm transition active:scale-95 cursor-pointer shrink-0"
+                                                                className="flex items-center gap-1 bg-blue-50 text-blue-600 dark:bg-blue-950/40 dark:text-blue-400 border border-blue-200 dark:border-blue-900/40 px-2.5 py-1 rounded-lg text-xs font-black hover:bg-blue-100 dark:hover:bg-blue-900/60 shadow-xs transition active:scale-95 cursor-pointer shrink-0"
                                                                 title="افتح الاتجاهات على خريطة جوجل"
                                                             >
                                                                 <MapPin size={11} className="fill-blue-600 dark:fill-blue-400" />
@@ -1426,7 +2136,7 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                                                             >
                                                                 <MapPin size={11} />
                                                             </button>
-                                                        </>
+                                                        </div>
                                                     ) : (
                                                         <button
                                                             type="button"
@@ -1434,28 +2144,48 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                                                                 setLocationModal({ show: true, student: st });
                                                                 setLocationInput('');
                                                             }}
-                                                            className="flex items-center gap-1 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-900/40 px-2 py-0.5 rounded-lg text-xs font-bold hover:bg-emerald-100 dark:hover:bg-emerald-900/60 shadow-sm transition active:scale-95 cursor-pointer shrink-0"
+                                                            className="flex items-center gap-1 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-900/40 px-2.5 py-1 rounded-lg text-xs font-bold hover:bg-emerald-100 dark:hover:bg-emerald-900/60 shadow-xs transition active:scale-95 cursor-pointer shrink-0"
                                                             title="تحديد الموقع الجغرافي"
                                                         >
                                                             <MapPin size={11} />
                                                             <span>📍 تحديد الموقع</span>
                                                         </button>
                                                     )}
+                                                    {/* بادج الأولوية — تحت زرار الموقع مباشرة بحجم مناسب */}
+                                                    {(() => {
+                                                        const visitCount = getHomeVisitCountSinceSeason(st);
+                                                        const color = visitCount === 0
+                                                            ? 'bg-red-100 text-red-700 border-red-200 dark:bg-red-950/40 dark:text-red-400 dark:border-red-900/40'
+                                                            : 'bg-amber-100 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-400 dark:border-amber-900/40';
+                                                        const label = visitCount === 0
+                                                            ? 'تم افتقاد 0 مرات'
+                                                            : visitCount === 1
+                                                            ? 'تم افتقاد 1 مرة'
+                                                            : `تم افتقاد ${visitCount} مرات`;
+                                                        return (
+                                                            <span className={`px-2 py-0.5 rounded-full text-[11px] font-black border shadow-xs whitespace-nowrap ${color}`}>
+                                                                {label}
+                                                            </span>
+                                                        );
+                                                    })()}
                                                 </div>
                                             </div>
 
-                                            <Link
-                                                to={getStudentProfileUrl(st.id)}
-                                                className="font-black text-slate-800 dark:text-slate-100 text-lg mb-1 hover:text-blue-600 dark:hover:text-blue-400 hover:underline cursor-pointer transition-colors inline-block"
-                                                title="انتقل إلى ملف المخدوم للتعديل"
-                                            >
-                                                {st.name}
-                                            </Link>
-                                            {st.assignedClass && (
-                                                <span className="block bg-transparent border-none p-0 text-sm font-medium text-slate-500 dark:text-slate-400 mb-2">
-                                                    {st.assignedClass}
-                                                </span>
-                                            )}
+                                            {/* بيانات المخدوم بكامل العرض بدون مزاحمة */}
+                                            <div className="mb-3">
+                                                <Link 
+                                                    to={getStudentProfileUrl(st.id)} 
+                                                    className="font-black text-slate-800 dark:text-slate-100 text-lg hover:text-blue-600 dark:hover:text-blue-400 hover:underline cursor-pointer transition-colors block leading-snug"
+                                                    title="انتقل إلى ملف المخدوم للتعديل"
+                                                >
+                                                    {st.name}
+                                                </Link>
+                                                {st.assignedClass && (
+                                                    <span className="inline-block mt-0.5 text-xs sm:text-sm font-semibold text-slate-500 dark:text-slate-400">
+                                                        {st.assignedClass}
+                                                    </span>
+                                                )}
+                                            </div>
                                             <div className="space-y-1.5 text-sm text-slate-600 dark:text-slate-400 mb-4">
                                                 <p className="flex items-center gap-2"><Phone size={14} className="text-slate-400 dark:text-slate-500"/> {st.phones?.[0] || '—'} <span className="font-mono text-xs bg-slate-100 dark:bg-[#0f172a] text-slate-600 dark:text-slate-400 px-2 py-0.5 rounded border border-slate-200 dark:border-slate-800">{st.code}</span></p>
                                                 <p className="flex items-start gap-2">
@@ -1486,7 +2216,65 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                                                 }
                                                 return null;
                                             })()}
-                                            <button onClick={() => setPartnerModal({ show: true, studentId: st.id, isPhone: false })} className="w-full py-2.5 bg-orange-50 dark:bg-orange-950/20 border border-orange-200 dark:border-transparent text-orange-700 dark:text-orange-400 rounded-xl text-sm font-bold hover:bg-orange-100 dark:hover:bg-orange-900/30 transition cursor-pointer">
+
+                                            {/* ملاحظات آخر افتقاد منزلي للمخدوم */}
+                                            {(() => {
+                                                const lastHomeVisit = getLastHomeVisitationInfo(st);
+                                                if (!lastHomeVisit) return null;
+
+                                                if (lastHomeVisit.status === 'has_note') {
+                                                    return (
+                                                        <div className="mb-3 p-3 rounded-2xl bg-amber-50/90 dark:bg-amber-950/25 border border-amber-200/90 dark:border-amber-900/40 text-xs">
+                                                            <div className="flex flex-wrap items-center justify-between gap-1.5 mb-1.5 pb-1.5 border-b border-amber-200/60 dark:border-amber-900/30">
+                                                                <span className="font-black text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
+                                                                    <FileText size={13} className="shrink-0 text-amber-600 dark:text-amber-400" />
+                                                                    <span>ملاحظات آخر افتقاد ({lastHomeVisit.monthName}):</span>
+                                                                </span>
+                                                                {lastHomeVisit.visitedBy && (
+                                                                    <span className="text-[11px] text-amber-700/80 dark:text-amber-400/80 font-bold truncate max-w-[200px]" title={lastHomeVisit.visitedBy}>
+                                                                        بواسطة: {lastHomeVisit.visitedBy}
+                                                                    </span>
+                                                                )}
+                                                            </div>
+                                                            <p className="font-semibold text-slate-700 dark:text-slate-200 leading-relaxed whitespace-pre-wrap break-words text-xs sm:text-[13px] pr-4">
+                                                                {lastHomeVisit.note}
+                                                            </p>
+                                                        </div>
+                                                    );
+                                                }
+
+                                                if (lastHomeVisit.status === 'no_note') {
+                                                    return (
+                                                        <div className="mb-3 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/70 text-xs flex items-center justify-between">
+                                                            <span className="font-bold text-slate-600 dark:text-slate-400 flex items-center gap-1.5">
+                                                                <FileText size={13} className="text-slate-400 shrink-0" />
+                                                                <span>آخر افتقاد ({lastHomeVisit.monthName}):</span>
+                                                            </span>
+                                                            <span className="font-bold text-slate-500 dark:text-slate-400 bg-slate-200/70 dark:bg-slate-700/60 px-2 py-0.5 rounded-md text-[11px]">
+                                                                لم تُسجل ملاحظات
+                                                            </span>
+                                                        </div>
+                                                    );
+                                                }
+
+                                                if (lastHomeVisit.status === 'never_visited') {
+                                                    return (
+                                                        <div className="mb-3 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/70 text-xs flex items-center justify-between">
+                                                            <span className="font-bold text-slate-600 dark:text-slate-400 flex items-center gap-1.5">
+                                                                <Home size={13} className="text-slate-400 shrink-0" />
+                                                                <span>آخر افتقاد منزلي:</span>
+                                                            </span>
+                                                            <span className="font-bold text-slate-500 dark:text-slate-400 bg-slate-200/70 dark:bg-slate-700/60 px-2 py-0.5 rounded-md text-[11px]">
+                                                                لم يُفتقد منزلياً بعد
+                                                            </span>
+                                                        </div>
+                                                    );
+                                                }
+
+                                                return null;
+                                            })()}
+
+                                            <button onClick={() => { setPartnerModal({ show: true, studentId: st.id, isPhone: false }); setVisitationNote(''); }} className="w-full py-2.5 bg-orange-50 dark:bg-orange-950/20 border border-orange-200 dark:border-transparent text-orange-700 dark:text-orange-400 rounded-xl text-sm font-bold hover:bg-orange-100 dark:hover:bg-orange-900/30 transition cursor-pointer">
                                                 تسجيل زيارة
                                             </button>
                                         </div>
@@ -1508,19 +2296,21 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                                 {homeVisited.length === 0 ? <p className="text-center text-slate-400 text-sm py-8">لا يوجد سجلات هذا الشهر</p> : 
                                     homeVisited.map(st => (
                                         <div key={st.id} className="bg-white dark:bg-[#1e293b] hover:bg-slate-50 dark:hover:bg-[#243146] border border-slate-200 dark:border-slate-700/50 rounded-xl p-4 shadow-sm transition-all duration-200">
-                                            <div className="flex justify-between items-start gap-3">
+                                            {/* Top Dedicated Bar: Photo on right, Map & Undo on left */}
+                                            <div className="flex items-center justify-between gap-3 pb-3 mb-3 border-b border-slate-100 dark:border-slate-800/80">
+                                                {/* Student Photo Box */}
                                                 <button
                                                     type="button"
                                                     onClick={() => setPhotoModalStudent(st)}
-                                                    className="relative shrink-0 group cursor-pointer focus:outline-none mt-0.5"
+                                                    className="relative shrink-0 group cursor-pointer focus:outline-none"
                                                     title="اضغط لعرض وتعديل صورة المخدوم"
                                                 >
                                                     <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl overflow-hidden border-2 border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 shadow-sm flex items-center justify-center transition-all duration-200 group-hover:scale-105 group-hover:border-blue-500 group-hover:shadow-md">
                                                         {st.photoUrl ? (
-                                                            <img
-                                                                src={st.photoUrl}
-                                                                alt={st.name}
-                                                                className="w-full h-full object-cover"
+                                                            <img 
+                                                                src={st.photoUrl} 
+                                                                alt={st.name} 
+                                                                className="w-full h-full object-cover" 
                                                             />
                                                         ) : (
                                                             <User className="w-8 h-8 sm:w-10 sm:h-10 text-slate-400 dark:text-slate-500 group-hover:text-blue-500 transition-colors" />
@@ -1529,31 +2319,37 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                                                             <ZoomIn size={18} />
                                                         </div>
                                                     </div>
-                                                    <span className={`absolute -bottom-1 -left-1 text-white p-1 rounded-full shadow-sm group-hover:scale-110 transition-transform ${st.photoUrl ? 'bg-blue-600' : 'bg-amber-500'}`} title={st.photoUrl ? 'تعديل الصورة' : 'إضافة صورة'}>
+                                                    <span className={`absolute -bottom-1 -left-1 text-white p-1 rounded-full shadow-xs group-hover:scale-110 transition-transform ${st.photoUrl ? 'bg-blue-600' : 'bg-amber-500'}`} title={st.photoUrl ? 'تعديل الصورة' : 'إضافة صورة'}>
                                                         {st.photoUrl ? <Camera size={11} /> : <Plus size={11} />}
                                                     </span>
                                                 </button>
-                                                <div className="flex-1 min-w-0">
-                                                    <Link 
-                                                        to={getStudentProfileUrl(st.id)}
-                                                        className="font-black text-slate-800 dark:text-slate-100 text-lg mb-1 hover:text-blue-600 dark:hover:text-blue-400 hover:underline cursor-pointer transition-colors inline-block"
-                                                        title="انتقل إلى ملف المخدوم للتعديل"
-                                                    >
-                                                        {st.name}
-                                                    </Link>
-                                                    <div className="text-xs text-slate-500 dark:text-slate-400 font-bold space-y-1 flex flex-col gap-1">
-                                                        <span className="text-slate-500 dark:text-slate-200">الخدام المسؤولين: <span className="text-slate-700 dark:text-white font-black">{st.homeVisitations[currentMonth].visitedBy ? st.homeVisitations[currentMonth].visitedBy.join(' ، ') : st.homeVisitations[currentMonth].servantName}</span></span>
-                                                        {!st.homeVisitations[currentMonth].visitedBy && st.homeVisitations[currentMonth].partnerId && <span>ومشاركة خادم آخر</span>}
-                                                    </div>
+
+                                                {/* أزرار الخريطة والتراجع */}
+                                                <div className="flex items-center gap-1.5 shrink-0">
                                                     {st.homeLocation ? (
-                                                        <a 
-                                                            href={`https://www.google.com/maps/dir/?api=1&destination=${st.homeLocation.latitude},${st.homeLocation.longitude}`}
-                                                            target="_blank"
-                                                            rel="noopener noreferrer"
-                                                            className="inline-flex items-center gap-1 text-xs font-bold text-blue-600 dark:text-blue-400 hover:underline mt-1"
-                                                        >
-                                                            <MapPin size={11} /> <span>خريطة 🗺️</span>
-                                                        </a>
+                                                        <div className="flex items-center gap-1">
+                                                            <a 
+                                                                href={`https://www.google.com/maps/dir/?api=1&destination=${st.homeLocation.latitude},${st.homeLocation.longitude}`}
+                                                                target="_blank"
+                                                                rel="noopener noreferrer"
+                                                                className="flex items-center gap-1 bg-blue-50 text-blue-600 dark:bg-blue-950/40 dark:text-blue-400 border border-blue-200 dark:border-blue-900/40 px-2.5 py-1 rounded-lg text-xs font-black hover:bg-blue-100 dark:hover:bg-blue-900/60 shadow-xs transition active:scale-95 cursor-pointer"
+                                                                title="افتح الاتجاهات على خريطة جوجل"
+                                                            >
+                                                                <MapPin size={11} className="fill-blue-600 dark:fill-blue-400" />
+                                                                <span>خريطة 🗺️</span>
+                                                            </a>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => {
+                                                                    setLocationModal({ show: true, student: st });
+                                                                    setLocationInput(st.homeLocation ? `${st.homeLocation.latitude}, ${st.homeLocation.longitude}` : '');
+                                                                }}
+                                                                className="p-1 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 bg-slate-100 dark:bg-slate-800 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded-lg border border-slate-200 dark:border-slate-700 transition cursor-pointer"
+                                                                title="تعديل الموقع الجغرافي"
+                                                            >
+                                                                <MapPin size={11} />
+                                                            </button>
+                                                        </div>
                                                     ) : (
                                                         <button
                                                             type="button"
@@ -1561,27 +2357,109 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                                                                 setLocationModal({ show: true, student: st });
                                                                 setLocationInput('');
                                                             }}
-                                                            className="inline-flex items-center gap-1 text-xs font-bold text-emerald-600 dark:text-emerald-400 hover:underline mt-1"
+                                                            className="flex items-center gap-1 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-900/40 px-2.5 py-1 rounded-lg text-xs font-bold hover:bg-emerald-100 dark:hover:bg-emerald-900/60 shadow-xs transition active:scale-95 cursor-pointer"
+                                                            title="تحديد الموقع الجغرافي"
                                                         >
-                                                            <MapPin size={11} /> <span>📍 إضافة موقع جغرافي</span>
+                                                            <MapPin size={11} />
+                                                            <span>📍 موقع</span>
                                                         </button>
                                                     )}
+
+                                                    <button
+                                                        onClick={() => {
+                                                            if (window.confirm(`هل أنت متأكد من التراجع عن افتقاد ${st.name}؟`)) {
+                                                                // ✅ Optimistic local state update — works offline & online
+                                                                setStudents(prev => prev.map(s => {
+                                                                    if (s.id !== st.id) return s;
+                                                                    const copy = { ...s };
+                                                                    const hv = { ...(copy.homeVisitations || {}) };
+                                                                    delete hv[currentMonth];
+                                                                    copy.homeVisitations = hv;
+                                                                    return copy;
+                                                                }));
+                                                                if (!navigator.onLine) {
+                                                                    // Offline: cancel/reverse the custom queue — avoids re-add race
+                                                                    cancelOrUndoVisitationTask({
+                                                                        studentId: st.id,
+                                                                        fieldKey: `homeVisitations.${currentMonth}`
+                                                                    });
+                                                                } else {
+                                                                    // Online: direct Firestore call
+                                                                    const stRef = doc(db, 'students', st.id);
+                                                                    updateDoc(stRef, {
+                                                                        [`homeVisitations.${currentMonth}`]: deleteField()
+                                                                    }).catch(err => console.error('خطأ في التراجع:', err));
+                                                                }
+                                                            }
+                                                        }}
+                                                        className="p-1.5 text-rose-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg transition-all shrink-0 cursor-pointer"
+                                                        title="تراجع عن الافتقاد"
+                                                    >
+                                                        <Undo2 size={18} />
+                                                    </button>
                                                 </div>
-                                                <button
-                                                    onClick={() => {
-                                                        if (window.confirm(`هل أنت متأكد من التراجع عن افتقاد ${st.name}؟`)) {
-                                                            const stRef = doc(db, 'students', st.id);
-                                                            updateDoc(stRef, {
-                                                                [`homeVisitations.${currentMonth}`]: deleteField()
-                                                            }).catch(err => console.error('خطأ في التراجع:', err));
-                                                        }
-                                                    }}
-                                                    className="p-2 text-rose-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg transition-all shrink-0"
-                                                    title="تراجع عن الافتقاد"
-                                                >
-                                                    <Undo2 size={18} />
-                                                </button>
                                             </div>
+
+                                            {/* بيانات المخدوم بكامل العرض */}
+                                            <div className="mb-2">
+                                                <Link 
+                                                    to={getStudentProfileUrl(st.id)}
+                                                    className="font-black text-slate-800 dark:text-slate-100 text-lg hover:text-blue-600 dark:hover:text-blue-400 hover:underline cursor-pointer transition-colors block leading-snug"
+                                                    title="انتقل إلى ملف المخدوم للتعديل"
+                                                >
+                                                    {st.name}
+                                                </Link>
+                                                <div className="text-xs text-slate-500 dark:text-slate-400 font-bold space-y-1 mt-1">
+                                                    <span className="text-slate-500 dark:text-slate-300">الخدام المسؤولين: <span className="text-slate-700 dark:text-white font-black">{st.homeVisitations[currentMonth].visitedBy ? st.homeVisitations[currentMonth].visitedBy.join(' ، ') : st.homeVisitations[currentMonth].servantName}</span></span>
+                                                    {!st.homeVisitations[currentMonth].visitedBy && st.homeVisitations[currentMonth].partnerId && <span className="mr-1">ومشاركة خادم آخر</span>}
+                                                </div>
+                                            </div>
+
+                                            {/* ملاحظات الافتقاد المنزلي في خانة تم الافتقاد */}
+                                            {st.homeVisitations?.[currentMonth]?.note ? (
+                                                <div className="mt-2.5 p-2.5 bg-amber-50/80 dark:bg-amber-950/20 border border-amber-200/60 dark:border-amber-900/40 rounded-xl">
+                                                    <div className="flex justify-between items-center mb-1">
+                                                        <span className="flex items-center gap-1 text-[11px] font-bold text-amber-800 dark:text-amber-400">
+                                                            <FileText size={12} />
+                                                            ملاحظات الافتقاد:
+                                                        </span>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setEditNoteModal({
+                                                                show: true,
+                                                                studentId: st.id,
+                                                                studentName: st.name,
+                                                                isPhone: false,
+                                                                periodKey: currentMonth,
+                                                                note: st.homeVisitations[currentMonth].note || ''
+                                                            })}
+                                                            className="text-[11px] font-bold text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-0.5 cursor-pointer"
+                                                            title="تعديل الملاحظة"
+                                                        >
+                                                            <Edit3 size={11} /> تعديل
+                                                        </button>
+                                                    </div>
+                                                    <p className="text-xs text-slate-700 dark:text-slate-300 font-medium whitespace-pre-wrap leading-relaxed">
+                                                        {st.homeVisitations[currentMonth].note}
+                                                    </p>
+                                                </div>
+                                            ) : (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setEditNoteModal({
+                                                        show: true,
+                                                        studentId: st.id,
+                                                        studentName: st.name,
+                                                        isPhone: false,
+                                                        periodKey: currentMonth,
+                                                        note: ''
+                                                    })}
+                                                    className="inline-flex items-center gap-1 text-xs font-bold text-slate-400 hover:text-blue-600 dark:text-slate-500 dark:hover:text-blue-400 hover:underline mt-2 cursor-pointer transition-colors"
+                                                >
+                                                    <FileText size={12} />
+                                                    <span>+ إضافة ملاحظة</span>
+                                                </button>
+                                            )}
                                         </div>
                                     ))
                                 }
@@ -1615,6 +2493,62 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                         )}
                     </div>
 
+                    {/* Stage Admin — Info about phone visitation participation (read-only) */}
+                    {isStageAdmin && stageAdminParticipates && (
+                        <div className="bg-purple-50/70 dark:bg-purple-950/20 border border-purple-200/80 dark:border-purple-800/50 rounded-2xl p-3.5 flex items-center gap-3 text-xs font-bold text-purple-800 dark:text-purple-300">
+                            <Users size={16} className="shrink-0 text-purple-500 dark:text-purple-400" />
+                            <span>أنت مشارك في الافتقاد التليفوني لفصل/فصول: <span className="font-black">{stageAdminPhoneClasses.join('، ')}</span></span>
+                        </div>
+                    )}
+
+                    {/* Phone Distribution Snapshot Status Bar */}
+                    {(() => {
+                        const activeClass = filterClass || (allAuthorizedClasses.length === 1 ? allAuthorizedClasses[0] : null);
+                        if (!activeClass) return null;
+                        const docId = getDistributionDocId(lastFridayStr, activeClass);
+                        const dist = phoneDistributions[docId];
+                        const isLocked = !!dist?.isLocked;
+
+                        return (
+                            <div className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 rounded-2xl p-3 sm:px-4 flex flex-wrap items-center justify-between gap-2.5 text-xs shadow-sm">
+                                <div className="flex items-center gap-2.5">
+                                    <div className={`p-2 rounded-xl shrink-0 ${isLocked ? 'bg-emerald-50 text-emerald-600 dark:bg-emerald-950/40 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-900/40' : 'bg-blue-50 text-blue-600 dark:bg-blue-950/40 dark:text-blue-400 border border-blue-200 dark:border-blue-900/40'}`}>
+                                        <Lock size={15} />
+                                    </div>
+                                    <div>
+                                        <div className="flex items-center gap-2">
+                                            <span className="font-black text-slate-800 dark:text-slate-100 text-xs">
+                                                {isLocked ? `توزيع ${activeClass} مثبت ومحفوظ للأسبوع الحالي` : `جاري تثبيت توزيع ${activeClass}...`}
+                                            </span>
+                                            {isLocked && (
+                                                <span className="bg-emerald-100 dark:bg-emerald-500/10 text-emerald-800 dark:text-emerald-400 px-2 py-0.5 rounded-md text-[10px] font-black">
+                                                    محمي ومثبت 🔒
+                                                </span>
+                                            )}
+                                        </div>
+                                        {dist?.createdAt && (
+                                            <p className="text-[10px] text-slate-400 dark:text-slate-500 font-semibold mt-0.5">
+                                                ثُبت بتاريخ {new Date(dist.createdAt).toLocaleDateString('ar-EG', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })} • إجمالي الغائبين: {dist.totalMissed} مخدومين على {dist.servantsCount} خادم
+                                            </p>
+                                        )}
+                                    </div>
+                                </div>
+
+                                {isGeneralAdmin && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setRecreateDistModal({ show: true, className: activeClass })}
+                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-50 hover:bg-slate-100 dark:bg-slate-800 dark:hover:bg-slate-700/80 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-700 dark:text-slate-200 font-bold transition-all text-xs cursor-pointer shadow-sm active:scale-95"
+                                        title="إعادة توزيع الحصص للأسبوع الحالي بالتساوي"
+                                    >
+                                        <RefreshCw size={12} className="text-blue-600 dark:text-blue-400" />
+                                        <span>إعادة التوزيع للأسبوع الحالي</span>
+                                    </button>
+                                )}
+                            </div>
+                        );
+                    })()}
+
                     {/* Distribution Control Bar */}
                     <div className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm flex flex-wrap items-center justify-between gap-3">
                         <label className="flex items-center gap-2.5 cursor-pointer font-bold text-sm text-slate-800 dark:text-slate-200 select-none">
@@ -1624,16 +2558,18 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                                 onChange={(e) => setShowOnlyMyAssigned(e.target.checked)}
                                 className="w-4.5 h-4.5 rounded text-blue-600 focus:ring-blue-500 border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 cursor-pointer"
                             />
-                            <span>عرض المطلوب افتقادهم مني فقط (المكلف بي كخادم فصل)</span>
+                            <span>
+                                {isStageAdmin ? 'عرض المطلوب افتقادهم مني فقط (المكلف بي كأمين مرحلة)' : 'عرض المطلوب افتقادهم مني فقط (المكلف بي كخادم فصل)'}
+                            </span>
                         </label>
                         {showOnlyMyAssigned && (
-                            myPhoneAssignment.isClassServant ? (
+                            isEligibleForPhoneDistribution ? (
                                 <span className="bg-blue-100 dark:bg-blue-950/50 text-blue-800 dark:text-blue-300 border border-blue-200 dark:border-blue-900/40 px-3 py-1 rounded-xl text-xs font-black">
-                                    حصتك هذا الأسبوع: {myPhoneAssignment.myQuota} مخدومين (مقسمة من إجمالي {myPhoneAssignment.totalMissed} غائبين على {allClassServants.length} خادم فصل)
+                                    حصتك هذا الأسبوع: {myPhoneAssignment.myQuota} مخدومين (مقسمة من إجمالي {myPhoneAssignment.totalMissed} غائبين على {myPhoneAssignment.totalServants} خادم)
                                 </span>
                             ) : (
                                 <span className="bg-amber-100 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-900/40 px-3 py-1 rounded-xl text-xs font-bold">
-                                    ملاحظة: التقسيم يوزع بالتساوي على أمناء الفصل فقط ({allClassServants.length} خادم فصل). كأمين مرحلة / أمين عام تُعرض لك كافة الحالات.
+                                    ملاحظة: لم يتم تفعيل مشاركتك في الافتقاد التليفوني بعد. تواصل مع الأمين العام.
                                 </span>
                             )
                         )}
@@ -1653,18 +2589,100 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                                 {displayedPhoneNeedsCall.length === 0 ? <p className="text-center text-slate-400 text-sm py-8">{phoneSearch ? 'لا توجد نتائج تطابق البحث' : (showOnlyMyAssigned ? 'أتممت جميع المكالمات المكلف بها هذا الأسبوع! 🎉' : 'الجميع حضر الجمعة الماضية!')}</p> : 
                                     displayedPhoneNeedsCall.map(st => (
                                     <div key={st.id} className="bg-white dark:bg-[#1e293b] hover:bg-slate-50 dark:hover:bg-[#243146] border border-slate-200 dark:border-slate-700/50 rounded-xl p-4 shadow-sm transition-all duration-200">
-                                        <Link 
-                                            to={getStudentProfileUrl(st.id)}
-                                            className="font-black text-slate-800 dark:text-slate-100 text-lg mb-1 hover:text-blue-600 dark:hover:text-blue-400 hover:underline cursor-pointer transition-colors inline-block"
-                                            title="انتقل إلى ملف المخدوم للتعديل"
-                                        >
-                                            {st.name}
-                                        </Link>
+                                        {/* Header row: name + missed weeks badge */}
+                                        <div className="flex items-start justify-between gap-2 mb-1">
+                                            <Link 
+                                                to={getStudentProfileUrl(st.id)}
+                                                className="font-black text-slate-800 dark:text-slate-100 text-lg hover:text-blue-600 dark:hover:text-blue-400 hover:underline cursor-pointer transition-colors inline-block"
+                                                title="انتقل إلى ملف المخدوم للتعديل"
+                                            >
+                                                {st.name}
+                                            </Link>
+                                            {(() => {
+                                                const weeks = getConsecutiveMissedWeeks(st);
+                                                if (weeks === 0) return null;
+                                                const color = weeks >= 4
+                                                    ? 'bg-red-100 text-red-700 border-red-200 dark:bg-red-950/40 dark:text-red-400 dark:border-red-900/40'
+                                                    : weeks >= 2
+                                                    ? 'bg-amber-100 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-400 dark:border-amber-900/40'
+                                                    : 'bg-emerald-100 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-400 dark:border-emerald-900/40';
+                                                const text = weeks === 1 ? 'غائب أسبوع' : weeks === 2 ? 'غائب أسبوعين' : `غائب ${weeks} أسابيع`;
+                                                return (
+                                                    <span className={`shrink-0 px-2 py-0.5 rounded-full text-[11px] font-black border ${color}`}>
+                                                        {text}
+                                                    </span>
+                                                );
+                                            })()}
+                                        </div>
                                         {st.assignedClass && (
-                                            <span className="block bg-transparent border-none p-0 text-sm font-medium text-slate-500 dark:text-slate-400 mb-2">
+                                            <span className="block bg-transparent border-none p-0 text-sm font-medium text-slate-500 dark:text-slate-400 mb-1">
                                                 {st.assignedClass}
                                             </span>
                                         )}
+                                        {/* Assigned servant info */}
+                                        {(() => {
+                                            const assignedServant = getAssignedServantForStudent(st, lastFridayStr);
+                                            if (!assignedServant) return null;
+                                            const isMe = assignedServant.id === servant?.id;
+                                            return (
+                                                <div className={`flex items-center gap-1.5 text-[11px] font-bold mb-2 px-2 py-1 rounded-lg border ${isMe ? 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/30 dark:text-blue-300 dark:border-blue-900/50' : 'bg-slate-50 text-slate-500 border-slate-200 dark:bg-slate-800/50 dark:text-slate-400 dark:border-slate-700'}`}>
+                                                    <UserCheck size={11} />
+                                                    <span>المكلف بالافتقاد: <strong>{isMe ? 'أنا' : (assignedServant.name || 'خادم')}</strong></span>
+                                                    {assignedServant.isLocked && <Lock size={10} className="text-slate-400 dark:text-slate-500 mr-auto" title="مكلف بموجب التوزيع المثبت للأسبوع" />}
+                                                </div>
+                                            );
+                                        })()}
+
+                                        {/* سبب غياب الجمعة السابقة (يظهر فقط إذا كان غائباً الجمعة السابقة أيضاً) */}
+                                        {(() => {
+                                            const prevAbsence = getPreviousFridayAbsenceInfo(st, lastFridayStr);
+                                            if (!prevAbsence) return null;
+
+                                            if (prevAbsence.status === 'has_reason') {
+                                                return (
+                                                    <div className="mb-2 p-2.5 rounded-xl bg-amber-50/90 dark:bg-amber-950/25 border border-amber-200/80 dark:border-amber-900/40 text-xs">
+                                                        <div className="flex items-center gap-1.5 font-bold mb-1 text-amber-800 dark:text-amber-300">
+                                                            <FileText size={12} className="shrink-0" />
+                                                            <span>سبب غياب الجمعة الماضية:</span>
+                                                        </div>
+                                                        <p className="font-semibold text-slate-700 dark:text-slate-200 pr-4 leading-relaxed whitespace-pre-wrap">
+                                                            {prevAbsence.reason}
+                                                        </p>
+                                                    </div>
+                                                );
+                                            }
+
+                                            if (prevAbsence.status === 'not_specified') {
+                                                return (
+                                                    <div className="mb-2 px-2.5 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-xs flex items-center justify-between">
+                                                        <span className="font-bold text-slate-600 dark:text-slate-400 flex items-center gap-1.5">
+                                                            <HelpCircle size={12} className="text-slate-400 shrink-0" />
+                                                            <span>سبب غياب الجمعة الماضية:</span>
+                                                        </span>
+                                                        <span className="font-bold text-slate-500 dark:text-slate-400 bg-slate-200/70 dark:bg-slate-700/60 px-2 py-0.5 rounded-md text-[11px]">
+                                                            لم يُذكر
+                                                        </span>
+                                                    </div>
+                                                );
+                                            }
+
+                                            if (prevAbsence.status === 'not_visited') {
+                                                return (
+                                                    <div className="mb-2 px-2.5 py-1.5 rounded-xl bg-rose-50/70 dark:bg-rose-950/20 border border-rose-200/70 dark:border-rose-900/40 text-xs flex items-center justify-between">
+                                                        <span className="font-bold text-rose-800 dark:text-rose-300 flex items-center gap-1.5">
+                                                            <AlertCircle size={12} className="text-rose-500 shrink-0" />
+                                                            <span>سبب غياب الجمعة الماضية:</span>
+                                                        </span>
+                                                        <span className="font-black text-rose-700 dark:text-rose-400 bg-rose-100/80 dark:bg-rose-900/40 px-2 py-0.5 rounded-md text-[11px]">
+                                                            لم يُفتقد
+                                                        </span>
+                                                    </div>
+                                                );
+                                            }
+
+                                            return null;
+                                        })()}
+
                                         {(() => {
                                             const contactOptions = getContactOptions(st);
                                             if (contactOptions.length > 0) {
@@ -1676,8 +2694,9 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                                                                 <a 
                                                                     key={idx} 
                                                                     href={`tel:${opt.phone}`} 
-                                                                    onClick={() => {
+                                                                    onClick={(e) => {
                                                                         setPartnerModal({ show: true, studentId: st.id, isPhone: true, missedFriday: lastFridayStr });
+                                                                        setVisitationNote('');
                                                                     }}
                                                                     className={`py-2.5 px-3 border rounded-xl text-xs font-bold transition flex items-center justify-between gap-1 hover:shadow-sm cursor-pointer ${bgClass}`}
                                                                 >
@@ -1695,7 +2714,7 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                                                 </div>
                                             );
                                         })()}
-                                        <button onClick={() => setPartnerModal({ show: true, studentId: st.id, isPhone: true, missedFriday: lastFridayStr })} className="w-full py-2.5 bg-blue-50 dark:bg-blue-950/20 border border-blue-200 dark:border-transparent text-blue-700 dark:text-blue-400 rounded-xl text-sm font-bold hover:bg-blue-100 dark:hover:bg-blue-900/30 transition cursor-pointer">
+                                        <button onClick={() => { setPartnerModal({ show: true, studentId: st.id, isPhone: true, missedFriday: lastFridayStr }); setVisitationNote(''); }} className="w-full py-2.5 bg-blue-50 dark:bg-blue-950/20 border border-blue-200 dark:border-transparent text-blue-700 dark:text-blue-400 rounded-xl text-sm font-bold hover:bg-blue-100 dark:hover:bg-blue-900/30 transition cursor-pointer">
                                             تسجيل الافتقاد
                                         </button>
                                     </div>
@@ -1734,14 +2753,78 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                                                         </p>
                                                     )}
                                                 </div>
+
+                                                {/* ملاحظات التواصل الهاتفي في خانة تم التواصل */}
+                                                {st.phoneVisitations?.[lastFridayStr]?.note ? (
+                                                    <div className="mt-2.5 p-2.5 bg-blue-50/80 dark:bg-blue-950/20 border border-blue-200/60 dark:border-blue-900/40 rounded-xl">
+                                                        <div className="flex justify-between items-center mb-1">
+                                                            <span className="flex items-center gap-1 text-[11px] font-bold text-blue-800 dark:text-blue-400">
+                                                                <FileText size={12} />
+                                                                ملاحظات التواصل:
+                                                            </span>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => setEditNoteModal({
+                                                                    show: true,
+                                                                    studentId: st.id,
+                                                                    studentName: st.name,
+                                                                    isPhone: true,
+                                                                    periodKey: lastFridayStr,
+                                                                    note: st.phoneVisitations[lastFridayStr].note || ''
+                                                                })}
+                                                                className="text-[11px] font-bold text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-0.5 cursor-pointer"
+                                                                title="تعديل الملاحظة"
+                                                            >
+                                                                <Edit3 size={11} /> تعديل
+                                                            </button>
+                                                        </div>
+                                                        <p className="text-xs text-slate-700 dark:text-slate-300 font-medium whitespace-pre-wrap leading-relaxed">
+                                                            {st.phoneVisitations[lastFridayStr].note}
+                                                        </p>
+                                                    </div>
+                                                ) : (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setEditNoteModal({
+                                                            show: true,
+                                                            studentId: st.id,
+                                                            studentName: st.name,
+                                                            isPhone: true,
+                                                            periodKey: lastFridayStr,
+                                                            note: ''
+                                                        })}
+                                                        className="inline-flex items-center gap-1 text-xs font-bold text-slate-400 hover:text-blue-600 dark:text-slate-500 dark:hover:text-blue-400 hover:underline mt-2 cursor-pointer transition-colors"
+                                                    >
+                                                        <FileText size={12} />
+                                                        <span>+ إضافة ملاحظة</span>
+                                                    </button>
+                                                )}
                                             </div>
                                             <button
                                                 onClick={() => {
                                                     if (window.confirm(`هل أنت متأكد من التراجع عن الاتصال بـ${st.name}؟`)) {
-                                                        const stRef = doc(db, 'students', st.id);
-                                                        updateDoc(stRef, {
-                                                            [`phoneVisitations.${lastFridayStr}`]: deleteField()
-                                                        }).catch(err => console.error('خطأ في التراجع:', err));
+                                                        // ✅ Optimistic local state update — works offline & online
+                                                        setStudents(prev => prev.map(s => {
+                                                            if (s.id !== st.id) return s;
+                                                            const copy = { ...s };
+                                                            const pv = { ...(copy.phoneVisitations || {}) };
+                                                            delete pv[lastFridayStr];
+                                                            copy.phoneVisitations = pv;
+                                                            return copy;
+                                                        }));
+                                                        if (!navigator.onLine) {
+                                                            // Offline: cancel/reverse the custom queue — avoids re-add race
+                                                            cancelOrUndoVisitationTask({
+                                                                studentId: st.id,
+                                                                fieldKey: `phoneVisitations.${lastFridayStr}`
+                                                            });
+                                                        } else {
+                                                            // Online: direct Firestore call
+                                                            const stRef = doc(db, 'students', st.id);
+                                                            updateDoc(stRef, {
+                                                                [`phoneVisitations.${lastFridayStr}`]: deleteField()
+                                                            }).catch(err => console.error('خطأ في التراجع:', err));
+                                                        }
                                                     }
                                                 }}
                                                 className="p-2 text-rose-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg transition-all shrink-0"
@@ -1834,6 +2917,11 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                         <div className="py-20 text-center bg-white dark:bg-[#1e293b] rounded-3xl border border-slate-200 dark:border-slate-800 flex flex-col items-center justify-center gap-4">
                             <Clock size={64} className="text-slate-300 dark:text-slate-600 animate-pulse" />
                             <p className="text-xl font-bold text-slate-400 dark:text-slate-400">برجاء اختيار المرحلة والفصل لعرض كشف الافتقاد</p>
+                        </div>
+                    ) : reportLoading ? (
+                        <div className="py-20 text-center space-y-4">
+                            <div className="w-12 h-12 border-4 border-slate-200 dark:border-slate-800 border-t-indigo-600 rounded-full animate-spin mx-auto"></div>
+                            <p className="text-xl font-bold text-slate-400 dark:text-slate-500">جاري جلب البيانات من Firestore...</p>
                         </div>
                     ) : (
                         <div className="space-y-8">
@@ -1993,6 +3081,15 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                                                                         {record.visitedBy ? record.visitedBy.join(' ، ') : (record.servantName || 'خادم غير معروف')}
                                                                     </span>
                                                                 </p>
+                                                                {selectedReportType === 'phone' && (() => {
+                                                                    const assignedServant = getAssignedServantForStudent(st, selectedWeekKey);
+                                                                    if (!assignedServant) return null;
+                                                                    return (
+                                                                        <p className="text-slate-500 dark:text-slate-400 text-[10px]">
+                                                                            الخادم المكلف بالافتقاد: <span className="text-slate-700 dark:text-slate-200 font-bold">{assignedServant.name}</span>
+                                                                        </p>
+                                                                    );
+                                                                })()}
                                                                 {!record.visitedBy && record.partnerId && <p className="text-indigo-600 dark:text-indigo-400">بمشاركة خادم آخر</p>}
                                                                 {record.timestamp && (
                                                                     <p className="text-[10px] text-slate-400 dark:text-slate-500">
@@ -2105,6 +3202,57 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                                                     </div>
 
                                                     <div className="space-y-1.5 text-xs font-semibold text-slate-600 dark:text-slate-400 mt-3 pt-2 border-t border-slate-150 dark:border-slate-800/50">
+                                                        {/* Assigned servant info in phone reports */}
+                                                        {selectedReportType === 'phone' && (() => {
+                                                            const assignedServant = getAssignedServantForStudent(st, selectedWeekKey);
+                                                            if (!assignedServant) return null;
+                                                            const isMe = assignedServant.id === servant?.id;
+                                                            return (
+                                                                <div className="flex items-center gap-1.5 mb-1 px-2 py-1 rounded-lg bg-blue-50 dark:bg-blue-950/20 border border-blue-100 dark:border-blue-900/40 text-blue-700 dark:text-blue-300">
+                                                                    <UserCheck size={12} className="shrink-0" />
+                                                                    <span>الخادم المكلف بالافتقاد: <strong>{isMe ? `${assignedServant.name} (أنا)` : (assignedServant.name || 'خادم')}</strong></span>
+                                                                </div>
+                                                            );
+                                                        })()}
+                                                        {/* Missed weeks info in phone reports */}
+                                                        {selectedReportType === 'phone' && (() => {
+                                                            const weeks = getConsecutiveMissedWeeks(st);
+                                                            if (weeks < 1) return null;
+                                                            const color = weeks >= 4
+                                                                ? 'bg-red-50 text-red-700 border-red-100 dark:bg-red-950/20 dark:text-red-400 dark:border-red-900/30'
+                                                                : weeks >= 2
+                                                                ? 'bg-amber-50 text-amber-700 border-amber-100 dark:bg-amber-950/20 dark:text-amber-400 dark:border-amber-900/30'
+                                                                : 'bg-slate-50 text-slate-600 border-slate-200 dark:bg-slate-800/40 dark:text-slate-400 dark:border-slate-700';
+                                                            const text = weeks === 1 ? 'أسبوع' : weeks === 2 ? 'أسبوعين' : `${weeks} أسابيع`;
+                                                            return (
+                                                                <div className={`flex items-center gap-1.5 mb-1 px-2 py-1 rounded-lg border ${color}`}>
+                                                                    <AlertCircle size={12} className="shrink-0" />
+                                                                    <span>غائب منذ <strong>{text}</strong></span>
+                                                                </div>
+                                                            );
+                                                        })()}
+                                                        {/* سبب غياب الجمعة السابقة في كشوف الافتقاد التليفوني */}
+                                                        {selectedReportType === 'phone' && (() => {
+                                                            const prevAbsence = getPreviousFridayAbsenceInfo(st, selectedWeekKey);
+                                                            if (!prevAbsence) return null;
+                                                            return (
+                                                                <div className="flex items-center gap-1.5 mb-1 px-2 py-1 rounded-lg bg-amber-50/70 dark:bg-amber-950/20 border border-amber-100 dark:border-amber-900/30 text-amber-800 dark:text-amber-300 text-xs">
+                                                                    <FileText size={12} className="shrink-0" />
+                                                                    <span>سبب غياب الجمعة الماضية: <strong>{prevAbsence.reason}</strong></span>
+                                                                </div>
+                                                            );
+                                                        })()}
+                                                        {/* ملاحظات آخر افتقاد منزلي في كشوف الافتقاد المنزلي */}
+                                                        {selectedReportType === 'home' && (() => {
+                                                            const lastHome = getLastHomeVisitationInfo(st);
+                                                            if (!lastHome || lastHome.status === 'never_visited') return null;
+                                                            return (
+                                                                <div className="flex items-start gap-1.5 mb-1 px-2 py-1.5 rounded-lg bg-amber-50/70 dark:bg-amber-950/20 border border-amber-100 dark:border-amber-900/30 text-amber-800 dark:text-amber-300 text-xs">
+                                                                    <FileText size={12} className="shrink-0 mt-0.5" />
+                                                                    <span className="leading-snug">آخر افتقاد ({lastHome.monthName}): <strong>{lastHome.status === 'has_note' ? lastHome.note : 'لم تُسجل ملاحظات'}</strong></span>
+                                                                </div>
+                                                            );
+                                                        })()}
                                                         <div className="flex items-center gap-2">
                                                             <Phone size={13} className="text-slate-400 dark:text-slate-500" />
                                                             {(() => {
@@ -2232,10 +3380,150 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                             <p className="text-sm font-bold text-blue-800 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-900/40 p-4 rounded-xl mb-6">سيتم تسجيل أنك تواصلت مع المخدوم اليوم بخصوص غياب الجمعة الموافق: {partnerModal.missedFriday}</p>
                         )}
 
+                        {partnerModal.isPhone && (() => {
+                            const modalStudent = students.find(s => s.id === partnerModal.studentId) || reportStudents.find(s => s.id === partnerModal.studentId);
+                            const assigned = getAssignedServantForStudent(modalStudent, partnerModal.missedFriday);
+                            if (!assigned || isGeneralAdmin) return null;
+                            const isMe = assigned.id === servant?.id;
+                            if (isMe) return null;
+                            return (
+                                <div className="mb-4 p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs font-bold flex items-start gap-2.5 shadow-sm">
+                                    <AlertCircle size={18} className="text-amber-600 shrink-0 mt-0.5" />
+                                    <div>
+                                        <p className="font-black text-amber-950 dark:text-amber-100 mb-0.5">تنبيه بشأن تكليف الافتقاد:</p>
+                                        <p className="font-semibold text-amber-800 dark:text-amber-300 leading-relaxed">
+                                            هذا المخدوم مكلف بالأساس لأستاذ <strong className="underline">{assigned.name}</strong>. هل تود بالتأكيد تسجيل الافتقاد بدلاً منه؟
+                                        </p>
+                                    </div>
+                                </div>
+                            );
+                        })()}
+
+                        {/* تذكير بسبب غياب الجمعة السابقة إن وُجد */}
+                        {partnerModal.isPhone && (() => {
+                            const modalStudent = students.find(s => s.id === partnerModal.studentId) || reportStudents.find(s => s.id === partnerModal.studentId);
+                            const prevAbsence = getPreviousFridayAbsenceInfo(modalStudent, partnerModal.missedFriday);
+                            if (!prevAbsence) return null;
+                            return (
+                                <div className="mb-4 p-3 bg-amber-50/90 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-900/40 rounded-2xl text-xs">
+                                    <span className="font-bold text-amber-800 dark:text-amber-300 flex items-center gap-1.5 mb-1">
+                                        <FileText size={13} className="shrink-0" />
+                                        سبب غياب الجمعة الماضية:
+                                    </span>
+                                    <p className="font-semibold text-slate-700 dark:text-slate-200 pr-4 leading-relaxed whitespace-pre-wrap">
+                                        {prevAbsence.reason}
+                                    </p>
+                                </div>
+                            );
+                        })()}
+
+                        {/* تذكير بملاحظات آخر افتقاد منزلي إن وُجد */}
+                        {!partnerModal.isPhone && (() => {
+                            const modalStudent = students.find(s => s.id === partnerModal.studentId) || reportStudents.find(s => s.id === partnerModal.studentId);
+                            const lastHome = getLastHomeVisitationInfo(modalStudent);
+                            if (!lastHome || lastHome.status === 'never_visited') return null;
+                            return (
+                                <div className="mb-4 p-3 bg-amber-50/90 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-900/40 rounded-2xl text-xs">
+                                    <span className="font-bold text-amber-800 dark:text-amber-300 flex items-center gap-1.5 mb-1">
+                                        <FileText size={13} className="shrink-0 text-amber-600 dark:text-amber-400" />
+                                        ملاحظات آخر افتقاد منزلي ({lastHome.monthName}):
+                                    </span>
+                                    <p className="font-semibold text-slate-700 dark:text-slate-200 pr-4 leading-relaxed whitespace-pre-wrap">
+                                        {lastHome.status === 'has_note' ? lastHome.note : 'لم تُسجل ملاحظات في الزيارة السابقة'}
+                                    </p>
+                                    {lastHome.visitedBy && (
+                                        <span className="block mt-1 text-[11px] text-amber-700/80 dark:text-amber-400/80 pr-4">
+                                            الخدام المشاركون: {lastHome.visitedBy}
+                                        </span>
+                                    )}
+                                </div>
+                            );
+                        })()}
+
+                        <div className="mb-6">
+                            <label className="block text-sm font-bold text-slate-600 dark:text-slate-400 mb-2 flex items-center gap-1.5">
+                                <FileText size={16} className={partnerModal.isPhone ? "text-blue-500" : "text-orange-500"} />
+                                <span>{partnerModal.isPhone ? 'سبب الغياب / ملاحظات المكالمة:' : 'ملاحظات الافتقاد:'}</span>
+                                <span className="text-xs font-normal text-slate-400 dark:text-slate-500">(اختياري)</span>
+                            </label>
+
+                            {/* أزرار سريعة لأسباب الغياب الشائعة للمكالمات */}
+                            {partnerModal.isPhone && (
+                                <div className="mb-2">
+                                    <div className="flex flex-wrap gap-1.5">
+                                        {['مرض / تعبان', 'سفر', 'ظروف أسرية', 'مذاكرة / امتحانات', 'كسل / نايم', 'لم يرد على الهاتف'].map(reason => (
+                                            <button
+                                                key={reason}
+                                                type="button"
+                                                onClick={() => setVisitationNote(prev => prev ? `${prev} - ${reason}` : reason)}
+                                                className="px-2.5 py-1 bg-slate-100 hover:bg-blue-50 dark:bg-slate-800 dark:hover:bg-blue-950/40 text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-bold transition active:scale-95 cursor-pointer"
+                                            >
+                                                + {reason}
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
+
+                            <textarea
+                                value={visitationNote}
+                                onChange={(e) => setVisitationNote(e.target.value)}
+                                placeholder={partnerModal.isPhone ? "اكتب سبب عدم الحضور (مثلاً: تعبان، مسافر...) أو أي ملاحظات للمتابعة..." : "اكتب ملاحظات الزيارة والاطمئنان على المخدوم..."}
+                                rows={3}
+                                className="w-full p-3.5 bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 rounded-2xl outline-none focus:ring-2 focus:ring-blue-500 font-medium text-sm text-slate-800 dark:text-slate-200 resize-none transition-all placeholder:text-slate-400"
+                            />
+                        </div>
+
                         <div className="flex gap-4">
-                            <button onClick={() => {setPartnerModal({ show: false, studentId: null, isPhone: false, missedFriday: null }); setSelectedServants([]);}} className="flex-1 py-4 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-bold rounded-xl hover:bg-slate-200 dark:hover:bg-slate-700">إلغاء</button>
+                            <button onClick={() => { setPartnerModal({ show: false, studentId: null, isPhone: false, missedFriday: null }); setSelectedServants([]); setVisitationNote(''); }} className="flex-1 py-4 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-bold rounded-xl hover:bg-slate-200 dark:hover:bg-slate-700">إلغاء</button>
                             <button onClick={markVisitation} className={`flex-1 py-4 font-bold rounded-xl text-white shadow-md transition-colors ${partnerModal.isPhone ? 'bg-blue-600 hover:bg-blue-700' : 'bg-orange-500 hover:bg-orange-600'}`}>
                                 تأكيد التسجيل
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Edit / Add Note Modal for Visited Students */}
+            {editNoteModal.show && (
+                <div className="fixed inset-0 z-[105] bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+                    <div className="bg-white dark:bg-[#1e293b] rounded-3xl w-full max-w-md shadow-2xl border border-slate-200 dark:border-slate-800 p-6 animate-in zoom-in-95 duration-200" dir="rtl">
+                        <div className="flex justify-between items-center mb-4">
+                            <h3 className="text-xl font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                                <FileText size={20} className="text-blue-600 dark:text-blue-400" />
+                                {editNoteModal.note ? 'تعديل الملاحظة' : 'إضافة ملاحظة'}
+                            </h3>
+                            <button
+                                onClick={() => setEditNoteModal({ show: false, studentId: null, studentName: '', isPhone: false, periodKey: null, note: '' })}
+                                className="p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg cursor-pointer"
+                            >
+                                <X size={18} />
+                            </button>
+                        </div>
+                        <p className="text-xs font-bold text-slate-500 dark:text-slate-400 mb-3">
+                            المخدوم: <span className="text-slate-800 dark:text-slate-200 font-black">{editNoteModal.studentName}</span>
+                            <span className="mr-2 text-[11px] text-slate-400 font-normal">({editNoteModal.isPhone ? 'متابعة هاتفية' : 'افتقاد منزلي'})</span>
+                        </p>
+                        <textarea
+                            value={editNoteModal.note}
+                            onChange={(e) => setEditNoteModal(prev => ({ ...prev, note: e.target.value }))}
+                            placeholder="اكتب ملاحظات الافتقاد أو المتابعة هنا..."
+                            rows={4}
+                            className="w-full p-3.5 bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 rounded-2xl outline-none focus:ring-2 focus:ring-blue-500 font-medium text-sm text-slate-800 dark:text-slate-200 resize-none transition-all placeholder:text-slate-400 mb-6"
+                            autoFocus
+                        />
+                        <div className="flex gap-3">
+                            <button
+                                onClick={() => setEditNoteModal({ show: false, studentId: null, studentName: '', isPhone: false, periodKey: null, note: '' })}
+                                className="flex-1 py-3 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-bold rounded-xl hover:bg-slate-200 dark:hover:bg-slate-700 transition cursor-pointer"
+                            >
+                                إلغاء
+                            </button>
+                            <button
+                                onClick={saveEditedNote}
+                                className="flex-1 py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow-md transition cursor-pointer"
+                            >
+                                حفظ الملاحظة
                             </button>
                         </div>
                     </div>
@@ -2396,6 +3684,49 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                     </div>
                 </div>
             )}
+
+            {/* Modal: Confirm Re-create Distribution */}
+            {recreateDistModal.show && (
+                <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
+                    <div className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 rounded-3xl p-6 max-w-md w-full shadow-2xl space-y-4" dir="rtl">
+                        <div className="flex items-center gap-3 text-amber-600 dark:text-amber-400">
+                            <div className="p-3 bg-amber-100 dark:bg-amber-950/40 rounded-2xl">
+                                <RefreshCw size={24} />
+                            </div>
+                            <div>
+                                <h3 className="font-black text-lg text-slate-900 dark:text-white">إعادة توزيع حصص الافتقاد</h3>
+                                <p className="text-xs text-slate-500 dark:text-slate-400 font-semibold">فصل: {recreateDistModal.className}</p>
+                            </div>
+                        </div>
+
+                        <div className="text-xs font-semibold text-slate-600 dark:text-slate-300 leading-relaxed space-y-2 bg-slate-50 dark:bg-slate-900/50 p-4 rounded-2xl border border-slate-200 dark:border-slate-800">
+                            <p>هل أنت متأكد من رغبتك في إعادة توزيع حصص الافتقاد التليفوني لهذا الفصل؟</p>
+                            <ul className="list-disc pr-4 space-y-1 text-slate-500 dark:text-slate-400 text-[11px]">
+                                <li>سيتم إعادة تقسيم المخدومين الغائبين بالتساوي على خدام الفصل الحاليين.</li>
+                                <li>المكالمات التي تم تسجيلها بالفعل لن تتأثر إطلاقاً وستظل محفوظة باسم الخادم الذي اتصل.</li>
+                            </ul>
+                        </div>
+
+                        <div className="flex gap-2.5 pt-2">
+                            <button
+                                type="button"
+                                onClick={() => handleRecreateDistribution(recreateDistModal.className)}
+                                className="flex-1 py-3.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-sm transition-all shadow-md cursor-pointer border-none"
+                            >
+                                تأكيد إعادة التوزيع
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setRecreateDistModal({ show: false, className: '' })}
+                                className="px-5 py-3.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-bold rounded-xl text-sm transition-all cursor-pointer border-none"
+                            >
+                                إلغاء
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
             {/* Student Photo Lightbox & Crop Modal */}
             <StudentPhotoModal
                 isOpen={!!photoModalStudent}

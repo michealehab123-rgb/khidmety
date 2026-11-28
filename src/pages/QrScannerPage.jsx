@@ -3,51 +3,39 @@ import { useNavigate } from 'react-router-dom';
 import { Html5Qrcode } from 'html5-qrcode';
 import { useAuth } from '../context/AuthContext';
 import { isStoreVisibleForStudent } from '../utils/storeConfig';
-import { STAGE_CLASS_MAP } from '../constants';
-import { normalizeArabic, calculateStreak, getSafeClassId } from '../utils/dashboardHelpers';
-import { logAuditEvent, AUDIT_CATEGORIES } from '../services/auditLogger';
-import {
-  db,
-  doc,
-  getDoc,
+import { 
+  db, 
+  doc, 
+  getDoc, 
   getDocFromCache,
-  collection,
+  runTransaction, 
+  collection, 
+  serverTimestamp,
   onSnapshot,
-  writeBatch,
-  increment,
-  arrayUnion,
-  arrayRemove
+  writeBatch
 } from '../firebase';
-import { Camera, Check, ShieldAlert, Star, Loader2, Sparkles, ArrowRight, Church } from 'lucide-react';
+import { Camera, Check, X, ShieldAlert, Star, Loader2, Sparkles, ArrowRight, Church } from 'lucide-react';
 import { playScanSuccessSound, playSuccessSound, playErrorSound, triggerHapticSuccess, triggerHapticWarning } from '../utils/feedback';
+import { addPendingAttendanceTask } from '../services/offlineQueue';
+import { evaluateStreakAndGiftsOnAttendance } from '../utils/dashboardHelpers';
 
-const fetchDocOnlineFirst = async (docRef) => {
-  if (navigator.onLine) {
-    try {
-      return await getDoc(docRef);
-    } catch {
-      return await getDocFromCache(docRef);
-    }
-  }
-  try {
-    return await getDocFromCache(docRef);
-  } catch {
-    return await getDoc(docRef);
-  }
+const normalizeArabic = (str) => {
+  if (!str) return '';
+  return str
+    .replace(/[أإآا]/g, 'ا')
+    .replace(/[ىي]/g, 'ي')
+    .replace(/[ةه]/g, 'ه')
+    .trim();
 };
 
 export default function QrScannerPage() {
-  const { user, servant, isGeneralAdmin, isServant, isStageServant, authorizedClasses, loading: authLoading } = useAuth();
+  const { servant, isGeneralAdmin, isServant, loading: authLoading } = useAuth();
   const navigate = useNavigate();
 
   const [scannerStarted, setScannerStarted] = useState(false);
   const [cameraError, setCameraError] = useState(null);
   const [isScanningPaused, setIsScanningPaused] = useState(false);
   const [isOnline, setIsOnline] = useState(navigator.onLine);
-
-  const isProcessingScanRef = useRef(false);
-  const handleQrScannedRef = useRef(null);
-  const notificationTimerRef = useRef(null);
 
   useEffect(() => {
     const handleStatusChange = () => setIsOnline(navigator.onLine);
@@ -123,16 +111,15 @@ export default function QrScannerPage() {
     if (isGeneralAdmin) return true; // General admin has full church access
     if (!servant) return false;
 
+    const roleNorm = servant.role ? normalizeArabic(servant.role) : '';
+    const isStageServant = roleNorm.includes('مرحله');
+    
     const studentClass = studentData.assignedClass || '';
     const normStudentClass = normalizeArabic(studentClass);
-    const normAuthClasses = (Array.isArray(authorizedClasses) ? authorizedClasses : []).map(normalizeArabic).filter(Boolean);
-
-    if (normAuthClasses.includes(normStudentClass)) {
-      return true;
-    }
-
+    
     if (isStageServant) {
-      const managedClasses = (servant.managedClasses || []).map(normalizeArabic).filter(Boolean);
+      // Stage Servant: matches managed classes or stage
+      const managedClasses = (servant.managedClasses || []).map(c => normalizeArabic(c));
       if (managedClasses.length > 0) {
         return managedClasses.includes(normStudentClass);
       }
@@ -140,47 +127,33 @@ export default function QrScannerPage() {
       const servantStages = Array.isArray(servant.assignedStages) && servant.assignedStages.length > 0
         ? servant.assignedStages
         : (rawStage ? rawStage.split(/[-–—,،]/).map(x => x.trim()) : []);
-      const normStudentGrade = normalizeArabic(studentData.schoolGrade || '');
-      return servantStages.some(st => {
-        const normSt = normalizeArabic(st);
-        if (normStudentGrade === normSt) return true;
-        const stClasses = (STAGE_CLASS_MAP[st] || []).map(normalizeArabic);
-        return stClasses.includes(normStudentClass);
-      });
+      return servantStages.some(st => normalizeArabic(studentData.schoolGrade) === normalizeArabic(st));
+    } else {
+      // Class Servant: matches assigned class or list of classes
+      const myClass = servant.assignedClass || servant.assignment || '';
+      const myClasses = servant.myClasses && servant.myClasses.length > 0
+        ? servant.myClasses
+        : (myClass ? [myClass] : []);
+      const normalizedMyClasses = myClasses.map(c => normalizeArabic(c));
+      return normalizedMyClasses.includes(normStudentClass);
     }
-
-    const myClass = servant.assignedClass || servant.assignment || '';
-    const myClasses = servant.myClasses && servant.myClasses.length > 0
-      ? servant.myClasses
-      : (myClass ? [myClass] : []);
-    const normalizedMyClasses = myClasses.map(normalizeArabic);
-    return normalizedMyClasses.includes(normStudentClass);
   };
 
   // Get shortcuts configured for a class
   const getShortcutsForClass = (clsName) => {
-    const key = getSafeClassId(clsName) || 'عام';
+    const key = clsName ? clsName.replace(/\//g, '-') : 'عام';
     const config = classShortcuts[key];
     return Array.isArray(config) && config.length > 0 ? config : [5, 10, 20];
   };
-
-  useEffect(() => {
-    return () => {
-      if (notificationTimerRef.current) {
-        clearTimeout(notificationTimerRef.current);
-      }
-    };
-  }, []);
 
   // Initialize camera scanner
   useEffect(() => {
     if (authLoading) return;
     if (!isServant && !isGeneralAdmin) {
-      navigate('/admin/login');
+      navigate('/login');
       return;
     }
 
-    let isCancelled = false;
     const html5QrCode = new Html5Qrcode("qr-reader");
     scannerRef.current = html5QrCode;
 
@@ -201,22 +174,15 @@ export default function QrScannerPage() {
             }
           },
           (qrCodeMessage) => {
-            handleQrScannedRef.current?.(qrCodeMessage);
+            handleQrScanned(qrCodeMessage);
           },
-          () => {
+          (errorMessage) => {
             // Quietly ignore scan frame errors
           }
         );
-        if (isCancelled) {
-          if (html5QrCode.isScanning) {
-            html5QrCode.stop().catch(() => {});
-          }
-          return;
-        }
         setScannerStarted(true);
         setCameraError(null);
       } catch (err) {
-        if (isCancelled) return;
         console.error("Failed to start scanner:", err);
         setCameraError("عذراً، لم نتمكن من تشغيل الكاميرا. يرجى التأكد من إعطاء صلاحية الكاميرا للمتصفح.");
       }
@@ -224,13 +190,10 @@ export default function QrScannerPage() {
 
     // Delay camera start slightly to ensure element is in DOM
     const timer = setTimeout(() => {
-      if (!isCancelled) {
-        startScanner();
-      }
+      startScanner();
     }, 500);
 
     return () => {
-      isCancelled = true;
       clearTimeout(timer);
       if (html5QrCode.isScanning) {
         html5QrCode.stop().catch(err => console.error("Failed to stop scanner on cleanup:", err));
@@ -239,17 +202,13 @@ export default function QrScannerPage() {
   }, [authLoading, isServant, isGeneralAdmin, navigate]);
 
   const showNotification = (message, type = 'success') => {
-    if (notificationTimerRef.current) {
-      clearTimeout(notificationTimerRef.current);
-    }
     setNotification({ message, type });
-    notificationTimerRef.current = setTimeout(() => {
+    setTimeout(() => {
       setNotification(null);
     }, 5000);
   };
 
   const pauseScanning = () => {
-    isProcessingScanRef.current = true;
     setIsScanningPaused(true);
     try {
       if (scannerRef.current && scannerRef.current.isScanning) {
@@ -261,7 +220,6 @@ export default function QrScannerPage() {
   };
 
   const resumeScanning = () => {
-    isProcessingScanRef.current = false;
     setIsScanningPaused(false);
     setScannedStudent(null);
     setTodayAttendanceData(null);
@@ -276,7 +234,7 @@ export default function QrScannerPage() {
   };
 
   const handleQrScanned = async (studentDocId) => {
-    if (isProcessingScanRef.current) return;
+    if (isScanningPaused) return;
     const isFriday = new Date().getDay() === 5;
     if (!isFriday) {
       showNotification("عذراً، تسجيل الحضور متاح فقط يوم الجمعة ⚠️", "error");
@@ -286,17 +244,15 @@ export default function QrScannerPage() {
     setLoadingStudent(true);
 
     try {
-      const trimmedId = String(studentDocId || '').trim();
-      if (!trimmedId || trimmedId.includes('/')) {
-        playErrorSound();
-        triggerHapticWarning();
-        showNotification("رمز الاستجابة السريع (QR) غير صالح ⚠️", "error");
-        resumeScanning();
-        return;
-      }
-
+      const trimmedId = studentDocId.trim();
       const studentDocRef = doc(db, 'students', trimmedId);
-      const studentSnap = await fetchDocOnlineFirst(studentDocRef);
+      
+      let studentSnap;
+      try {
+        studentSnap = await getDocFromCache(studentDocRef);
+      } catch (cacheError) {
+        studentSnap = await getDoc(studentDocRef);
+      }
 
       if (!studentSnap.exists()) {
         playErrorSound();
@@ -332,10 +288,16 @@ export default function QrScannerPage() {
       let attendanceData = null;
 
       if (isAlreadyAttended) {
+        // Fetch today's attendance document from root collection: attendance/{studentId}_{todayStr}
         const attendanceDocId = `${trimmedId}_${todayStr}`;
         const attendanceRef = doc(db, 'attendance', attendanceDocId);
         try {
-          const attendanceSnap = await fetchDocOnlineFirst(attendanceRef);
+          let attendanceSnap;
+          try {
+            attendanceSnap = await getDocFromCache(attendanceRef);
+          } catch (e) {
+            attendanceSnap = await getDoc(attendanceRef);
+          }
           if (attendanceSnap.exists()) {
             attendanceData = attendanceSnap.data();
           }
@@ -348,8 +310,8 @@ export default function QrScannerPage() {
           attendanceData = {
             date: todayStr,
             attended: true,
-            pointsAdded: 0,
-            servantName: 'غير معروف (أوفلاين/تم الحذف)'
+            dayPoints: 0,
+            lastUpdatedBy: 'غير معروف (أوفلاين/تم الحذف)'
           };
         }
       }
@@ -368,10 +330,6 @@ export default function QrScannerPage() {
     }
   };
 
-  useEffect(() => {
-    handleQrScannedRef.current = handleQrScanned;
-  });
-
   const handleConfirmAttendance = async () => {
     if (!scannedStudent || submitting || !isPointsValid) return;
     if (todayAttendanceData) return; // Block double check-in
@@ -384,9 +342,8 @@ export default function QrScannerPage() {
 
     const today = new Date();
     const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
-    const rawServantName = typeof servant?.name === 'object' ? servant?.name?.name : servant?.name;
-    const servantName = rawServantName || (isGeneralAdmin ? (user?.email || 'الأمين العام') : 'خادم غير معروف');
-    const pointsToAdd = storeVisible === false ? 0 : (Number(pointsInput) || 0);
+    const servantName = servant?.name || 'خادم غير معروف';
+    const pointsToAdd = Number(pointsInput);
 
     setSubmitting(true);
 
@@ -396,8 +353,13 @@ export default function QrScannerPage() {
       const attendanceDocId = `${studentId}_${todayStr}`;
       const todayAttendanceRef = doc(db, 'attendance', attendanceDocId);
 
-      // Read student document (online-first when connected, cache fallback if offline)
-      const transStudentSnap = await fetchDocOnlineFirst(studentRef);
+      // 1. Read student document (from cache or network)
+      let transStudentSnap;
+      try {
+        transStudentSnap = await getDocFromCache(studentRef);
+      } catch (cacheError) {
+        transStudentSnap = await getDoc(studentRef);
+      }
 
       if (!transStudentSnap.exists()) {
         throw new Error('المخدوم غير موجود بقاعدة البيانات');
@@ -410,32 +372,75 @@ export default function QrScannerPage() {
         throw new Error('تم تحضير هذا المخدوم بالفعل اليوم!');
       }
 
-      const newAttendanceArray = [...currentAttendanceArray, todayStr];
-
-      const studentUpdates = {
-        attendance: arrayUnion(todayStr),
-        liturgyAttendance: attendedLiturgy ? arrayUnion(todayStr) : arrayRemove(todayStr)
-      };
-
-      if (pointsToAdd > 0) {
-        studentUpdates.points = increment(pointsToAdd);
+      // Backward compatibility updates
+      let newAttendanceArray = [...currentAttendanceArray];
+      if (!newAttendanceArray.includes(todayStr)) {
+        newAttendanceArray.push(todayStr);
       }
 
-      // Streak updates (only when consecutive gifts enabled for this class)
-      const safeClassId = getSafeClassId(currentStudentData.assignedClass);
-      const consecutiveGiftEnabled = !!attendanceConfigs[safeClassId]?.consecutiveGiftEnabled;
+      // Liturgy attendance updates
+      let newLiturgyArray = [...(currentStudentData.liturgyAttendance || [])];
+      if (attendedLiturgy && !newLiturgyArray.includes(todayStr)) {
+        newLiturgyArray.push(todayStr);
+      } else if (!attendedLiturgy && newLiturgyArray.includes(todayStr)) {
+        newLiturgyArray = newLiturgyArray.filter(d => d !== todayStr);
+      }
+
+      const newPoints = (currentStudentData.points || 0) + pointsToAdd;
+
+      const studentUpdates = {
+        attendance: newAttendanceArray,
+        points: newPoints,
+        liturgyAttendance: newLiturgyArray
+      };
+
+      const safeClassId = currentStudentData.assignedClass ? currentStudentData.assignedClass.replace(/\//g, '-') : '';
+      const consecutiveGiftEnabled = !!(
+        attendanceConfigs[safeClassId]?.consecutiveGiftEnabled ||
+        (currentStudentData.assignedClass && attendanceConfigs[currentStudentData.assignedClass]?.consecutiveGiftEnabled)
+      );
       
+      const { newStreak, newGifts } = evaluateStreakAndGiftsOnAttendance(
+        currentStudentData,
+        newAttendanceArray,
+        consecutiveGiftEnabled,
+        todayStr
+      );
+
       if (consecutiveGiftEnabled) {
-        const oldStreak = currentStudentData.currentStreak ?? currentStudentData.attendanceStreak ?? 0;
-        const newStreak = calculateStreak(newAttendanceArray);
         studentUpdates.attendanceStreak = newStreak;
-        studentUpdates.currentStreak = newStreak;
-        if (newStreak > 0 && newStreak % 4 === 0 && newStreak > oldStreak) {
-          studentUpdates.pendingGifts = increment(1);
-        }
+        studentUpdates.pendingGifts = newGifts;
+      }
+
+      // Check offline mode -> queue in offlineQueue for unified deduplication & timestamp conflict resolution
+      if (!navigator.onLine) {
+        await addPendingAttendanceTask({
+          studentId: studentId,
+          dateStr: todayStr,
+          points: pointsToAdd,
+          attendedLiturgy: attendedLiturgy,
+          servantName: servantName,
+          details: {
+            stage: currentStudentData.schoolGrade || '',
+            assignedClass: currentStudentData.assignedClass || '',
+            consecutiveGiftEnabled,
+            newStreak,
+            newGifts,
+            method: 'qr'
+          }
+        });
+
+        playSuccessSound();
+        triggerHapticSuccess();
+        showNotification(`تم تسجيل حضور (${scannedStudent.name}) أوفلاين - سيُرفع عند عودة الإنترنت 📶`, 'success');
+        resumeScanning();
+        return;
       }
 
       const batch = writeBatch(db);
+
+      const now = new Date();
+      const historyRef = doc(collection(db, 'pointsHistory'));
 
       // 1. Update/set daily attendance doc in root collection
       batch.set(todayAttendanceRef, {
@@ -446,29 +451,31 @@ export default function QrScannerPage() {
         status: 'present',
         servantName: servantName,
         pointsAdded: pointsToAdd,
-        updatedAt: new Date(),
+        recordedAt: now,
+        createdAt: now,
+        pointsHistoryId: historyRef.id,
+        updatedAt: now,
         attendedLiturgy: attendedLiturgy,
+        // Legacy keys for QR check-in page fallback compatibility:
         attended: true,
         dayPoints: pointsToAdd,
-        timestamp: new Date(),
+        timestamp: now,
         lastUpdatedBy: servantName
       }, { merge: true });
 
-      // 2. Update student document atomically
+      // 2. Update student document
       batch.update(studentRef, studentUpdates);
 
-      // 3. Log into pointsHistory only when positive points are added
-      if (pointsToAdd > 0) {
-        const historyRef = doc(collection(db, 'pointsHistory'));
-        batch.set(historyRef, {
-          studentId: studentId,
-          amount: pointsToAdd,
-          points: pointsToAdd,
-          attendanceDate: todayStr,
-          reason: `حضور ذكي QR (+${pointsToAdd} نقاط) - خادم: ${servantName}`,
-          createdAt: new Date()
-        });
-      }
+      // 3. Log into pointsHistory
+      batch.set(historyRef, {
+        studentId: studentId,
+        amount: pointsToAdd,
+        points: pointsToAdd,
+        reason: `حضور ذكي QR (+${pointsToAdd} نقاط) - خادم: ${servantName}`,
+        servantName: servantName,
+        attendanceDate: todayStr,
+        createdAt: now
+      });
 
       // Commit batch (supported offline, won't block UI if slow/offline)
       const commitPromise = batch.commit();
@@ -487,17 +494,6 @@ export default function QrScannerPage() {
       if (result === 'timeout') {
         console.log("Batch commit is taking longer than 150ms (likely offline). Proceeding with UI.");
       }
-
-      logAuditEvent({
-        action: 'تحضير بالـ QR',
-        category: AUDIT_CATEGORIES.ATTENDANCE,
-        details: `تم تحضير المخدوم "${scannedStudent.name}" بالـ QR (+${pointsToAdd} نقاط${attendedLiturgy ? ' + قداس' : ''})`,
-        targetName: scannedStudent.name || studentId,
-        targetId: studentId,
-        performerName: servantName,
-        performerId: servant?.id || user?.uid || 'system',
-        performerRole: servant?.role || (isGeneralAdmin ? 'أمين عام' : 'خادم')
-      });
 
       playSuccessSound();
       triggerHapticSuccess();
@@ -662,17 +658,17 @@ export default function QrScannerPage() {
                 <div className="space-y-2">
                   <h4 className="text-lg font-black text-rose-600 dark:text-rose-455">حضور مسجل بالفعل ⚠️</h4>
                   <p className="text-sm font-bold text-slate-600 dark:text-slate-350 leading-relaxed px-2">
-                    تم تسجيل حضور هذا المخدوم اليوم بالفعل بنقاط <span className="font-black text-lg text-slate-800 dark:text-white px-1">({todayAttendanceData.pointsAdded ?? todayAttendanceData.dayPoints ?? 0})</span>.
-                    {(todayAttendanceData.servantName || todayAttendanceData.lastUpdatedBy) && (
+                    تم تسجيل حضور هذا المخدوم اليوم بالفعل بنقاط <span className="font-black text-lg text-slate-800 dark:text-white px-1">({todayAttendanceData.dayPoints})</span>.
+                    {todayAttendanceData.lastUpdatedBy && (
                       <>
                         <br />
-                        بواسطة الخادم: <span className="font-black text-blue-600 dark:text-blue-400">{todayAttendanceData.servantName || todayAttendanceData.lastUpdatedBy}</span>
+                        بواسطة الخادم: <span className="font-black text-blue-600 dark:text-blue-400">{todayAttendanceData.lastUpdatedBy}</span>
                       </>
                     )}
-                    {(todayAttendanceData.updatedAt || todayAttendanceData.timestamp) && (
+                    {todayAttendanceData.timestamp && (
                       <>
                         <br />
-                        في تمام الساعة: <span className="font-black font-mono text-blue-650 dark:text-blue-405">{formatTime(todayAttendanceData.updatedAt || todayAttendanceData.timestamp)}</span>
+                        في تمام الساعة: <span className="font-black font-mono text-blue-650 dark:text-blue-405">{formatTime(todayAttendanceData.timestamp)}</span>
                       </>
                     )}
                   </p>

@@ -1,43 +1,45 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
-import { collection, query, orderBy, onSnapshot, doc, updateDoc, deleteDoc, deleteField, runTransaction, serverTimestamp, db } from '../firebase';
-import { ShoppingCart, Check, Printer, Undo, RotateCcw } from 'lucide-react';
+import { useState, useEffect, useMemo } from 'react';
+import { collection, query, orderBy, onSnapshot, doc, updateDoc, deleteDoc, runTransaction, serverTimestamp, db } from '../firebase';
+import { ShoppingCart, Check, Clock, Package, Printer, Undo, RotateCcw } from 'lucide-react';
 import { Navigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { STAGE_CLASS_MAP } from '../constants';
-import { normalizeArabic } from '../utils/dashboardHelpers';
-import { logAuditEvent, AUDIT_CATEGORIES } from '../services/auditLogger';
 
-const getDeliveredAtTime = (order, fallbackNowMs) => {
-    if (!order) return 0;
-    if (order.deliveredAt === null || typeof order.deliveredAt === 'undefined') {
-        return fallbackNowMs; // Newly delivered under cache sync
-    }
+const STAGE_CLASS_MAP = {
+    'ابتدائي': ['حضانة/ملائكة', 'أولى ابتدائى', 'ثانية ابتدائى', 'ثالثة ابتدائى', 'رابعة ابتدائى', 'خامسة ابتدائى', 'سادسة ابتدائي'],
+    'اعدادي': ['اولي اعدادي', 'تانيه اعدادي', 'تالته اعدادي'],
+    'ثانوي': ['اولي ثانوي', 'تانيه ثانوي', 'تالته ثانوي'],
+};
 
-    let t = 0;
-    if (typeof order.deliveredAt.toDate === 'function') {
-        t = order.deliveredAt.toDate().getTime();
-    } else if (order.deliveredAt && typeof order.deliveredAt.seconds === 'number') {
-        t = order.deliveredAt.seconds * 1000;
-    } else {
-        t = new Date(order.deliveredAt).getTime();
-    }
-
-    if (Number.isNaN(t) || t === 0) {
-        return fallbackNowMs; // Fallback for local placeholders to keep in "delivered" tab
-    }
-    return t;
+const normalizeArabic = (str) => {
+    if (!str) return '';
+    return str
+        .replace(/[أإآا]/g, 'ا')
+        .replace(/[ىي]/g, 'ي')
+        .replace(/[ةه]/g, 'ه')
+        .trim();
 };
 
 export default function AdminOrders() {
-    const { user, isGeneralAdmin, isStageServant, isServant, servant, loading: authLoading, authorizedClasses } = useAuth();
+    const { user, isGeneralAdmin, isServant, isStageServant, servant, loading: authLoading, authorizedClasses } = useAuth();
+
+    const hasAssignedClasses = 
+        (Array.isArray(servant?.myClasses) && servant.myClasses.length > 0) || 
+        (Array.isArray(servant?.managedClasses) && servant.managedClasses.length > 0) ||
+        (Array.isArray(servant?.assignedClasses) && servant.assignedClasses.length > 0) ||
+        Boolean(servant?.assignedClass) || 
+        Boolean(servant?.assignment);
+    const isOpeningOnly = Boolean(servant?.openingService) && !hasAssignedClasses && !isGeneralAdmin && !isStageServant;
+    if (isOpeningOnly) {
+        return <Navigate to="/servant/profile" replace />;
+    }
     const [orders, setOrders] = useState([]);
     const [studentsMap, setStudentsMap] = useState({});
     const [productsMap, setProductsMap] = useState({});
     const [loading, setLoading] = useState(true);
-    const [filter, setFilter] = useState('pending'); // 'pending' | 'delivered' | 'archived' | 'all'
-    const [filterOverrides, setFilterOverrides] = useState({ forUserId: null, stage: undefined, className: undefined });
-    const [nowMs, setNowMs] = useState(() => Date.now());
-    const autoDeletedRef = useRef(new Set());
+    const [filter, setFilter] = useState('pending'); // 'pending' | 'delivered' | 'all'
+    const [stageFilter, setStageFilter] = useState('');
+    const [classFilter, setClassFilter] = useState('all');
+    const [initializedForId, setInitializedForId] = useState(null);
 
     const allowedStages = useMemo(() => {
         if (isGeneralAdmin) return Object.keys(STAGE_CLASS_MAP);
@@ -72,7 +74,7 @@ export default function AdminOrders() {
         if (isGeneralAdmin) return Object.values(STAGE_CLASS_MAP).flat();
         if (!servant) return [];
         const roleNorm = servant?.role ? normalizeArabic(servant.role) : '';
-        if (isStageServant || roleNorm.includes('مرحله')) {
+        if (roleNorm === 'امين مرحله') {
             const managed = Array.isArray(servant.managedClasses) && servant.managedClasses.length > 0
                 ? servant.managedClasses
                 : [];
@@ -86,11 +88,14 @@ export default function AdminOrders() {
                 : (servant.assignedClass || servant.assignment ? [servant.assignedClass || servant.assignment] : []));
         if (myClassesList.length > 0) return myClassesList;
         return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
-    }, [isGeneralAdmin, isStageServant, servant, allowedStages, authorizedClasses]);
+    }, [isGeneralAdmin, servant, allowedStages, authorizedClasses]);
 
-    const currentUserId = (isGeneralAdmin && user?.uid) || servant?.id || 'guest';
+    useEffect(() => {
+        if (authLoading) return;
 
-    const defaultFilters = useMemo(() => {
+        const currentUserId = (isGeneralAdmin && user?.uid) || servant?.id || 'guest';
+        if (initializedForId === currentUserId) return;
+
         const storedStage = localStorage.getItem('selectedStageFilter');
         const storedClass = localStorage.getItem('selectedClassFilter');
 
@@ -108,145 +113,62 @@ export default function AdminOrders() {
             classToUse = validClasses[0];
         }
 
-        return { stage: stageToUse, className: classToUse };
-    }, [allowedStages, allAuthorizedClasses, isGeneralAdmin]);
+        setStageFilter(stageToUse);
+        setClassFilter(classToUse);
+        setInitializedForId(currentUserId);
+    }, [isServant, servant, isGeneralAdmin, authLoading, user, initializedForId, allowedStages, allAuthorizedClasses]);
 
-    const stageFilter = filterOverrides.forUserId === currentUserId && filterOverrides.stage !== undefined
-        ? filterOverrides.stage
-        : defaultFilters.stage;
 
-    const classFilter = filterOverrides.forUserId === currentUserId && filterOverrides.className !== undefined
-        ? filterOverrides.className
-        : defaultFilters.className;
 
     useEffect(() => {
-        const interval = setInterval(() => {
-            setNowMs(Date.now());
-        }, 60000);
-        return () => clearInterval(interval);
-    }, []);
-
-    useEffect(() => {
-        if ((!user && !isServant) || authLoading) return undefined;
+        if ((!user && !isServant && !isGeneralAdmin) || authLoading) return;
 
         const unsubStudents = onSnapshot(collection(db, 'students'), (snapshot) => {
             const sm = {};
-            snapshot.docs.forEach(docSnap => { sm[docSnap.id] = docSnap.data(); });
+            snapshot.docs.forEach(doc => { sm[doc.id] = doc.data(); });
             setStudentsMap(sm);
         });
 
         const unsubProducts = onSnapshot(collection(db, 'products'), (snapshot) => {
             const pm = {};
-            snapshot.docs.forEach(docSnap => { pm[docSnap.id] = docSnap.data(); });
+            snapshot.docs.forEach(doc => { pm[doc.id] = doc.data(); });
             setProductsMap(pm);
         });
 
         const q = query(collection(db, 'orders'), orderBy('createdAt', 'desc'));
         const unsubOrders = onSnapshot(q, (snapshot) => {
-            const list = snapshot.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() }));
+            const list = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
             setOrders(list);
             setLoading(false);
 
-            // Clean up archived orders older than 15 days (General Admin only to avoid cross-class mutation)
-            if (isGeneralAdmin) {
-                const cleanupNow = Date.now();
-                list.forEach(async (order) => {
-                    if (order.status === 'delivered' && order.deliveredAt && !autoDeletedRef.current.has(order.id)) {
-                        let deliveredTime = 0;
-                        if (typeof order.deliveredAt.toDate === 'function') {
-                            deliveredTime = order.deliveredAt.toDate().getTime();
-                        } else if (order.deliveredAt && typeof order.deliveredAt.seconds === 'number') {
-                            deliveredTime = order.deliveredAt.seconds * 1000;
-                        } else {
-                            deliveredTime = new Date(order.deliveredAt).getTime();
-                        }
-                        if (deliveredTime && (cleanupNow - deliveredTime > 15 * 24 * 60 * 60 * 1000)) {
-                            autoDeletedRef.current.add(order.id);
-                            try {
-                                await deleteDoc(doc(db, 'orders', order.id));
-                                logAuditEvent({
-                                    action: 'حذف تلقائي لطلب مؤرشف منتهي الصلاحية',
-                                    category: AUDIT_CATEGORIES.STORE,
-                                    details: `تم حذف طلب الطالب "${order.studentName || order.studentId}" تلقائياً بعد مرور أكثر من 15 يوماً على تسليمه`,
-                                    targetName: order.studentName || order.id,
-                                    targetId: order.id
-                                });
-                            } catch (err) {
-                                console.error("Auto-delete expired order error:", err);
-                            }
+            // Clean up archived orders older than 15 days
+            list.forEach(async (order) => {
+                if (order.status === 'delivered' && order.deliveredAt) {
+                    let deliveredTime = 0;
+                    if (typeof order.deliveredAt.toDate === 'function') {
+                        deliveredTime = order.deliveredAt.toDate().getTime();
+                    } else if (order.deliveredAt && typeof order.deliveredAt.seconds === 'number') {
+                        deliveredTime = order.deliveredAt.seconds * 1000;
+                    } else {
+                        deliveredTime = new Date(order.deliveredAt).getTime();
+                    }
+                    if (deliveredTime && (Date.now() - deliveredTime > 15 * 24 * 60 * 60 * 1000)) {
+                        try {
+                            await deleteDoc(doc(db, 'orders', order.id));
+                            console.log(`Auto-deleted expired archived order: ${order.id}`);
+                        } catch (err) {
+                            console.error("Auto-delete expired order error:", err);
                         }
                     }
-                });
-            }
+                }
+            });
         }, (error) => {
             console.error("Error fetching orders:", error);
             setLoading(false);
         });
 
         return () => { unsubStudents(); unsubProducts(); unsubOrders(); };
-    }, [user, isServant, isGeneralAdmin, authLoading]);
-
-    const normAuthorizedClasses = useMemo(
-        () => new Set(allAuthorizedClasses.map(c => normalizeArabic(c))),
-        [allAuthorizedClasses]
-    );
-
-    const { scopedOrders, tabCounts, filteredOrders } = useMemo(() => {
-        const getOrderClass = (order) => {
-            const studentDoc = studentsMap[order.studentId];
-            return studentDoc?.assignedClass || order.assignedClass || order.className || 'غير محدد';
-        };
-
-        const stageAllowedSet = stageFilter
-            ? new Set((STAGE_CLASS_MAP[stageFilter] || []).map(c => normalizeArabic(c)))
-            : null;
-        const normClassFilter = classFilter !== 'all' ? normalizeArabic(classFilter) : '';
-
-        const scoped = orders.filter(o => {
-            const orderClassNorm = normalizeArabic(getOrderClass(o));
-            if (!isGeneralAdmin && !normAuthorizedClasses.has(orderClassNorm)) {
-                return false;
-            }
-            if (stageAllowedSet && !stageAllowedSet.has(orderClassNorm)) {
-                return false;
-            }
-            if (normClassFilter && orderClassNorm !== normClassFilter) {
-                return false;
-            }
-            return true;
-        });
-
-        let pending = 0;
-        let delivered = 0;
-        let archived = 0;
-        const visible = [];
-
-        for (const o of scoped) {
-            const isPending = (o.status === 'pending' || o.status === 'completed');
-            const isDelivered = (o.status === 'delivered');
-            const deliveredTime = getDeliveredAtTime(o, nowMs);
-            const isOld = isDelivered && (nowMs - deliveredTime > 24 * 60 * 60 * 1000);
-            const isExpired = isDelivered && (nowMs - deliveredTime > 15 * 24 * 60 * 60 * 1000);
-
-            if (isPending) pending += 1;
-            else if (isDelivered && !isOld) delivered += 1;
-            else if (isDelivered && isOld && !isExpired) archived += 1;
-
-            const matchesFilter =
-                (filter === 'all' && !isExpired) ||
-                (filter === 'pending' && isPending) ||
-                (filter === 'delivered' && isDelivered && !isOld) ||
-                (filter === 'archived' && isOld && !isExpired);
-
-            if (matchesFilter) visible.push(o);
-        }
-
-        return {
-            scopedOrders: scoped,
-            tabCounts: { pending, delivered, archived },
-            filteredOrders: visible
-        };
-    }, [orders, studentsMap, stageFilter, classFilter, filter, nowMs, isGeneralAdmin, normAuthorizedClasses]);
+    }, [Boolean(user || isServant || isGeneralAdmin), authLoading]);
 
     if (authLoading) {
         return (
@@ -257,86 +179,34 @@ export default function AdminOrders() {
         );
     }
 
-    if (!user && !isServant) return <Navigate to="/admin/login" replace />;
+    if (!user && !isServant && !isGeneralAdmin) return <Navigate to="/admin/login" replace />;
 
-    const refundAndDeleteOrder = async (orderId, auditAction) => {
-        await runTransaction(db, async (transaction) => {
-            const orderRef = doc(db, 'orders', orderId);
-            const orderSnap = await transaction.get(orderRef);
-            if (!orderSnap.exists()) throw new Error("الطلب غير موجود");
-            const orderData = orderSnap.data();
-
-            const studentRef = doc(db, 'students', orderData.studentId);
-            const studentSnap = await transaction.get(studentRef);
-            if (!studentSnap.exists()) throw new Error("بيانات المخدوم غير موجودة");
-
-            const items = orderData.items || [];
-            const productEntries = [];
-            for (const item of items) {
-                const pid = item.productId || item.id;
-                if (!pid) continue;
-                const pRef = doc(db, 'products', pid);
-                const pSnap = await transaction.get(pRef);
-                productEntries.push({
-                    ref: pRef,
-                    snap: pSnap,
-                    quantity: Number(item.quantity) || 1
-                });
-            }
-
-            const refundAmount = Number(orderData.totalCost) || 0;
-            const currentPoints = Number(studentSnap.data().points) || 0;
-            transaction.update(studentRef, { points: currentPoints + refundAmount });
-
-            productEntries.forEach(({ ref, snap, quantity }) => {
-                if (snap.exists()) {
-                    const newStock = (Number(snap.data().stock) || 0) + quantity;
-                    transaction.update(ref, { stock: newStock });
-                }
-            });
-
-            if (refundAmount > 0) {
-                const itemsSummary = items
-                    .map(it => `${it.name || 'منتج'}${Number(it.quantity) > 1 ? ` (×${it.quantity})` : ''}`)
-                    .join('، ');
-                const historyRef = doc(collection(db, 'pointsHistory'));
-                transaction.set(historyRef, {
-                    studentId: orderData.studentId,
-                    amount: refundAmount,
-                    points: refundAmount,
-                    reason: `استرداد صفات لإلغاء طلب من المعرض${itemsSummary ? `: ${itemsSummary}` : ''}`,
-                    type: 'store_refund',
-                    orderId,
-                    createdAt: serverTimestamp()
-                });
-            }
-
-            transaction.delete(orderRef);
-
-            logAuditEvent({
-                action: auditAction,
-                category: AUDIT_CATEGORIES.STORE,
-                details: `تم إلغاء طلب الطالب "${orderData.studentName || orderData.studentId}" واسترداد ${refundAmount} نقطة`,
-                targetName: orderData.studentName || orderData.studentId,
-                targetId: orderId
-            });
-        });
+    const getDeliveredAtTime = (order) => {
+        if (!order) return 0;
+        if (order.deliveredAt === null) return Date.now(); // Newly delivered under cache sync
+        if (typeof order.deliveredAt === 'undefined') return Date.now(); // Default to now if undefined but status is delivered
+        
+        let t = 0;
+        if (typeof order.deliveredAt.toDate === 'function') {
+            t = order.deliveredAt.toDate().getTime();
+        } else if (order.deliveredAt && typeof order.deliveredAt.seconds === 'number') {
+            t = order.deliveredAt.seconds * 1000;
+        } else {
+            t = new Date(order.deliveredAt).getTime();
+        }
+        
+        if (isNaN(t) || t === 0) {
+            return Date.now(); // Fallback for local placeholders to keep in "delivered" tab
+        }
+        return t;
     };
 
     const markDelivered = async (orderId) => {
-        const order = orders.find(o => o.id === orderId);
-        if (window.confirm("هل أنت متأكد من تسليم هذا الطلب للمخدوم؟")) {
+        if(window.confirm("هل أنت متأكد من تسليم هذا الطلب للمخدوم؟")) {
             try {
                 await updateDoc(doc(db, 'orders', orderId), { 
                     status: 'delivered',
                     deliveredAt: serverTimestamp() 
-                });
-                logAuditEvent({
-                    action: 'تسليم طلب من معرض الصفات',
-                    category: AUDIT_CATEGORIES.STORE,
-                    details: `تم تسليم طلب الطالب "${order?.studentName || orderId}" بإجمالي ${order?.totalCost || 0} نقطة`,
-                    targetName: order?.studentName || orderId,
-                    targetId: orderId
                 });
             } catch (error) {
                 console.error("Error updating order status:", error);
@@ -349,23 +219,44 @@ export default function AdminOrders() {
         const order = orders.find(o => o.id === orderId);
         if (!order) return;
         const isDelivered = order.status === 'delivered';
-        const confirmMsg = isDelivered
-            ? "هل أنت متأكد من حذف هذا الطلب المؤرشف نهائياً؟"
-            : "هل أنت متأكد من حذف الطلب؟ سيتم استرداد النقاط للمخدوم وإعادة اللعبة للمخزن آلياً.";
+        const confirmMsg = isDelivered ? "هل أنت متأكد من حذف هذا الطلب المؤرشف نهائياً؟" : "هل أنت متأكد من حذف الطلب؟ سيتم استرداد النقاط للمخدوم وإعادة اللعبة للمخزن آلياً.";
 
-        if (window.confirm(confirmMsg)) {
+        if(window.confirm(confirmMsg)) {
             try {
                 if (isDelivered) {
                     await deleteDoc(doc(db, 'orders', orderId));
-                    logAuditEvent({
-                        action: 'حذف طلب مؤرشف نهائياً',
-                        category: AUDIT_CATEGORIES.STORE,
-                        details: `تم حذف طلب مؤرشف للطالب "${order.studentName || order.studentId}"`,
-                        targetName: order.studentName || orderId,
-                        targetId: orderId
-                    });
                 } else {
-                    await refundAndDeleteOrder(orderId, 'حذف طلب معلق واسترداد النقاط');
+                    await runTransaction(db, async (transaction) => {
+                        const orderRef = doc(db, 'orders', orderId);
+                        const orderSnap = await transaction.get(orderRef);
+                        if (!orderSnap.exists()) throw new Error("الطلب غير موجود");
+                        const orderData = orderSnap.data();
+                        const studentRef = doc(db, 'students', orderData.studentId);
+                        const studentSnap = await transaction.get(studentRef);
+                        if (!studentSnap.exists()) throw new Error("بيانات المخدوم غير موجودة");
+
+                        const productRefs = [];
+                        const productSnaps = [];
+                        for (const item of orderData.items || []) {
+                            const pid = item.productId || item.id;
+                            if (!pid) continue;
+                            const pRef = doc(db, 'products', pid);
+                            productRefs.push(pRef);
+                            productSnaps.push(await transaction.get(pRef));
+                        }
+
+                        const currentPoints = studentSnap.data().points || 0;
+                        transaction.update(studentRef, { points: currentPoints + (orderData.totalCost || 0) });
+
+                        for (let i = 0; i < productRefs.length; i++) {
+                            const pSnap = productSnaps[i];
+                            if (pSnap.exists()) {
+                                const newStock = (pSnap.data().stock || 0) + orderData.items[i].quantity;
+                                transaction.update(productRefs[i], { stock: newStock });
+                            }
+                        }
+                        transaction.delete(orderRef);
+                    });
                 }
                 alert("تم تنفيذ العملية بنجاح.");
             } catch (error) {
@@ -378,9 +269,39 @@ export default function AdminOrders() {
     const handleReturnOrder = async (orderId) => {
         const order = orders.find(o => o.id === orderId);
         if (!order) return;
-        if (window.confirm('هل تريد إلغاء هذا الطلب تماماً؟ سيتم استرداد جميع النقاط للمخدوم وإعادة اللعبة للمخزن فوراً.')) {
+        if(window.confirm('هل تريد إلغاء هذا الطلب تماماً؟ سيتم استرداد جميع النقاط للمخدوم وإعادة اللعبة للمخزن فوراً.')) {
             try {
-                await refundAndDeleteOrder(orderId, 'إرجاع طلب مسلم واسترداد النقاط');
+                await runTransaction(db, async (transaction) => {
+                    const orderRef = doc(db, 'orders', orderId);
+                    const orderSnap = await transaction.get(orderRef);
+                    if (!orderSnap.exists()) throw new Error("الطلب غير موجود");
+                    const orderData = orderSnap.data();
+                    const studentRef = doc(db, 'students', orderData.studentId);
+                    const studentSnap = await transaction.get(studentRef);
+                    if (!studentSnap.exists()) throw new Error("بيانات المخدوم غير موجودة");
+
+                    const productRefs = [];
+                    const productSnaps = [];
+                    for (const item of orderData.items || []) {
+                        const pid = item.productId || item.id;
+                        if (!pid) continue;
+                        const pRef = doc(db, 'products', pid);
+                        productRefs.push(pRef);
+                        productSnaps.push(await transaction.get(pRef));
+                    }
+
+                    const currentPoints = studentSnap.data().points || 0;
+                    transaction.update(studentRef, { points: currentPoints + (orderData.totalCost || 0) });
+
+                    for (let i = 0; i < productRefs.length; i++) {
+                        const pSnap = productSnaps[i];
+                        if (pSnap.exists()) {
+                            const newStock = (pSnap.data().stock || 0) + orderData.items[i].quantity;
+                            transaction.update(productRefs[i], { stock: newStock });
+                        }
+                    }
+                    transaction.delete(orderRef);
+                });
                 alert("تم إلغاء الطلب واسترداد النقاط بنجاح.");
             } catch (error) {
                 console.error("Error processing refund:", error);
@@ -390,20 +311,9 @@ export default function AdminOrders() {
     };
 
     const moveToWaiting = async (orderId) => {
-        const order = orders.find(o => o.id === orderId);
-        if (window.confirm("هل تريد إعادة هذا الطلب لقائمة الانتظار؟")) {
+        if(window.confirm("هل تريد إعادة هذا الطلب لقائمة الانتظار؟")) {
             try {
-                await updateDoc(doc(db, 'orders', orderId), {
-                    status: 'pending',
-                    deliveredAt: deleteField()
-                });
-                logAuditEvent({
-                    action: 'إعادة طلب لقائمة الانتظار',
-                    category: AUDIT_CATEGORIES.STORE,
-                    details: `تمت إعادة طلب الطالب "${order?.studentName || orderId}" إلى قائمة الانتظار`,
-                    targetName: order?.studentName || orderId,
-                    targetId: orderId
-                });
+                await updateDoc(doc(db, 'orders', orderId), { status: 'pending' });
                 alert("تمت الإعادة لقائمة الانتظار");
             } catch (error) {
                 console.error("Error moving to waiting:", error);
@@ -426,6 +336,11 @@ export default function AdminOrders() {
         return studentDoc?.assignedClass || order.assignedClass || order.className || 'غير محدد';
     };
 
+    const isGradeManaged = (gradeName) => {
+        if (isGeneralAdmin) return true;
+        return allAuthorizedClasses.includes(gradeName);
+    };
+
     const getRepresentativeImage = (order) => {
         if (order.itemImage) return order.itemImage;
         if (order.items?.[0]?.images?.[0]) return order.items[0].images[0];
@@ -434,7 +349,41 @@ export default function AdminOrders() {
         return 'https://via.placeholder.com/150?text=No+Image';
     };
 
+    const filteredOrders = orders.filter(o => {
+        const isPending = (o.status === 'pending' || o.status === 'completed');
+        const isDelivered = (o.status === 'delivered');
+        const deliveredTime = getDeliveredAtTime(o);
+        const isOld = isDelivered && (Date.now() - deliveredTime > 24 * 60 * 60 * 1000);
+        const isExpired = isDelivered && (Date.now() - deliveredTime > 15 * 24 * 60 * 60 * 1000);
+
+        let statusMatch = false;
+        if (filter === 'all') statusMatch = !isExpired;
+        else if (filter === 'pending') statusMatch = isPending;
+        else if (filter === 'delivered') statusMatch = isDelivered && !isOld;
+        else if (filter === 'archived') statusMatch = isOld && !isExpired;
+
+        if (!statusMatch) return false;
+
+        const orderClass = getEffectiveClass(o);
+        if (!isGradeManaged(orderClass)) return false;
+
+        if (stageFilter) {
+            const allowedClasses = STAGE_CLASS_MAP[stageFilter] || [];
+            if (!allowedClasses.includes(orderClass)) return false;
+        }
+
+        if (classFilter === 'all') return true;
+        return orderClass === classFilter;
+    });
+
     const handlePrint = () => window.print();
+
+    const totalItemsMap = {};
+    filteredOrders.forEach(order => {
+        order.items?.forEach(item => {
+            totalItemsMap[item.name] = (totalItemsMap[item.name] || 0) + item.quantity;
+        });
+    });
 
     return (
         <div className="max-w-6xl mx-auto px-4 py-8 mb-8" dir="rtl">
@@ -473,15 +422,23 @@ export default function AdminOrders() {
             <div className="no-print space-y-6 mb-10">
                 <div className="flex bg-slate-100 dark:bg-slate-900 p-1 rounded-lg gap-1 max-w-lg">
                     {[
-                        { id: 'pending', label: `الانتظار (${tabCounts.pending})` }, 
-                        { id: 'delivered', label: `طلبات معرض الصفات المستلمة (${tabCounts.delivered})` }, 
-                        { id: 'archived', label: `أرشيف طلبات معرض الصفات المستلمة (${tabCounts.archived})` },
-                        { id: 'all', label: `الكل (${tabCounts.pending + tabCounts.delivered + tabCounts.archived})` }
+                        { id: 'pending', label: `الانتظار (${orders.filter(o => o.status === 'pending' || o.status === 'completed').length})` }, 
+                        { id: 'delivered', label: `طلبات معرض الصفات المستلمة (${orders.filter(o => {
+                            const isOld = o.status === 'delivered' && (Date.now() - getDeliveredAtTime(o) > 24 * 60 * 60 * 1000);
+                            return o.status === 'delivered' && !isOld;
+                        }).length})` }, 
+                        { id: 'archived', label: `أرشيف طلبات معرض الصفات المستلمة (${orders.filter(o => {
+                            const deliveredTime = getDeliveredAtTime(o);
+                            const isOld = o.status === 'delivered' && (Date.now() - deliveredTime > 24 * 60 * 60 * 1000);
+                            const isExpired = o.status === 'delivered' && (Date.now() - deliveredTime > 15 * 24 * 60 * 60 * 1000);
+                            return o.status === 'delivered' && isOld && !isExpired;
+                        }).length})` },
+                        { id: 'all', label: 'الكل' }
                     ].map(btn => (
                         <button 
                             key={btn.id}
                             onClick={() => setFilter(btn.id)}
-                            className={`flex-1 py-2 px-3 rounded-md font-bold text-xs transition-all cursor-pointer ${filter === btn.id ? 'bg-white dark:bg-[#1e293b] text-blue-600 dark:text-blue-400 shadow-sm' : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-300'}`}
+                            className={`flex-1 py-2 px-3 rounded-md font-bold text-xs transition-all cursor-pointer ${filter === btn.id ? 'bg-white dark:bg-[#1e293b] text-blue-600 dark:text-blue-400 shadow-sm' : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-355'}`}
                         >
                             {btn.label}
                         </button>
@@ -493,12 +450,14 @@ export default function AdminOrders() {
                         <label className="font-bold text-slate-600 dark:text-slate-400 pt-2.5">تصفية طلبات معرض الصفات:</label>
                         <div className="flex flex-col sm:flex-row gap-3 flex-1 w-full">
                             {/* Stage Selector */}
+                            {/* Stage Selector */}
                             <select
                                 value={stageFilter}
                                 onChange={e => {
                                     const nextStage = e.target.value;
-                                    setFilterOverrides({ forUserId: currentUserId, stage: nextStage, className: 'all' });
+                                    setStageFilter(nextStage);
                                     localStorage.setItem('selectedStageFilter', nextStage);
+                                    setClassFilter('all');
                                     localStorage.setItem('selectedClassFilter', '');
                                 }}
                                 disabled={!isGeneralAdmin && allowedStages.length <= 1}
@@ -515,20 +474,16 @@ export default function AdminOrders() {
                                 value={classFilter}
                                 onChange={e => {
                                     const nextClass = e.target.value;
-                                    setFilterOverrides(prev => ({
-                                        forUserId: currentUserId,
-                                        stage: prev.forUserId === currentUserId ? prev.stage : stageFilter,
-                                        className: nextClass
-                                    }));
+                                    setClassFilter(nextClass);
                                     localStorage.setItem('selectedClassFilter', nextClass === 'all' ? '' : nextClass);
                                 }}
-                                disabled={!isGeneralAdmin && ((stageFilter ? (STAGE_CLASS_MAP[stageFilter] || []).filter(cls => isGeneralAdmin || normAuthorizedClasses.has(normalizeArabic(cls))) : allAuthorizedClasses).length <= 1)}
+                                disabled={!isGeneralAdmin && ((stageFilter ? (STAGE_CLASS_MAP[stageFilter] || []).filter(cls => isGeneralAdmin || allAuthorizedClasses.includes(cls)) : allAuthorizedClasses).length <= 1)}
                                 className="w-full sm:w-56 p-2 bg-white dark:bg-[#1e293b] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg font-bold outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-75 disabled:cursor-not-allowed"
                             >
                                 <option value="all">{stageFilter ? 'كل فصول المرحلة' : 'كل الفصول'}</option>
                                 {(
                                     stageFilter 
-                                        ? (STAGE_CLASS_MAP[stageFilter] || []).filter(cls => isGeneralAdmin || normAuthorizedClasses.has(normalizeArabic(cls)))
+                                        ? (STAGE_CLASS_MAP[stageFilter] || []).filter(cls => isGeneralAdmin || allAuthorizedClasses.includes(cls))
                                         : allAuthorizedClasses
                                 ).map(cls => (
                                     <option key={cls} value={cls}>{cls}</option>
@@ -537,9 +492,6 @@ export default function AdminOrders() {
                         </div>
                     </div>
                 ) : null}
-                {scopedOrders.length !== orders.length && isGeneralAdmin && (
-                    <span className="sr-only">{scopedOrders.length}</span>
-                )}
             </div>
 
             {loading ? (
@@ -547,7 +499,7 @@ export default function AdminOrders() {
             ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
                     {filteredOrders.length === 0 ? (
-                        <div className="col-span-full text-center py-20 font-bold text-slate-400 dark:text-slate-500 bg-white dark:bg-[#1e293b] rounded-2xl border border-slate-200 dark:border-slate-800">
+                        <div className="col-span-full text-center py-20 font-bold text-slate-450 dark:text-slate-500 bg-white dark:bg-[#1e293b] rounded-2xl border border-slate-200 dark:border-slate-800">
                             لا توجد طلبات لعرضها في هذه التصفية.
                         </div>
                     ) : (
@@ -563,17 +515,17 @@ export default function AdminOrders() {
                                             فصل: {getEffectiveClass(order)}
                                         </span>
                                         {order.status === 'pending' && (
-                                            <span className="inline-block bg-amber-50 dark:bg-amber-500/10 text-amber-700 dark:text-amber-400 text-sm font-semibold tracking-wide px-3 py-1 rounded-full border border-amber-200 dark:border-amber-500/20">
+                                            <span className="inline-block bg-amber-50 dark:bg-amber-500/10 text-amber-700 dark:text-amber-400 text-sm font-semibold tracking-wide px-3 py-1 rounded-full border border-amber-250 dark:border-amber-500/20">
                                                 معلق
                                             </span>
                                         )}
                                         {order.status === 'delivered' && (
-                                            <span className="inline-block bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 text-sm font-semibold tracking-wide px-3 py-1 rounded-full border border-emerald-200 dark:border-emerald-500/20">
+                                            <span className="inline-block bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 text-sm font-semibold tracking-wide px-3 py-1 rounded-full border border-emerald-250 dark:border-emerald-500/20">
                                                 تم التسليم
                                             </span>
                                         )}
                                         {order.status !== 'pending' && order.status !== 'delivered' && (
-                                            <span className="inline-block bg-rose-50 dark:bg-rose-500/10 text-rose-700 dark:text-rose-400 text-sm font-semibold tracking-wide px-3 py-1 rounded-full border border-rose-200 dark:border-rose-500/20">
+                                            <span className="inline-block bg-rose-50 dark:bg-rose-500/10 text-rose-700 dark:text-rose-400 text-sm font-semibold tracking-wide px-3 py-1 rounded-full border border-rose-250 dark:border-rose-500/20">
                                                 ملغي
                                             </span>
                                         )}
@@ -602,7 +554,7 @@ export default function AdminOrders() {
                                     })}
                                     {/* Fallback if no items but have legacy single image */}
                                     {(!order.items || order.items.length === 0) && (
-                                        <div className="col-span-2 h-32 bg-slate-50 dark:bg-slate-900 rounded-lg overflow-hidden border border-slate-100 dark:border-slate-800">
+                                        <div className="col-span-2 h-32 bg-slate-50 dark:bg-slate-900 rounded-lg overflow-hidden border border-slate-100 dark:border-slate-805">
                                             <img src={getRepresentativeImage(order)} alt="Product" className="w-full h-full object-cover" />
                                         </div>
                                     )}
@@ -627,7 +579,7 @@ export default function AdminOrders() {
                                             <button onClick={() => markDelivered(order.id)} className="flex-1 bg-emerald-500 dark:bg-emerald-600 text-white py-2 rounded-lg font-bold hover:bg-emerald-600 dark:hover:bg-emerald-500 transition-colors flex items-center justify-center gap-1 cursor-pointer">
                                                 <Check size={16} /> تسليم
                                             </button>
-                                            <button onClick={() => deleteOrder(order.id)} className="p-2 bg-rose-50 dark:bg-slate-800 text-rose-500 dark:text-rose-400 rounded-lg hover:bg-rose-100 border border-transparent dark:border-slate-700 hover:dark:bg-slate-700 cursor-pointer"><RotateCcw size={16}/></button>
+                                            <button onClick={() => deleteOrder(order.id)} className="p-2 bg-rose-50 dark:bg-slate-800 text-rose-500 dark:text-rose-400 rounded-lg hover:bg-rose-105 border border-transparent dark:border-slate-700 hover:dark:bg-slate-700 cursor-pointer"><RotateCcw size={16}/></button>
                                         </>
                                     ) : (
                                         <div className="flex gap-2 w-full">

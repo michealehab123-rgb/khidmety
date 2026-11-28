@@ -1,12 +1,40 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
-import { doc, onSnapshot, updateDoc, setDoc, db, collection } from '../firebase';
-import { Save, User, ArrowRight, Shield, BookOpen, Calendar, ClipboardList, Activity } from 'lucide-react';
+import { doc, onSnapshot, updateDoc, db, collection } from '../firebase';
+import { Save, User, ArrowRight, Shield, BookOpen, Calendar, Check, ClipboardList, Activity, Phone } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { STAGE_CLASS_MAP } from '../constants';
-import { normalizeArabic, filterStudentsForServant } from '../utils/dashboardHelpers';
-import { logAuditEvent, AUDIT_CATEGORIES } from '../services/auditLogger';
 import { getLastFridayDate } from '../utils/dateHelpers';
+
+const STAGE_CLASS_MAP = {
+  'ابتدائي': [
+    'حضانة/ملائكة',
+    'أولى ابتدائى',
+    'ثانية ابتدائى',
+    'ثالثة ابتدائى',
+    'رابعة ابتدائى',
+    'خامسة ابتدائى',
+    'سادسة ابتدائي'
+  ],
+  'اعدادي': [
+    'اولي اعدادي',
+    'تانيه اعدادي',
+    'تالته اعدادي'
+  ],
+  'ثانوي': [
+    'اولي ثانوي',
+    'تانيه ثانوي',
+    'تالته ثانوي'
+  ]
+};
+
+const normalizeArabic = (str) => {
+    if (!str) return '';
+    return str
+        .replace(/[أإآا]/g, 'ا')
+        .replace(/[ىي]/g, 'ي')
+        .replace(/[ةه]/g, 'ه')
+        .trim();
+};
 
 const getCleanCreatedAtTime = (s) => {
     try {
@@ -47,7 +75,7 @@ const getFridayKeyForDate = (dateObj) => {
         const m = String(friday.getMonth() + 1).padStart(2, '0');
         const day = String(friday.getDate()).padStart(2, '0');
         return `${y}-${m}-${day}`;
-    } catch {
+    } catch (e) {
         return '';
     }
 };
@@ -85,7 +113,7 @@ const generateWeeks = () => {
         const fridayStr = `${y}-${m}-${dStr}`;
         
         const options = { month: 'short', day: 'numeric' };
-        const label = `أسبوع الجمعة ${friday.toLocaleDateString('ar-EG', options)} (من السبت ${saturday.toLocaleDateString('ar-EG', options)} إلى الجمعة ${friday.toLocaleDateString('ar-EG', options)})`;
+        const label = `أسبوع الجمعة ${friday.toLocaleDateString('ar-EG', options)} (${saturday.toLocaleDateString('ar-EG', options)} - ${friday.toLocaleDateString('ar-EG', options)})`;
         
         weeks.push({
             key: fridayStr,
@@ -127,7 +155,7 @@ const getFridaysInMonth = (year, month) => {
 export default function AdminServantProfile() {
     const { id } = useParams();
     const navigate = useNavigate();
-    const { user, isGeneralAdmin, isStageServant: isCurrentStageServant, servant: currentServant, authorizedClasses: currentAuthorizedClasses, loading: authLoading } = useAuth();
+    const { isGeneralAdmin, isStageServant: isCurrentStageServant, servant: currentServant, authorizedClasses: currentAuthorizedClasses, loading: authLoading } = useAuth();
     const [servant, setServant] = useState(null);
     const [loading, setLoading] = useState(true);
     const [permissionError, setPermissionError] = useState('');
@@ -137,6 +165,7 @@ export default function AdminServantProfile() {
         assignedClass: '',
         managedClasses: [],
         myClasses: [],
+        phoneVisitationClasses: [],
         birthDate: ''
     });
 
@@ -147,27 +176,21 @@ export default function AdminServantProfile() {
     const [selectedYear, setSelectedYear] = useState(new Date().getFullYear());
     const [students, setStudents] = useState([]);
     const [studentsLoading, setStudentsLoading] = useState(true);
-    const initializedServantIdRef = useRef(null);
 
     useEffect(() => {
-        if (authLoading) return;
-        if (permissionError) return;
-        if (!isGeneralAdmin && (!isCurrentStageServant || !currentServant)) return;
-
-        setStudentsLoading(true);
         const unsub = onSnapshot(collection(db, 'students'), (snap) => {
-            const list = snap.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() }));
-            const scopedList = isGeneralAdmin
-                ? list
-                : filterStudentsForServant(list, currentServant, currentAuthorizedClasses);
-            setStudents(scopedList);
+            const list = [];
+            snap.forEach(docSnap => {
+                list.push({ id: docSnap.id, ...docSnap.data() });
+            });
+            setStudents(list);
             setStudentsLoading(false);
         }, (error) => {
             console.error("Error fetching students:", error);
             setStudentsLoading(false);
         });
         return unsub;
-    }, [authLoading, permissionError, isGeneralAdmin, isCurrentStageServant, currentServant, currentAuthorizedClasses]);
+    }, []);
 
     // Set default selected week key (default to current week's Friday key)
     useEffect(() => {
@@ -408,7 +431,7 @@ export default function AdminServantProfile() {
         }
 
         return { homeVisits, phoneVisits };
-    }, [students, servant, reportType, selectedWeekKey, selectedMonth, selectedYear, weeksList]);
+    }, [students, servant, reportType, selectedWeekKey, selectedMonth, selectedYear, currentFridaysOfMonth, weeksList]);
 
     const handleToggleWeeklyFollowUp = async (weekKey, field, currentValue) => {
         const updatedWeeklyFollowUp = {
@@ -431,7 +454,6 @@ export default function AdminServantProfile() {
             if (targetData.attendanceLiturgy) activities.push('حضور القداس');
             if (targetData.attendanceMeeting) activities.push('حضور اجتماع الخدام');
             if (targetData.preparation) activities.push('التحضير للدرس');
-
             setDoc(doc(db, 'servantActivityLogs', `${id}_${weekKey}`), {
                 servantId: String(servant?.id || servant?.code || id),
                 servantName: typeof servant?.name === 'object' ? servant?.name?.name : (servant?.name || ''),
@@ -464,10 +486,6 @@ export default function AdminServantProfile() {
     };
 
     useEffect(() => {
-        initializedServantIdRef.current = null;
-    }, [id]);
-
-    useEffect(() => {
         if (authLoading) return;
 
         // Gate: If not General Admin and not Stage Servant, disallow access
@@ -493,10 +511,9 @@ export default function AdminServantProfile() {
                     matchedStages = data.assignedStages.filter(st => Object.keys(STAGE_CLASS_MAP).includes(st));
                 } else {
                     const rawStage = data.assignedStage || data.grade || '';
-                    const normRawStage = normalizeArabic(rawStage);
-                    if (normRawStage.includes('ابتدائي')) matchedStages.push('ابتدائي');
-                    if (normRawStage.includes('اعدادي')) matchedStages.push('اعدادي');
-                    if (normRawStage.includes('ثانوي')) matchedStages.push('ثانوي');
+                    if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) matchedStages.push('ابتدائي');
+                    if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) matchedStages.push('اعدادي');
+                    if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) matchedStages.push('ثانوي');
                 }
                 const matchedStage = matchedStages.join(' - ') || Object.keys(STAGE_CLASS_MAP).find(
                     key => normalizeArabic(key) === normalizeArabic(data.assignedStage || '')
@@ -508,7 +525,7 @@ export default function AdminServantProfile() {
                     const myStages = Array.isArray(currentServant?.assignedStages) && currentServant.assignedStages.length > 0 
                         ? currentServant.assignedStages 
                         : (myStageRaw ? [myStageRaw] : []);
-                    const hasCommonStage = matchedStages.some(st => myStages.some(mst => normalizeArabic(mst).includes(normalizeArabic(st))));
+                    const hasCommonStage = matchedStages.some(st => myStages.some(mst => mst.includes(st)));
                     if (!hasCommonStage) {
                         setPermissionError('غير مسموح لك بتعديل صلاحيات خادم من خارج مرحلتك الدراسية.');
                         setLoading(false);
@@ -518,58 +535,69 @@ export default function AdminServantProfile() {
 
                 setServant({ id: docSnap.id, ...data });
 
-                if (initializedServantIdRef.current !== docSnap.id) {
-                    initializedServantIdRef.current = docSnap.id;
+                const rawClass = data.assignedClass || data.assignment || '';
+                const rawManagedClasses = data.managedClasses || [];
+                const rawMyClasses = data.myClasses || [];
+                const allAvailableClasses = matchedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
 
-                    const rawClass = data.assignedClass || data.assignment || '';
-                    const rawManagedClasses = data.managedClasses || [];
-                    const allAvailableClasses = matchedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
-
-                    let matchedClass = '';
-                    if (allAvailableClasses.length > 0) {
-                        const normClass = normalizeArabic(rawClass);
-                        matchedClass = allAvailableClasses.find(
-                            cls => normalizeArabic(cls) === normClass
-                        ) || '';
-                    }
-
-                    let matchedManagedClasses = [];
-                    if (allAvailableClasses.length > 0 && Array.isArray(rawManagedClasses)) {
-                        matchedManagedClasses = rawManagedClasses.map(rc => {
-                            const normRc = normalizeArabic(rc);
-                            return allAvailableClasses.find(
-                                cls => normalizeArabic(cls) === normRc
-                            ) || '';
-                        }).filter(Boolean);
-                    }
-
-                    let matchedMyClasses = [];
-                    if (allAvailableClasses.length > 0 && Array.isArray(data.myClasses) && data.myClasses.length > 0) {
-                        matchedMyClasses = data.myClasses.map(rc => {
-                            const normRc = normalizeArabic(rc);
-                            return allAvailableClasses.find(
-                                cls => normalizeArabic(cls) === normRc
-                            ) || '';
-                        }).filter(Boolean);
-                    } else if (allAvailableClasses.length > 0 && matchedClass) {
-                        matchedMyClasses = [matchedClass];
-                    }
-
-                    // Strictly map raw role to either 'امين فصل' or 'امين مرحله'
-                    const rawRole = data.role || '';
-                    const normRole = normalizeArabic(rawRole);
-                    const matchedRole = normRole.includes('مرحله') ? 'امين مرحله' : 'امين فصل';
-
-                    setFormData({
-                        role: matchedRole,
-                        assignedStage: matchedStage,
-                        assignedStages: matchedStages,
-                        assignedClass: matchedClass,
-                        managedClasses: matchedManagedClasses,
-                        myClasses: matchedMyClasses,
-                        birthDate: data.birthDate || ''
-                    });
+                let matchedClass = '';
+                if (allAvailableClasses.length > 0) {
+                    const normClass = normalizeArabic(rawClass);
+                    matchedClass = allAvailableClasses.find(
+                        cls => normalizeArabic(cls) === normClass
+                    ) || '';
                 }
+
+                let matchedManagedClasses = [];
+                if (allAvailableClasses.length > 0 && Array.isArray(rawManagedClasses)) {
+                    matchedManagedClasses = rawManagedClasses.map(rc => {
+                        const normRc = normalizeArabic(rc);
+                        return allAvailableClasses.find(
+                            cls => normalizeArabic(cls) === normRc
+                        ) || '';
+                    }).filter(Boolean);
+                }
+
+                let matchedMyClasses = [];
+                if (allAvailableClasses.length > 0 && Array.isArray(data.myClasses) && data.myClasses.length > 0) {
+                    matchedMyClasses = data.myClasses.map(rc => {
+                        const normRc = normalizeArabic(rc);
+                        return allAvailableClasses.find(
+                            cls => normalizeArabic(cls) === normRc
+                        ) || '';
+                    }).filter(Boolean);
+                } else if (allAvailableClasses.length > 0 && matchedClass) {
+                    matchedMyClasses = [matchedClass];
+                }
+
+                // Strictly map raw role to either 'خادم فصل' or 'امين مرحله'
+                const rawRole = data.role || '';
+                const normRole = normalizeArabic(rawRole);
+                const matchedRole = normRole.includes('مرحله') ? 'امين مرحله' : 'خادم فصل';
+
+                // Load and validate phoneVisitationClasses for stage admins
+                let matchedPhoneVisitationClasses = [];
+                if (normRole.includes('مرحله') && allAvailableClasses.length > 0 && Array.isArray(data.phoneVisitationClasses)) {
+                    matchedPhoneVisitationClasses = data.phoneVisitationClasses.map(rc => {
+                        const normRc = normalizeArabic(rc);
+                        return allAvailableClasses.find(
+                            cls => normalizeArabic(cls) === normRc
+                        ) || '';
+                    }).filter(Boolean);
+                }
+
+                setFormData({
+                    role: matchedRole,
+                    assignedStage: matchedStage,
+                    assignedStages: matchedStages,
+                    assignedClass: matchedClass,
+                    managedClasses: matchedManagedClasses,
+                    myClasses: matchedMyClasses,
+                    phoneVisitationClasses: matchedPhoneVisitationClasses,
+                    birthDate: data.birthDate || '',
+                    openingService: Boolean(data.openingService),
+                    openingClasses: Array.isArray(data.openingClasses) ? data.openingClasses : []
+                });
             } else {
                 alert('الخادم غير موجود');
                 navigate('/admin/servants');
@@ -591,7 +619,8 @@ export default function AdminServantProfile() {
             assignedStages: [],
             assignedClass: '',
             managedClasses: [],
-            myClasses: []
+            myClasses: [],
+            phoneVisitationClasses: []
         }));
     };
 
@@ -607,6 +636,7 @@ export default function AdminServantProfile() {
 
             const validManagedClasses = (prev.managedClasses || []).filter(c => availableClasses.includes(c));
             const validMyClasses = (prev.myClasses || []).filter(c => availableClasses.includes(c));
+            const validPhoneVisitationClasses = (prev.phoneVisitationClasses || []).filter(c => availableClasses.includes(c));
 
             return {
                 ...prev,
@@ -614,7 +644,8 @@ export default function AdminServantProfile() {
                 assignedStage: stageString,
                 assignedClass: validMyClasses[0] || '',
                 managedClasses: validManagedClasses,
-                myClasses: validMyClasses
+                myClasses: validMyClasses,
+                phoneVisitationClasses: validPhoneVisitationClasses
             };
         });
     };
@@ -642,10 +673,23 @@ export default function AdminServantProfile() {
       });
     };
 
+    const handlePhoneVisitationClassToggle = (className) => {
+        setFormData(prev => {
+            const currentClasses = prev.phoneVisitationClasses || [];
+            const alreadyIn = currentClasses.some(c => normalizeArabic(c) === normalizeArabic(className));
+            const updatedClasses = alreadyIn
+                ? currentClasses.filter(c => normalizeArabic(c) !== normalizeArabic(className))
+                : [...currentClasses, className];
+            return { ...prev, phoneVisitationClasses: updatedClasses };
+        });
+    };
+
     const handleUpdate = async () => {
         try {
             const updates = {
-                birthDate: formData.birthDate || ''
+                birthDate: formData.birthDate || '',
+                openingService: Boolean(formData.openingService),
+                openingClasses: formData.openingService ? (formData.openingClasses || []) : []
             };
 
             if (isGeneralAdmin) {
@@ -654,8 +698,11 @@ export default function AdminServantProfile() {
                 updates.assignedStages = formData.assignedStages || [];
                 updates.grade = formData.assignedStage;
 
-                if (normalizeArabic(formData.role || '').includes('مرحله')) {
+                if (formData.role === 'امين مرحله') {
                     updates.managedClasses = formData.managedClasses || [];
+                    // الفصول التي يشارك فيها أمين المرحلة في الافتقاد التليفوني (يحددها الأمين العام فقط)
+                    updates.phoneVisitationClasses = formData.phoneVisitationClasses || [];
+                    // مسح الحقول المختلطة لضمان عدم تعارض الفصول
                     updates.assignedClass = '';
                     updates.assignment = '';
                     updates.myClasses = [];
@@ -663,36 +710,31 @@ export default function AdminServantProfile() {
                     updates.myClasses = formData.myClasses || [];
                     updates.assignedClass = formData.myClasses?.[0] || '';
                     updates.assignment = formData.myClasses?.[0] || '';
+                    // مسح managedClasses و phoneVisitationClasses لأنهما خاصان بأمين المرحلة فقط
                     updates.managedClasses = [];
+                    updates.phoneVisitationClasses = [];
                 }
             } else {
-                // Stage admin: filter to only allow classes within their own authority
+                // أمين المرحلة: يحفظ فقط الفصول المضمنة ضمن صلاحياته
                 const allowed = currentAuthorizedClasses || [];
-                if (normalizeArabic(servant.role || '').includes('مرحله')) {
+                if (servant.role === 'امين مرحله') {
                     updates.managedClasses = (formData.managedClasses || []).filter(cls => allowed.includes(cls));
+                    // مسح الحقول المتعارضة لضمان الاتساق
+                    updates.assignedClass = '';
+                    updates.assignment = '';
+                    updates.myClasses = [];
+                    // أمين المرحلة لا يستطيع تعديل phoneVisitationClasses — يتركها كما هي
                 } else {
                     const filteredClasses = (formData.myClasses || []).filter(cls => allowed.includes(cls));
                     updates.myClasses = filteredClasses;
                     updates.assignedClass = filteredClasses[0] || '';
                     updates.assignment = filteredClasses[0] || '';
+                    // مسح managedClasses لأنه خاص بأمين المرحلة فقط
+                    updates.managedClasses = [];
                 }
             }
 
             await updateDoc(doc(db, 'servants', id), updates);
-
-            const targetNameStr = typeof servant?.name === 'object' ? servant.name.name : servant?.name;
-            const actorNameStr = typeof currentServant?.name === 'object' ? currentServant.name.name : currentServant?.name;
-            logAuditEvent({
-                action: 'تعديل صلاحيات وبيانات خادم',
-                category: AUDIT_CATEGORIES.SERVANTS,
-                details: `تم تحديث صلاحيات الخادم "${targetNameStr || id}" (${formData.role} - ${formData.assignedStage})`,
-                targetName: targetNameStr || id,
-                targetId: id,
-                performerName: actorNameStr || user?.email || 'مسؤول',
-                performerId: currentServant?.id || user?.uid || 'system',
-                performerRole: currentServant?.role || (isGeneralAdmin ? 'أمين عام' : 'أمين مرحلة')
-            });
-
             alert('تم تحديث بيانات الخادم بنجاح 🌟');
         } catch (error) {
             console.error("Error updating servant:", error);
@@ -726,10 +768,11 @@ export default function AdminServantProfile() {
 
     const nameStr = typeof servant.name === 'object' ? servant.name.name : servant.name;
 
-    const isClassServant = formData.role === 'امين فصل';
+    const isClassServant = formData.role === 'خادم فصل' || formData.role === 'امين فصل';
     const isStageServant = formData.role === 'امين مرحله';
 
     const showStage = isClassServant || isStageServant;
+    const showClass = isClassServant;
 
     return (
         <div className="max-w-4xl mx-auto px-4 py-8" dir="rtl">
@@ -790,7 +833,7 @@ export default function AdminServantProfile() {
                             value={formData.role}
                             onChange={e => handleRoleChange(e.target.value)}
                         >
-                            <option value="امين فصل">امين فصل</option>
+                            <option value="خادم فصل">خادم فصل</option>
                             <option value="امين مرحله">امين مرحله</option>
                         </select>
                         {!isGeneralAdmin && (
@@ -846,6 +889,58 @@ export default function AdminServantProfile() {
                             onChange={e => setFormData(prev => ({ ...prev, birthDate: e.target.value }))}
                         />
                     </div>
+
+                    {isClassServant && (
+                        <div className="md:col-span-2 space-y-3">
+                            <label className="flex items-center gap-3 p-3.5 bg-purple-50 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-900/50 rounded-xl cursor-pointer hover:bg-purple-100/60 dark:hover:bg-purple-900/40 transition-colors font-bold text-purple-800 dark:text-purple-300 text-sm shadow-sm">
+                                <input
+                                    type="checkbox"
+                                    className="accent-purple-600 rounded w-5 h-5 cursor-pointer"
+                                    checked={Boolean(formData.openingService)}
+                                    onChange={() => setFormData(prev => ({ 
+                                        ...prev, 
+                                        openingService: !prev.openingService,
+                                        openingClasses: prev.openingService ? [] : (prev.openingClasses || [])
+                                    }))}
+                                />
+                                <span>🎤 خدمة افتتاحية (غير مرتبطة بمخدومين)</span>
+                            </label>
+
+                            {Boolean(formData.openingService) && (
+                                <div className="p-3.5 bg-purple-50/70 dark:bg-purple-950/20 border border-purple-200 dark:border-purple-900/50 rounded-xl space-y-2">
+                                    <label className="block text-xs font-bold text-purple-900 dark:text-purple-300">
+                                        📌 فصول الخدمة الافتتاحية المسندة إليه:
+                                    </label>
+                                    <div className="grid grid-cols-2 md:grid-cols-3 gap-2 max-h-40 overflow-y-auto p-2.5 bg-white dark:bg-[#0f172a] border border-purple-200 dark:border-purple-900/40 rounded-lg">
+                                        {((formData.assignedStages && formData.assignedStages.length > 0)
+                                            ? formData.assignedStages.flatMap(st => STAGE_CLASS_MAP[st] || [])
+                                            : (STAGE_CLASS_MAP[formData.assignedStage] || [])
+                                        ).map(cls => {
+                                            const isChecked = (formData.openingClasses || []).includes(cls);
+                                            return (
+                                                <label key={cls} className="flex items-center gap-2 p-2 bg-purple-50/40 dark:bg-purple-900/20 rounded-md cursor-pointer hover:bg-purple-100/50 text-xs font-bold text-slate-800 dark:text-slate-200">
+                                                    <input
+                                                        type="checkbox"
+                                                        className="accent-purple-600 rounded w-4 h-4 cursor-pointer"
+                                                        checked={isChecked}
+                                                        onChange={() => {
+                                                            setFormData(prev => ({
+                                                                ...prev,
+                                                                openingClasses: isChecked
+                                                                    ? (prev.openingClasses || []).filter(c => c !== cls)
+                                                                    : [...(prev.openingClasses || []), cls]
+                                                            }));
+                                                        }}
+                                                    />
+                                                    <span>{cls}</span>
+                                                </label>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+                    )}
 
                     {isClassServant && (
                         <div className="space-y-3 md:col-span-2">
@@ -918,6 +1013,59 @@ export default function AdminServantProfile() {
                             )}
                         </div>
                     )}
+
+                    {/* Phone Visitation Classes — للأمين العام فقط عند تعديل أمين مرحلة */}
+                    {isStageServant && isGeneralAdmin && (
+                        <div className="space-y-3 md:col-span-2">
+                            <div className="flex items-center gap-2 mb-1.5">
+                                <Phone size={16} className="text-purple-600 dark:text-purple-400 shrink-0" />
+                                <label className="text-slate-500 dark:text-slate-300 font-semibold text-sm">
+                                    فصول الافتقاد التليفوني
+                                </label>
+                            </div>
+                            <p className="text-xs text-slate-400 dark:text-slate-500 font-medium -mt-1 mb-2 pr-6">
+                                اختر الفصول التي سيشارك أمين المرحلة في افتقادها التليفوني ويُحسب له حصة منها تلقائياً. إذا لم يتم اختيار أي فصل، لن يُضاف لقائمة التوزيع.
+                            </p>
+                            {((formData.assignedStages || []).length > 0 || formData.assignedStage) ? (
+                                <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+                                    {((formData.assignedStages && formData.assignedStages.length > 0)
+                                        ? formData.assignedStages.flatMap(st => STAGE_CLASS_MAP[st] || [])
+                                        : (STAGE_CLASS_MAP[formData.assignedStage] || [])
+                                    ).map(cls => {
+                                        const isChecked = (formData.phoneVisitationClasses || []).some(c => normalizeArabic(c) === normalizeArabic(cls));
+                                        return (
+                                            <label
+                                                key={cls}
+                                                className={`flex items-center gap-3 p-3 rounded-xl cursor-pointer transition-colors font-bold text-sm border ${
+                                                    isChecked
+                                                        ? 'bg-purple-50 dark:bg-purple-950/30 border-purple-300 dark:border-purple-700 text-purple-800 dark:text-purple-200'
+                                                        : 'bg-slate-50 dark:bg-[#0f172a] border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/50'
+                                                }`}
+                                            >
+                                                <input
+                                                    type="checkbox"
+                                                    className="accent-purple-600 rounded w-5 h-5 cursor-pointer shrink-0"
+                                                    checked={isChecked}
+                                                    onChange={() => handlePhoneVisitationClassToggle(cls)}
+                                                />
+                                                <span>{cls}</span>
+                                            </label>
+                                        );
+                                    })}
+                                </div>
+                            ) : (
+                                <div className="p-4 bg-slate-50 dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-400 dark:text-slate-500 text-center">
+                                    برجاء اختيار المرحلة أولاً لعرض الفصول
+                                </div>
+                            )}
+                            {(formData.phoneVisitationClasses || []).length > 0 && (
+                                <p className="text-xs text-purple-600 dark:text-purple-400 font-bold mt-1 flex items-center gap-1.5">
+                                    <Phone size={12} />
+                                    مشارك في افتقاد: {formData.phoneVisitationClasses.join('، ')}
+                                </p>
+                            )}
+                        </div>
+                    )}
                     
                     {/* Servant Follow-up Dashboard */}
                     <div className="md:col-span-2 border-t border-slate-100 dark:border-slate-800 pt-8 mt-6">
@@ -968,7 +1116,7 @@ export default function AdminServantProfile() {
                                 <div className="flex items-center gap-2">
                                     <span className="text-lg">{servant?.allowSelfFollowUp !== false ? '🔓' : '🔒'}</span>
                                     <h4 className="font-black text-slate-900 dark:text-white text-base">
-                                        ميزة &quot;أنا رايح فين؟&quot; (التسجيل الذاتي للخادم):{' '}
+                                        ميزة "أنا رايح فين؟" (التسجيل الذاتي للخادم):{' '}
                                         <span className={servant?.allowSelfFollowUp !== false ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
                                             {servant?.allowSelfFollowUp !== false ? 'مفعّلة ✅' : 'متوقفة 🔒'}
                                         </span>
@@ -1028,7 +1176,7 @@ export default function AdminServantProfile() {
                                         onChange={e => setSelectedYear(Number(e.target.value))}
                                         className="p-2.5 bg-slate-50 dark:bg-[#0f172a] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-800 rounded-xl font-bold outline-none focus:ring-2 focus:ring-blue-500 transition-colors cursor-pointer text-sm"
                                     >
-                                        {Array.from({ length: 4 }, (_, i) => new Date().getFullYear() - 2 + i).map(year => (
+                                        {[2025, 2026, 2027].map(year => (
                                             <option key={year} value={year}>{year}</option>
                                         ))}
                                     </select>

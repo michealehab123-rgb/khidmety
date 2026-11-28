@@ -33,12 +33,6 @@ export default class ErrorBoundary extends React.Component {
         }
     }
 
-    componentDidUpdate(prevProps) {
-        if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
-            this.setState({ hasError: false, error: null, errorInfo: null });
-        }
-    }
-
     handleReload = () => {
         sessionStorage.removeItem('page-has-force-refreshed');
         sessionStorage.removeItem('auto_reloaded_for_chunk');
@@ -75,7 +69,7 @@ export default class ErrorBoundary extends React.Component {
                                 : 'نعتذر عن هذا الخطأ. يمكنك إعادة تحميل الصفحة أو الرجوع للشاشة السابقة.'}
                         </p>
 
-                        {import.meta.env.DEV && this.state.error && (
+                        {this.state.error && (
                             <details className="mb-6 text-right bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/50 rounded-2xl p-3 text-xs font-mono text-rose-700 dark:text-rose-300 overflow-x-auto">
                                 <summary className="cursor-pointer font-bold select-none font-sans mb-1 text-rose-800 dark:text-rose-200">
                                     🔍 تفاصيل الخطأ البرمجي (اضغط للعرض): {this.state.error.message || this.state.error.toString()}

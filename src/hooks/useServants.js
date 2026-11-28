@@ -5,7 +5,8 @@
  */
 
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { db, collection, getDocs } from '../firebase';
+import { collection, getDocs } from 'firebase/firestore';
+import { db } from '../firebase';
 import { normalizeArabic } from '../utils/dashboardHelpers';
 
 export const SERVANTS_QUERY_KEY = 'servants';

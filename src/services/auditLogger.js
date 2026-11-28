@@ -8,7 +8,7 @@
 
 import { collection, addDoc, serverTimestamp, db } from '../firebase';
 
-export const AUDIT_CATEGORIES = Object.freeze({
+export const AUDIT_CATEGORIES = {
     POINTS: 'points',         // تعديل أو منح النقاط والبونص
     ATTENDANCE: 'attendance', // الحضور المتأخر أو التعديل الجماعي
     STORE: 'store',           // إضافة، تعديل، أو حذف المنتجات والطلبات
@@ -16,7 +16,7 @@ export const AUDIT_CATEGORIES = Object.freeze({
     SERVANTS: 'servants',     // تعديل صلاحيات أو بيانات الخدام
     SETTINGS: 'settings',     // قفل الصفحات، تصفير السجلات، وضبط المصنع
     SECURITY: 'security'      // تسجيل الدخول الحساس وتغيير كلمات المرور
-});
+};
 
 /**
  * تسجيل عملية في سجل التدقيق

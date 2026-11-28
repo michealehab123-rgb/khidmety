@@ -1,16 +1,16 @@
-import { useState, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useServantActivityCheck } from '../../hooks/useServantActivityCheck';
 import { formatFridayDateArabic } from '../../utils/dateHelpers';
 import { db, doc, setDoc, updateDoc } from '../../firebase';
 import { logAuditEvent, AUDIT_CATEGORIES } from '../../services/auditLogger';
 import { triggerHapticSuccess } from '../../utils/feedback';
-import {
-  CheckCircle2,
-  XCircle,
-  Calendar,
-  Sparkles,
-  Loader2,
-  Send,
+import { 
+  CheckCircle2, 
+  XCircle, 
+  Calendar, 
+  Sparkles, 
+  Loader2, 
+  Send, 
   ShieldAlert,
   Church,
   BookOpen,
@@ -54,17 +54,18 @@ export default function ServantActivityGuardModal() {
 
   const formattedDate = formatFridayDateArabic(lastFridayDate);
 
-  // استخراج بيانات الخادم للتخزين
+  // الخادم مسجل: استخراج البيانات للتخزين
   const servantId = String(servant?.id || servant?.code || servant?.servantCode || '');
-  const servantName = typeof servant?.name === 'object'
-    ? servant?.name?.name
+  const servantName = typeof servant?.name === 'object' 
+    ? servant?.name?.name 
     : (servant?.name || servant?.displayName || 'خادم');
   const servantPhone = servant?.phone || servant?.phoneNumber || '';
-  const stage = servant?.assignedStage || servant?.stage || servant?.grade
-    || (Array.isArray(servant?.assignedStages) ? servant.assignedStages[0] : '') || '';
-  const className = servant?.assignedClass || servant?.myClass
-    || (Array.isArray(servant?.myClasses) ? servant.myClasses[0] : '') || servant?.className || '';
+  const stage = servant?.assignedStage || servant?.stage || servant?.grade || 
+    (Array.isArray(servant?.assignedStages) ? servant.assignedStages[0] : '') || '';
+  const className = servant?.assignedClass || servant?.myClass || 
+    (Array.isArray(servant?.myClasses) ? servant.myClasses[0] : '') || servant?.className || '';
 
+  // التحقق من صحة الإدخال لتمكين زر التسجيل
   const isAttendedValid = status === 'attended' && selectedActivities.length > 0;
   const isAbsentValid = status === 'absent';
   const canSubmit = (isAttendedValid || isAbsentValid) && !isSubmitting;
@@ -79,8 +80,8 @@ export default function ServantActivityGuardModal() {
 
   const handleToggleActivity = (label) => {
     setErrorMessage('');
-    setSelectedActivities((prev) =>
-      prev.includes(label)
+    setSelectedActivities((prev) => 
+      prev.includes(label) 
         ? prev.filter((item) => item !== label)
         : [...prev, label]
     );
@@ -103,7 +104,7 @@ export default function ServantActivityGuardModal() {
         stage: stage || '',
         className: className || '',
         fridayDate: lastFridayDate,
-        status,
+        status: status, // 'attended' | 'absent'
         activities: status === 'attended' ? selectedActivities : [],
         submittedAt: new Date().toISOString()
       };
@@ -167,14 +168,14 @@ export default function ServantActivityGuardModal() {
   };
 
   return (
-    <div
+    <div 
       className="fixed inset-0 z-[9999] bg-black/85 backdrop-blur-md flex items-center justify-center p-4 sm:p-6 overflow-y-auto pointer-events-auto select-none"
       dir="rtl"
       role="dialog"
       aria-modal="true"
       aria-labelledby="servant-activity-title"
     >
-      <div
+      <div 
         className="relative w-full max-w-xl bg-white dark:bg-[#1e293b] rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-700/80 p-6 sm:p-8 my-auto text-right animate-in fade-in zoom-in-95 duration-200"
         onClick={(e) => e.stopPropagation()}
       >
@@ -217,13 +218,14 @@ export default function ServantActivityGuardModal() {
           )}
         </div>
 
-        {/* الخياران الأساسيان (حضرت / محضرتش) */}
+        {/* ── الخياران الأساسيان (حضرت / محضرتش) ── */}
         <div className="mb-6">
           <label className="block text-slate-700 dark:text-slate-300 text-sm font-black mb-3">
             هل حضرت الخدمة يوم الجمعة الماضي؟ <span className="text-rose-500">*</span>
           </label>
 
           <div className="grid grid-cols-2 gap-3 sm:gap-4">
+            {/* خيار حضرت */}
             <button
               type="button"
               onClick={() => handleSelectStatus('attended')}
@@ -238,6 +240,7 @@ export default function ServantActivityGuardModal() {
               <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">تحديد الأنشطة التي قمت بها</span>
             </button>
 
+            {/* خيار محضرتش */}
             <button
               type="button"
               onClick={() => handleSelectStatus('absent')}
@@ -254,7 +257,7 @@ export default function ServantActivityGuardModal() {
           </div>
         </div>
 
-        {/* قائمة الأنشطة */}
+        {/* ── قائمة الأنشطة (تظهر فقط عند اختيار "حضرت") ── */}
         {status === 'attended' && (
           <div className="mb-6 p-4 sm:p-5 rounded-2xl bg-slate-50 dark:bg-[#0f172a]/70 border border-slate-200 dark:border-slate-800 animate-in fade-in slide-in-from-top-2 duration-200">
             <div className="flex items-center justify-between mb-3">
@@ -283,7 +286,7 @@ export default function ServantActivityGuardModal() {
                     <input
                       type="checkbox"
                       checked={isChecked}
-                      onChange={() => {}}
+                      onChange={() => {}} // Controlled by label click
                       className="w-5 h-5 rounded-md text-blue-600 focus:ring-blue-500 border-slate-300 dark:border-slate-600 cursor-pointer shrink-0"
                     />
 
@@ -321,7 +324,7 @@ export default function ServantActivityGuardModal() {
           </div>
         )}
 
-        {/* زر الإرسال */}
+        {/* ── زر الإرسال (تنفيذ وتسجيل) ── */}
         <div className="pt-2">
           <button
             type="button"

@@ -1,19 +1,11 @@
 @import "tailwindcss";
 
-@theme {
-  --color-primary-light: #3b82f6;
-  --color-primary: #2563eb;
-  --color-primary-dark: #1d4ed8;
-}
-
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* Native Mobile UX Touch & Selection Resets */
 html, body {
   -webkit-tap-highlight-color: transparent;
   -webkit-touch-callout: none;
-  overscroll-behavior-y: none;
-  overscroll-behavior-x: none;
   user-select: none;
   -webkit-user-select: none;
   padding-top: env(safe-area-inset-top, 0px);

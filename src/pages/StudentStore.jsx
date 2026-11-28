@@ -1,19 +1,10 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { collection, onSnapshot, query, orderBy, doc, where, runTransaction, serverTimestamp, db } from '../firebase';
-import { Star, ShoppingBag, Package, Clock, AlertCircle } from 'lucide-react';
+import { collection, onSnapshot, query, orderBy, doc, where, runTransaction, deleteDoc, db } from '../firebase';
+import { Star, ShoppingBag, EyeOff, Package, Clock, AlertCircle } from 'lucide-react';
+import { useCart } from '../context/CartContext';
 import { useAuth } from '../context/AuthContext';
 import { cleanupExpiredCarts } from '../utils/cartCleanup';
-import { normalizeArabic } from '../utils/dashboardHelpers';
-import { getStudentStage } from '../utils/storeConfig';
-
-const toOrderDate = (val) => {
-    if (!val) return null;
-    if (typeof val.toDate === 'function') return val.toDate();
-    if (typeof val.seconds === 'number') return new Date(val.seconds * 1000);
-    const d = new Date(val);
-    return Number.isNaN(d.getTime()) ? null : d;
-};
 
 function PurchasesTab({ studentId, isStoreOpen }) {
     const [orders, setOrders] = useState([]);
@@ -23,18 +14,16 @@ function PurchasesTab({ studentId, isStoreOpen }) {
     const [isCancelling, setIsCancelling] = useState(false);
 
     useEffect(() => {
-        if (!studentId) return undefined;
-
         const unsubProducts = onSnapshot(collection(db, 'products'), (snapshot) => {
             const pm = {};
-            snapshot.docs.forEach(docSnap => { pm[docSnap.id] = docSnap.data(); });
+            snapshot.docs.forEach(doc => { pm[doc.id] = doc.data(); });
             setProductsMap(pm);
         });
 
         const q = query(collection(db, 'orders'), where('studentId', '==', studentId));
         const unsubOrders = onSnapshot(q, (snapshot) => {
-            const list = snapshot.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() }));
-            list.sort((a, b) => (toOrderDate(b.createdAt)?.getTime() || 0) - (toOrderDate(a.createdAt)?.getTime() || 0));
+            const list = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            list.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
             setOrders(list);
             setLoading(false);
         });
@@ -71,29 +60,15 @@ function PurchasesTab({ studentId, isStoreOpen }) {
                 const productSnap = await transaction.get(productRef);
 
                 const currentPoints = studentSnap.data().points || 0;
-                const qtyCancelled = Number(itemToCancel.quantity) || 1;
-                const refundAmount = (Number(itemToCancel.price) || 0) * qtyCancelled;
+                const refundAmount = (itemToCancel.price || 0) * (itemToCancel.quantity || 1);
 
                 // Update student points
                 transaction.update(studentRef, { points: currentPoints + refundAmount });
 
                 // Restore product stock
                 if (productSnap.exists()) {
-                    const newStock = (productSnap.data().stock || 0) + qtyCancelled;
+                    const newStock = (productSnap.data().stock || 0) + (itemToCancel.quantity || 1);
                     transaction.update(productRef, { stock: newStock });
-                }
-
-                if (refundAmount > 0) {
-                    const historyRef = doc(collection(db, 'pointsHistory'));
-                    transaction.set(historyRef, {
-                        studentId,
-                        amount: refundAmount,
-                        points: refundAmount,
-                        reason: `استرداد صفات لإلغاء منتج من المعرض: ${itemToCancel.name || 'منتج'}`,
-                        type: 'store_refund',
-                        orderId,
-                        createdAt: serverTimestamp()
-                    });
                 }
 
                 // If this was the only item in the order, delete the order doc
@@ -147,15 +122,14 @@ function PurchasesTab({ studentId, isStoreOpen }) {
             </div>
 
             {filteredOrders.length === 0 ? (
-                <div className="py-20 text-center bg-white dark:bg-[#1e293b] rounded-3xl border border-slate-100 dark:border-slate-800 shadow-sm text-slate-400 dark:text-slate-500">
+                <div className="py-20 text-center bg-white dark:bg-[#1e293b] rounded-3xl border border-slate-100 dark:border-slate-800 shadow-sm text-slate-400 dark:text-slate-550">
                     <Package size={64} className="mx-auto mb-4 opacity-20" />
                     <p className="text-xl font-bold">لا توجد طلبات هنا حالياً</p>
                 </div>
             ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    {filteredOrders.flatMap(order => {
-                        const createdDate = toOrderDate(order.createdAt);
-                        return (order.items || []).map((item, idx) => (
+                    {filteredOrders.flatMap(order => 
+                        order.items.map((item, idx) => (
                             <div key={`${order.id}-${idx}`} className="bg-white dark:bg-[#1e293b] p-4 rounded-2xl border border-slate-100 dark:border-slate-800 shadow-sm flex items-center gap-4 group hover:shadow-md transition-all">
                                 <div className="w-20 h-20 rounded-xl overflow-hidden bg-slate-50 dark:bg-[#0f172a] flex-shrink-0 border border-slate-50 dark:border-slate-800">
                                     <img src={getItemImage(item)} alt={item.name} className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-500" />
@@ -163,16 +137,16 @@ function PurchasesTab({ studentId, isStoreOpen }) {
                                 <div className="flex-grow min-w-0">
                                     <h4 className="font-black text-slate-800 dark:text-white text-lg leading-tight truncate">{item.name}</h4>
                                     <p className="text-[10px] text-slate-400 dark:text-slate-500 font-bold mt-1 flex items-center gap-1">
-                                        <Clock size={12} /> {createdDate ? createdDate.toLocaleDateString('ar-EG', { day: 'numeric', month: 'short' }) : '—'}
-                                        {item.quantity > 1 && <span className="mr-2 text-blue-500 bg-blue-50 dark:bg-blue-950/35 px-1.5 py-0.5 rounded leading-none">× {item.quantity}</span>}
+                                        <Clock size={12} /> {new Date(order.createdAt).toLocaleDateString('ar-EG', { day: 'numeric', month: 'short' })}
+                                        {item.quantity > 1 && <span className="mr-2 text-blue-500 bg-blue-50 dark:bg-blue-955/35 px-1.5 py-0.5 rounded leading-none">× {item.quantity}</span>}
                                     </p>
                                     <div className="flex justify-between items-end mt-2">
-                                        <div className="text-amber-600 dark:text-amber-400 font-black text-sm">{item.price * item.quantity} <span className="text-[10px] opacity-70">صفة</span></div>
+                                        <div className="text-amber-600 dark:text-amber-450 font-black text-sm">{item.price * item.quantity} <span className="text-[10px] opacity-70">صفة</span></div>
                                         {subTab === 'pending' && (
                                             <button 
                                                 onClick={() => handleCancelOrder(order.id, idx)}
                                                 disabled={isCancelling || !isStoreOpen}
-                                                className={`text-[10px] font-black px-3 py-1.5 rounded-lg border transition-all ${isStoreOpen ? 'text-rose-500 dark:text-rose-400 border-rose-100 dark:border-rose-900/30 hover:bg-rose-50 dark:hover:bg-rose-950/20' : 'text-slate-300 dark:text-slate-600 border-slate-100 dark:border-slate-800 cursor-not-allowed'}`}
+                                                className={`text-[10px] font-black px-3 py-1.5 rounded-lg border transition-all ${isStoreOpen ? 'text-rose-500 dark:text-rose-400 border-rose-100 dark:border-rose-900/30 hover:bg-rose-50 dark:hover:bg-rose-955/20' : 'text-slate-300 dark:text-slate-650 border-slate-100 dark:border-slate-800 cursor-not-allowed'}`}
                                             >
                                                 {isStoreOpen ? 'إلغاء' : 'معرض الصفات مغلق'}
                                              </button>
@@ -180,13 +154,53 @@ function PurchasesTab({ studentId, isStoreOpen }) {
                                     </div>
                                 </div>
                             </div>
-                        ));
-                    })}
+                        ))
+                    )}
                 </div>
             )}
         </div>
     );
 }
+const normalizeArabic = (val) => {
+    if (val === null || val === undefined) return '';
+    const str = String(val);
+    return str
+        .replace(/[أإآا]/g, 'ا')
+        .replace(/[ىي]/g, 'ي')
+        .replace(/[ةه]/g, 'ه')
+        .replace(/\s+/g, ' ')
+        .trim();
+};
+
+const getSafeClassId = (className) => {
+    if (!className) return '';
+    return className.replace(/\//g, '-');
+};
+
+const getStudentStage = (studentData) => {
+    if (!studentData) return '';
+    let rawStage = studentData.stage || studentData.assignedStage || '';
+    if (rawStage) {
+        return rawStage;
+    }
+    const grade = studentData.schoolGrade || studentData.assignedClass || '';
+    const normalizedGrade = grade.trim();
+    if (
+        normalizedGrade.includes('ابتدائي') || 
+        normalizedGrade.includes('ابتدائى') || 
+        normalizedGrade.includes('حضانة') || 
+        normalizedGrade.includes('ملائكة')
+    ) {
+        return 'ابتدائي';
+    }
+    if (normalizedGrade.includes('اعدادي') || normalizedGrade.includes('اعدادى')) {
+        return 'اعدادي';
+    }
+    if (normalizedGrade.includes('ثانوي') || normalizedGrade.includes('ثانوى')) {
+        return 'ثانوي';
+    }
+    return '';
+};
 
 const isProductVisible = (product, studentData) => {
     if (!product || !studentData) return false;
@@ -227,23 +241,18 @@ const isProductVisible = (product, studentData) => {
 };
 
 export default function StudentStore() {
-    const {
-        studentId: authStudentId,
-        student: authStudent,
-        storeVisible,
-        storeEnabled,
-        storeSchedule: schedule,
-        loading: authLoading
-    } = useAuth();
-    const [student, setStudent] = useState(authStudent || null);
+    const { storeVisible, storeEnabled, storeSchedule: schedule, loading: authLoading } = useAuth();
+    const { cart } = useCart();
+    const [student, setStudent] = useState(null);
     const [products, setProducts] = useState([]);
     const [loading, setLoading] = useState(true);
-    const [points, setPoints] = useState(authStudent?.points || 0);
+    const [points, setPoints] = useState(0);
+    const [studentClass, setStudentClass] = useState('');
+    const [isStoreOpen, setIsStoreOpen] = useState(true);
+    const [timeLeft, setTimeLeft] = useState('');
+    const [storeStatusMsg, setStoreStatusMsg] = useState('');
     const [activeTab, setActiveTab] = useState('store');
-    const [nowMs, setNowMs] = useState(() => Date.now());
     const navigate = useNavigate();
-
-    const effectiveStudentId = authStudentId || localStorage.getItem('studentId');
 
     useEffect(() => {
         if (!authLoading && storeVisible === false) {
@@ -253,16 +262,15 @@ export default function StudentStore() {
 
     useEffect(() => {
         cleanupExpiredCarts();
-        if (authLoading) return undefined;
-        if (!effectiveStudentId) {
-            navigate('/login');
-            return undefined;
-        }
+        const studentId = localStorage.getItem('studentId');
+        if (!studentId) { navigate('/login'); return; }
 
-        const unsubStudent = onSnapshot(doc(db, 'students', effectiveStudentId), (docSnap) => {
+        const unsubStudent = onSnapshot(doc(db, 'students', studentId), (docSnap) => {
             if (docSnap.exists()) {
                 const data = docSnap.data();
                 setPoints(data.points || 0);
+                const sClass = data.assignedClass || data.schoolGrade || '';
+                setStudentClass(sClass);
                 setStudent(data);
             }
         });
@@ -275,55 +283,44 @@ export default function StudentStore() {
         });
 
         return () => { unsubStudent(); unsubProducts(); };
-    }, [authLoading, effectiveStudentId, navigate]);
-
-    useEffect(() => {
-        if (!schedule?.expiryDate) return undefined;
-        const timerId = setInterval(() => {
-            setNowMs(Date.now());
-        }, 1000);
-        return () => clearInterval(timerId);
-    }, [schedule?.expiryDate]);
-
-    const { isStoreOpen, timeLeft, storeStatusMsg } = useMemo(() => {
-        if (storeEnabled === false || schedule?.isOpen === false || schedule?.storeEnabled === false) {
-            return {
-                isStoreOpen: false,
-                timeLeft: '',
-                storeStatusMsg: 'معرض الصفات مغلق حالياً لفصلك الدراسي بقرار من الخادم المتابع'
-            };
-        }
-        if (!schedule?.expiryDate) {
-            return { isStoreOpen: true, timeLeft: '', storeStatusMsg: '' };
-        }
-        const expiryTime = new Date(schedule.expiryDate).getTime();
-        if (!Number.isNaN(expiryTime) && nowMs < expiryTime) {
-            const diff = expiryTime - nowMs;
-            const d = Math.floor(diff / (1000 * 60 * 60 * 24));
-            const h = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
-            const m = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
-            const s = Math.floor((diff % (1000 * 60)) / 1000);
-            let timeStr = '';
-            if (d > 0) timeStr += `${d}ي `;
-            timeStr += `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-            return { isStoreOpen: true, timeLeft: timeStr, storeStatusMsg: '' };
-        }
-        return {
-            isStoreOpen: false,
-            timeLeft: '',
-            storeStatusMsg: 'معرض الصفات مغلق لانتهاء وقت التشغيل المخصص لفصلك'
-        };
-    }, [schedule, storeEnabled, nowMs]);
-
-    const activeStudentData = student || authStudent;
-    const visibleProducts = useMemo(
-        () => products.filter(p => isProductVisible(p, activeStudentData)),
-        [products, activeStudentData]
-    );
+    }, [navigate]);
 
     if (storeVisible === false) {
         return null;
     }
+
+    useEffect(() => {
+        const updateStatus = () => {
+            if (!schedule) { setIsStoreOpen(true); setStoreStatusMsg(""); return; }
+            if (schedule.isOpen === false) { setIsStoreOpen(false); setStoreStatusMsg("معرض الصفات مغلق حالياً لفصلك الدراسي بقرار من الخادم المتابع"); return; }
+            if (!schedule.expiryDate) { setIsStoreOpen(true); setStoreStatusMsg(""); setTimeLeft(""); return; }
+
+            const now = new Date();
+            const expiryDate = new Date(schedule.expiryDate);
+
+            if (now < expiryDate) {
+                setIsStoreOpen(true);
+                const diff = expiryDate - now;
+                const d = Math.floor(diff / (1000 * 60 * 60 * 24));
+                const h = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
+                const m = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
+                const s = Math.floor((diff % (1000 * 60)) / 1000);
+                let timeStr = "";
+                if (d > 0) timeStr += `${d}ي `;
+                timeStr += `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+                setTimeLeft(timeStr);
+                setStoreStatusMsg("");
+            } else {
+                setIsStoreOpen(false);
+                setStoreStatusMsg("معرض الصفات مغلق لانتهاء وقت التشغيل المخصص لفصلك");
+            }
+        };
+        updateStatus();
+        const timerId = setInterval(updateStatus, 1000);
+        return () => clearInterval(timerId);
+    }, [schedule]);
+
+    const visibleProducts = products.filter(p => isProductVisible(p, student));
 
     return (
         <div className="max-w-6xl mx-auto px-4 py-8 mb-8" dir="rtl">
@@ -355,7 +352,7 @@ export default function StudentStore() {
                 !isStoreOpen ? (
                     <div className="max-w-6xl mx-auto px-4 py-16 text-center" dir="rtl">
                         <div className="bg-white dark:bg-[#1e293b] p-12 rounded-[3rem] border border-slate-200 dark:border-slate-800 shadow-xl max-w-2xl mx-auto space-y-6">
-                            <div className="w-24 h-24 bg-rose-50 dark:bg-rose-950/35 text-rose-500 rounded-full flex items-center justify-center mx-auto shadow-inner animate-pulse">
+                            <div className="w-24 h-24 bg-rose-50 dark:bg-rose-955/35 text-rose-500 rounded-full flex items-center justify-center mx-auto shadow-inner animate-pulse">
                                 <AlertCircle size={48} />
                             </div>
                             <h2 className="text-3xl font-black text-slate-800 dark:text-white">معرض الصفات مغلق حالياً لفصلك</h2>
@@ -379,7 +376,7 @@ export default function StudentStore() {
                     <div>
                         {schedule && schedule.expiryDate && (
                             <div className="mb-8">
-                                <div className="bg-amber-50 dark:bg-amber-950/15 border border-amber-100 dark:border-amber-900/30 p-4 rounded-xl flex justify-between items-center text-amber-800 dark:text-amber-200">
+                                <div className="bg-amber-50 dark:bg-amber-955/15 border border-amber-100 dark:border-amber-900/30 p-4 rounded-xl flex justify-between items-center text-amber-800 dark:text-amber-200">
                                     <div className="flex items-center gap-3">
                                         <Clock size={24} />
                                         <span className="font-bold">معرض الصفات متاح لفترة محدودة لفصلك</span>
@@ -389,7 +386,7 @@ export default function StudentStore() {
                             </div>
                         )}
 
-                        {loading || !activeStudentData ? (
+                        {loading || !student ? (
                             <div className="text-center py-20 font-bold text-slate-400">جاري التحميل...</div>
                         ) : (
                             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
@@ -420,7 +417,7 @@ export default function StudentStore() {
                                                 <h3 className="font-bold text-lg mb-1 h-14 line-clamp-2 text-slate-800 dark:text-white">{product.name}</h3>
                                                 <div className="mt-auto flex justify-between items-center pt-2 border-t border-slate-50 dark:border-slate-800">
                                                     <span className="text-slate-400 dark:text-slate-500 text-xs font-bold">باقي {product.stock}</span>
-                                                    <ShoppingBag size={18} className="text-blue-600 dark:text-blue-400" />
+                                                    <ShoppingBag size={18} className="text-blue-600 dark:text-blue-450" />
                                                 </div>
                                             </div>
                                         </div>
@@ -431,7 +428,7 @@ export default function StudentStore() {
                     </div>
                 )
             ) : (
-                <PurchasesTab studentId={effectiveStudentId} isStoreOpen={isStoreOpen} />
+                <PurchasesTab studentId={localStorage.getItem('studentId')} isStoreOpen={isStoreOpen} />
             )}
         </div>
     );

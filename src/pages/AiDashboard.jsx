@@ -1,11 +1,11 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
-import { db, collection, query, onSnapshot, deleteDoc, addDoc, limit, doc, updateDoc, setDoc } from '../firebase';
+import { useState, useEffect, useMemo } from 'react';
+import { db, collection, query, where, onSnapshot, deleteDoc, addDoc, limit, doc, updateDoc, setDoc, getDocs } from '../firebase';
 import { useAuth } from '../context/AuthContext';
 import AiAssistantTab from '../components/AiAssistantTab';
 import { DEFAULT_COPTIC_SOURCES } from '../services/aiAssistantService';
 import { 
-    Sparkles, Clock, Check, List, Trash2, MessageSquare, Info, AlertCircle, Plus, Send, X, Ban, Search, ShieldAlert, PhoneOff, Edit3, CheckCircle, History, FileText, CheckCircle2, Link as LinkIcon, Wrench, Building2, Laptop, RotateCcw,
-    Key, Users, Smartphone, Copy, ToggleLeft, ToggleRight, RefreshCw, BookOpen, Upload, ExternalLink, Globe
+    Sparkles, Clock, Check, List, Trash2, MessageSquare, Info, AlertCircle, Plus, Send, X, Ban, Search, ShieldAlert, PhoneOff, Edit3, CheckCircle, History, FileText, CheckCircle2, Link as LinkIcon, AlertTriangle, Wrench, Building2, Laptop, RotateCcw,
+    Key, Users, Smartphone, Copy, ShieldCheck, ToggleLeft, ToggleRight, Eye, RefreshCw, Lock, HelpCircle, Bot, BookOpen, Bookmark, Upload, ExternalLink, Globe
 } from 'lucide-react';
 
 const DEFAULT_PARENT_BOT_CONFIG = {
@@ -18,8 +18,7 @@ const DEFAULT_PARENT_BOT_CONFIG = {
 
 export default function AiDashboard() {
     const { servant, isGeneralAdmin } = useAuth();
-    const seededSafetyRef = useRef(false);
-    const seededCopticRef = useRef(false);
+    const isGeneralManager = isGeneralAdmin || servant?.role?.includes('عام') || servant?.role === 'admin';
 
     // Active Sub-Tab: 'assistant' | 'review' | 'kb' | 'history' | 'blocked' | 'parent_bot'
     const [subTab, setSubTab] = useState('assistant');
@@ -75,6 +74,7 @@ export default function AiDashboard() {
 
     // ── Parent Bot Hub States ───────────────────────────────────────────────
     const [botParentConfig, setBotParentConfig] = useState(DEFAULT_PARENT_BOT_CONFIG);
+    const [loadingBotConfig, setLoadingBotConfig] = useState(true);
     const [isSavingBotConfig, setIsSavingBotConfig] = useState(false);
     const [allStudents, setAllStudents] = useState([]);
     const [loadingStudents, setLoadingStudents] = useState(true);
@@ -92,26 +92,20 @@ export default function AiDashboard() {
         }, 4500);
     };
 
-    // 0. Sync Bot Parent Auth Config & Students (General Admin Only)
+    // 0. Sync Bot Parent Auth Config & Students
     useEffect(() => {
-        if (!isGeneralAdmin) {
-            setAllStudents([]);
-            setLoadingStudents(false);
-            return;
-        }
-
         const unsubConfig = onSnapshot(doc(db, 'settings', 'bot_parent_auth'), (snap) => {
             if (snap.exists()) {
                 setBotParentConfig(prev => ({ ...prev, ...snap.data() }));
             }
+            setLoadingBotConfig(false);
         }, (err) => {
             console.error("Error loading bot parent config:", err);
+            setLoadingBotConfig(false);
         });
 
         const unsubStudents = onSnapshot(collection(db, 'students'), (snap) => {
-            const list = snap.docs
-                .map(d => ({ id: d.id, ...d.data() }))
-                .filter(s => s.isDeleted !== true);
+            const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
             setAllStudents(list);
             setLoadingStudents(false);
         }, (err) => {
@@ -123,33 +117,27 @@ export default function AiDashboard() {
             unsubConfig();
             unsubStudents();
         };
-    }, [isGeneralAdmin]);
+    }, []);
 
-    // 1. Sync Knowledge Base & Coptic Sources (General Admin Only for management/logs)
+    // 1. Sync Knowledge Base
     useEffect(() => {
-        if (!isGeneralAdmin) {
-            setKbItems([]);
-            setLoadingKB(false);
-            return;
-        }
         setLoadingKB(true);
         const unsubKB = onSnapshot(collection(db, 'botKnowledgeBase'), async (snap) => {
             const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
             
-            // Auto-add safety & moderation item idempotently (once, General Admin only)
+            // Auto-add safety & moderation item if not already present in the list
             const hasSafetyItem = list.some(item => 
                 (item.question && (item.question.includes('غير اللائقة') || item.question.includes('الشتائم') || item.question.includes('الإساءة')))
             );
 
-            if (!hasSafetyItem && isGeneralAdmin && !seededSafetyRef.current) {
-                seededSafetyRef.current = true;
+            if (!hasSafetyItem) {
                 try {
-                    await setDoc(doc(db, 'botKnowledgeBase', 'default_safety_rule'), {
+                    await addDoc(collection(db, 'botKnowledgeBase'), {
                         question: "التعامل مع الرسائل غير اللائقة أو الشتائم والإساءة للخدمة والكنيسة",
                         answer: "سلام ونعمة يا فندم. نرجو الالتزام باللياقة والذوق العام في التعامل. هذه القناة مخصصة لخدمة مدارس الأحد وشؤون الكنيسة بكل احترام ومحبة. تم تسجيل الرسالة وتوجيهها للإدارة. ⛪",
                         addedBy: "النظام (قواعد اللياقة والوقاية)",
                         timestamp: new Date().toISOString()
-                    }, { merge: true });
+                    });
                 } catch (seedErr) {
                     console.error("Error auto-seeding safety item:", seedErr);
                 }
@@ -164,28 +152,23 @@ export default function AiDashboard() {
         });
 
         return () => unsubKB();
-    }, [isGeneralAdmin]);
+    }, []);
 
     // 1.1 Sync Coptic Knowledge Sources & Auto-Seed default references
     useEffect(() => {
-        if (!isGeneralAdmin) {
-            setCopticSources([]);
-            setLoadingCopticSources(false);
-            return;
-        }
         setLoadingCopticSources(true);
         const unsubCoptic = onSnapshot(collection(db, 'copticKnowledgeSources'), async (snap) => {
             const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
 
-            if (snap.empty && isGeneralAdmin && !seededCopticRef.current && DEFAULT_COPTIC_SOURCES?.length > 0) {
-                seededCopticRef.current = true;
+            // Auto-seed default verified Coptic references if empty
+            if (snap.empty && DEFAULT_COPTIC_SOURCES && DEFAULT_COPTIC_SOURCES.length > 0) {
                 try {
                     for (const defaultSrc of DEFAULT_COPTIC_SOURCES) {
                         await setDoc(doc(db, 'copticKnowledgeSources', defaultSrc.id), {
                             ...defaultSrc,
                             addedBy: 'النظام (المراجع الكنسية المعتمدة)',
                             timestamp: new Date().toISOString()
-                        }, { merge: true });
+                        });
                     }
                 } catch (seedErr) {
                     console.error("Error auto-seeding Coptic sources:", seedErr);
@@ -201,15 +184,10 @@ export default function AiDashboard() {
         });
 
         return () => unsubCoptic();
-    }, [isGeneralAdmin]);
+    }, []);
 
-    // 2. Sync All AI & Webhook Query Logs (General Admin Only)
+    // 2. Sync All AI & Webhook Query Logs
     useEffect(() => {
-        if (!isGeneralAdmin) {
-            setAiQueryLogs([]);
-            setAiQueryLogsLoading(false);
-            return;
-        }
         setAiQueryLogsLoading(true);
         const q = query(
             collection(db, 'webhookQueryLogs'),
@@ -227,15 +205,10 @@ export default function AiDashboard() {
         });
         
         return () => unsub();
-    }, [isGeneralAdmin]);
+    }, []);
 
-    // 3. Sync Blocked Numbers List (General Admin Only)
+    // 3. Sync Blocked Numbers List
     useEffect(() => {
-        if (!isGeneralAdmin) {
-            setBlockedNumbers([]);
-            setLoadingBlocked(false);
-            return;
-        }
         setLoadingBlocked(true);
         const unsub = onSnapshot(collection(db, 'blockedNumbers'), (snap) => {
             const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
@@ -247,7 +220,7 @@ export default function AiDashboard() {
             setLoadingBlocked(false);
         });
         return () => unsub();
-    }, [isGeneralAdmin]);
+    }, []);
 
     // Filter Active Logs (Decoupled: Reply Review vs Issues Resolution)
     const isServiceIssue = (log) => {
@@ -640,13 +613,9 @@ export default function AiDashboard() {
         }
     };
 
-    // ── Coptic Knowledge Sources Handlers (General Admin Only) ──
+    // ── Coptic Knowledge Sources Handlers ──
     const handleAddCopticSource = async (e) => {
         e.preventDefault();
-        if (!isGeneralAdmin) {
-            showToast("هذه الصلاحية متاحة للأمين العام فقط 🔒", "error");
-            return;
-        }
         if (!copticTitleInput.trim() || (!copticContentInput.trim() && !copticUrlInput.trim())) {
             showToast("يرجى إدخال عنوان المرجع ومحتواه أو رابطه! ⚠️", "error");
             return;
@@ -678,10 +647,6 @@ export default function AiDashboard() {
 
     const handleUpdateCopticSource = async (e) => {
         e.preventDefault();
-        if (!isGeneralAdmin) {
-            showToast("هذه الصلاحية متاحة للأمين العام فقط 🔒", "error");
-            return;
-        }
         if (!editingCopticSource || !editingCopticSource.title?.trim()) {
             showToast("يرجى إدخال عنوان المرجع! ⚠️", "error");
             return;
@@ -708,10 +673,6 @@ export default function AiDashboard() {
     };
 
     const handleDeleteCopticSource = async (id, title) => {
-        if (!isGeneralAdmin) {
-            showToast("هذه الصلاحية متاحة للأمين العام فقط 🔒", "error");
-            return;
-        }
         if (!window.confirm(`هل أنت متأكد من حذف المرجع "${title || ''}" من قاعدة مراجع البوت؟`)) return;
         try {
             await deleteDoc(doc(db, 'copticKnowledgeSources', id));
@@ -800,10 +761,6 @@ export default function AiDashboard() {
 
     const handleAddBlockedNumber = async (e) => {
         e.preventDefault();
-        if (!isGeneralAdmin) {
-            showToast("هذه الصلاحية متاحة للأمين العام فقط 🔒", "error");
-            return;
-        }
         const phoneClean = blockPhoneInput.trim().replace(/\D/g, '');
         if (!phoneClean || phoneClean.length < 8) {
             showToast("برجاء كتابة رقم هاتف صحيح للحظر! ⚠️", "error");
@@ -829,10 +786,6 @@ export default function AiDashboard() {
     };
 
     const handleUnblockNumber = async (docId, phone) => {
-        if (!isGeneralAdmin) {
-            showToast("هذه الصلاحية متاحة للأمين العام فقط 🔒", "error");
-            return;
-        }
         if (!window.confirm(`هل أنت متأكد من إلغاء حظر الرقم (${phone})؟`)) return;
         try {
             await deleteDoc(doc(db, 'blockedNumbers', docId));
@@ -865,17 +818,17 @@ export default function AiDashboard() {
 
     const getValidParentPhonesForStudent = (data) => {
         const explicitParentPhones = [];
-        const addExplicit = (raw) => {
-            if (raw && String(raw).trim()) {
-                const p = cleanParentPhone(raw);
-                if (p && !explicitParentPhones.includes(p)) explicitParentPhones.push(p);
-            }
-        };
-        addExplicit(data.parentPhone);
-        addExplicit(data.fatherPhone);
-        addExplicit(data.motherPhone);
+        if (data.parentPhone && String(data.parentPhone).trim()) {
+            const p = cleanParentPhone(data.parentPhone);
+            if (p) explicitParentPhones.push(p);
+        }
         if (Array.isArray(data.parentsContacts)) {
-            data.parentsContacts.forEach(c => addExplicit(c?.phone));
+            data.parentsContacts.forEach(c => {
+                if (c && c.phone && String(c.phone).trim()) {
+                    const p = cleanParentPhone(c.phone);
+                    if (p) explicitParentPhones.push(p);
+                }
+            });
         }
 
         if (explicitParentPhones.length > 0) {
@@ -883,25 +836,23 @@ export default function AiDashboard() {
         }
 
         const fallbackPhones = [];
-        const addFallback = (raw) => {
-            if (raw && String(raw).trim()) {
-                const p = cleanParentPhone(raw);
-                if (p && !fallbackPhones.includes(p)) fallbackPhones.push(p);
-            }
-        };
-        addFallback(data.phone);
+        if (data.phone && String(data.phone).trim()) {
+            const p = cleanParentPhone(data.phone);
+            if (p) fallbackPhones.push(p);
+        }
         if (Array.isArray(data.phones)) {
-            data.phones.forEach(addFallback);
+            data.phones.forEach(p => {
+                if (p && String(p).trim()) {
+                    const cp = cleanParentPhone(p);
+                    if (cp) fallbackPhones.push(cp);
+                }
+            });
         }
         return fallbackPhones;
     };
 
     const handleSaveBotParentConfig = async (e) => {
         if (e) e.preventDefault();
-        if (!isGeneralAdmin) {
-            showToast("هذه الصلاحية متاحة للأمين العام فقط 🔒", "error");
-            return;
-        }
         setIsSavingBotConfig(true);
         try {
             await setDoc(doc(db, 'settings', 'bot_parent_auth'), botParentConfig, { merge: true });
@@ -1006,13 +957,13 @@ export default function AiDashboard() {
             )}
 
             {/* Header Banner */}
-            <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-lg">
+            <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-lg">
                 <div className="flex items-center gap-3">
                     <div className="p-3.5 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 rounded-2xl">
                         <Sparkles className="animate-pulse" size={28} />
                     </div>
                     <div>
-                        <h1 className="text-2xl sm:text-3xl font-black text-slate-800 dark:text-slate-100 tracking-tight">
+                        <h1 className="text-2xl sm:text-3xl font-black text-slate-850 dark:text-slate-100 tracking-tight">
                             عقل الذكاء الاصطناعي وحلقة التعلم المستمر
                         </h1>
                         <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1 font-bold">
@@ -1024,26 +975,31 @@ export default function AiDashboard() {
 
             {/* Sub-Tabs Navigation Header */}
             <div className="flex border-b border-slate-200 dark:border-slate-800 gap-2 overflow-x-auto whitespace-nowrap scrollbar-none pb-1">
+                {/* 0. Assistant Tab (Accessible to ALL servants) */}
                 <button
                     onClick={() => setSubTab('assistant')}
                     className={`py-3 px-5 font-extrabold text-sm border-b-2 transition-all cursor-pointer bg-transparent border-none flex items-center gap-2 flex-shrink-0 ${
                         subTab === 'assistant'
                         ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400 font-black'
-                        : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
+                        : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-350'
                     }`}
                 >
-                    <Sparkles size={18} className="text-indigo-600 dark:text-indigo-400" />
-                    <span>✨ مساعد الخدمة الذكي (Copilot)</span>
+                    <Sparkles size={18} className="text-indigo-600 animate-pulse" />
+                    <span>مساعد الخدمة الذكي 🤖</span>
+                    <span className="bg-indigo-100 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300 text-[10px] px-2 py-0.5 rounded-full font-black border border-indigo-200 dark:border-indigo-800">
+                        شات فوري
+                    </span>
                 </button>
 
-                {isGeneralAdmin && (
+                {/* Admin-only Tabs for WhatsApp Bot & Knowledge Management */}
+                {isGeneralManager && (
                     <>
                         <button
                             onClick={() => setSubTab('review')}
                             className={`py-3 px-5 font-extrabold text-sm border-b-2 transition-all cursor-pointer bg-transparent border-none flex items-center gap-2 flex-shrink-0 ${
                                 subTab === 'review'
                                 ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400 font-black'
-                                : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
+                                : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-350'
                             }`}
                         >
                             <MessageSquare size={18} className="text-indigo-600" />
@@ -1060,7 +1016,7 @@ export default function AiDashboard() {
                             className={`py-3 px-5 font-extrabold text-sm border-b-2 transition-all cursor-pointer bg-transparent border-none flex items-center gap-2 flex-shrink-0 ${
                                 subTab === 'kb'
                                 ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400 font-black'
-                                : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
+                                : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-350'
                             }`}
                         >
                             <List size={18} className="text-indigo-600" />
@@ -1075,7 +1031,7 @@ export default function AiDashboard() {
                             className={`py-3 px-5 font-extrabold text-sm border-b-2 transition-all cursor-pointer bg-transparent border-none flex items-center gap-2 flex-shrink-0 ${
                                 subTab === 'history'
                                 ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400 font-black'
-                                : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
+                                : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-350'
                             }`}
                         >
                             <History size={18} className="text-emerald-600 dark:text-emerald-400" />
@@ -1092,7 +1048,7 @@ export default function AiDashboard() {
                             className={`py-3 px-5 font-extrabold text-sm border-b-2 transition-all cursor-pointer bg-transparent border-none flex items-center gap-2 flex-shrink-0 ${
                                 subTab === 'blocked'
                                 ? 'border-rose-600 text-rose-600 dark:text-rose-400 font-black'
-                                : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
+                                : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-350'
                             }`}
                         >
                             <Ban size={18} className={subTab === 'blocked' ? 'text-rose-600 dark:text-rose-400' : 'text-slate-400'} />
@@ -1109,7 +1065,7 @@ export default function AiDashboard() {
                             className={`py-3 px-5 font-extrabold text-sm border-b-2 transition-all cursor-pointer bg-transparent border-none flex items-center gap-2 flex-shrink-0 ${
                                 subTab === 'parent_bot'
                                 ? 'border-blue-600 text-blue-600 dark:text-blue-400 font-black'
-                                : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
+                                : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-350'
                             }`}
                         >
                             <Key size={18} className={subTab === 'parent_bot' ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400'} />
@@ -1119,19 +1075,19 @@ export default function AiDashboard() {
                 )}
             </div>
 
-            {/* Tab 0: Smart AI Servant Assistant (Copilot) — Available to ALL Servants */}
+            {/* Tab 0: Smart AI Assistant (Copilot) */}
             {subTab === 'assistant' && (
                 <div className="space-y-6 animate-in fade-in duration-300">
-                    <AiAssistantTab allStudents={allStudents} />
+                    <AiAssistantTab allStudents={allStudents} loadingStudents={loadingStudents} />
                 </div>
             )}
 
             {/* Tab 1: Active Answered, Unanswered, Service Issues, and Tech Issues AI Review */}
-            {isGeneralAdmin && subTab === 'review' && (
+            {isGeneralManager && subTab === 'review' && (
                 <div className="space-y-6 animate-in fade-in duration-300">
-                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md space-y-6">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-6">
                         <div>
-                            <h3 className="text-lg font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                            <h3 className="text-lg font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
                                 <MessageSquare className="text-indigo-600" size={22} /> مراجعة وتصحيح استفسارات الـ AI النشطة ({activeReviewLogsCount})
                             </h3>
                             <p className="text-xs text-slate-400 dark:text-slate-500 font-bold mt-1">
@@ -1276,7 +1232,7 @@ export default function AiDashboard() {
                                                             </button>
                                                             <button
                                                                 onClick={() => handleDeleteHistoryLog(log.id)}
-                                                                className="px-3.5 py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-600 dark:bg-rose-950/40 dark:hover:bg-rose-900/60 dark:text-rose-400 font-bold rounded-xl border border-rose-200 dark:border-rose-900/40 text-xs cursor-pointer transition-all flex items-center justify-center gap-1.5 active:scale-95"
+                                                                className="px-3.5 py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-600 dark:bg-rose-955/40 dark:hover:bg-rose-900/60 dark:text-rose-400 font-bold rounded-xl border border-rose-200 dark:border-rose-900/40 text-xs cursor-pointer transition-all flex items-center justify-center gap-1.5 active:scale-95"
                                                                 title="تجاهل أو حذف هذا السؤال"
                                                             >
                                                                 <Trash2 size={14} />
@@ -1294,7 +1250,7 @@ export default function AiDashboard() {
                                                         </button>
 
                                                         {showKbLinkDropdown[log.id] && (
-                                                            <div className="mt-2.5 p-3 bg-indigo-50/50 dark:bg-indigo-950/30 rounded-xl border border-indigo-200 dark:border-indigo-900/40 space-y-2 animate-in fade-in duration-200">
+                                                            <div className="mt-2.5 p-3 bg-indigo-50/50 dark:bg-indigo-950/30 rounded-xl border border-indigo-150 dark:border-indigo-900/40 space-y-2 animate-in fade-in duration-200">
                                                                 <label className="block text-[11px] font-black text-indigo-900 dark:text-indigo-200">اختر المعلومة المسجلة مسبقاً لربطها بهذا السؤال:</label>
                                                                 <select
                                                                     value={selectedKbForLog[log.id] || ''}
@@ -1388,7 +1344,7 @@ export default function AiDashboard() {
                                                             </button>
                                                             <button
                                                                 onClick={() => handleDeleteHistoryLog(log.id)}
-                                                                className="p-1.5 bg-slate-200 hover:bg-rose-100 text-slate-600 hover:text-rose-600 dark:bg-slate-800 dark:hover:bg-rose-950/40 dark:text-slate-300 dark:hover:text-rose-400 font-bold rounded-xl border-none cursor-pointer text-xs transition-all flex items-center gap-1 active:scale-95"
+                                                                className="p-1.5 bg-slate-200 hover:bg-rose-100 text-slate-600 hover:text-rose-600 dark:bg-slate-800 dark:hover:bg-rose-955/40 dark:text-slate-300 dark:hover:text-rose-400 font-bold rounded-xl border-none cursor-pointer text-xs transition-all flex items-center gap-1 active:scale-95"
                                                                 title="حذف أو تجاهل هذه الرسالة من المراجعة"
                                                             >
                                                                 <Trash2 size={14} />
@@ -1441,7 +1397,7 @@ export default function AiDashboard() {
                                 ) : (
                                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                         {serviceIssuesReviewLogs.map((log) => (
-                                            <div key={log.id} className="p-5 bg-amber-50/40 dark:bg-amber-950/20 rounded-2xl border border-amber-200 dark:border-amber-900/40 space-y-3.5 shadow-sm flex flex-col justify-between transition-all hover:border-amber-400">
+                                            <div key={log.id} className="p-5 bg-amber-50/40 dark:bg-amber-955/20 rounded-2xl border border-amber-200 dark:border-amber-900/40 space-y-3.5 shadow-sm flex flex-col justify-between transition-all hover:border-amber-400">
                                                 <div className="space-y-2.5">
                                                     <div className="flex justify-between items-start gap-2">
                                                         <div>
@@ -1479,7 +1435,7 @@ export default function AiDashboard() {
                                                         </button>
                                                         <button
                                                             onClick={() => handleDeleteHistoryLog(log.id)}
-                                                            className="p-1.5 bg-slate-200 hover:bg-rose-100 text-slate-600 hover:text-rose-600 dark:bg-slate-800 dark:hover:bg-rose-950/40 dark:text-slate-300 dark:hover:text-rose-400 font-bold rounded-xl border-none cursor-pointer text-xs transition-all flex items-center gap-1 active:scale-95"
+                                                            className="p-1.5 bg-slate-200 hover:bg-rose-100 text-slate-600 hover:text-rose-600 dark:bg-slate-800 dark:hover:bg-rose-955/40 dark:text-slate-300 dark:hover:text-rose-400 font-bold rounded-xl border-none cursor-pointer text-xs transition-all flex items-center gap-1 active:scale-95"
                                                             title="حذف هذه الشكوى"
                                                         >
                                                             <Trash2 size={14} />
@@ -1514,7 +1470,7 @@ export default function AiDashboard() {
                                 ) : (
                                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                         {techIssuesReviewLogs.map((log) => (
-                                            <div key={log.id} className="p-5 bg-rose-50/40 dark:bg-rose-950/20 rounded-2xl border border-rose-200 dark:border-rose-900/40 space-y-3.5 shadow-sm flex flex-col justify-between transition-all hover:border-rose-400">
+                                            <div key={log.id} className="p-5 bg-rose-50/40 dark:bg-rose-955/20 rounded-2xl border border-rose-200 dark:border-rose-900/40 space-y-3.5 shadow-sm flex flex-col justify-between transition-all hover:border-rose-400">
                                                 <div className="space-y-2.5">
                                                     <div className="flex justify-between items-start gap-2">
                                                         <div>
@@ -1552,7 +1508,7 @@ export default function AiDashboard() {
                                                         </button>
                                                         <button
                                                             onClick={() => handleDeleteHistoryLog(log.id)}
-                                                            className="p-1.5 bg-slate-200 hover:bg-rose-100 text-slate-600 hover:text-rose-600 dark:bg-slate-800 dark:hover:bg-rose-950/40 dark:text-slate-300 dark:hover:text-rose-400 font-bold rounded-xl border-none cursor-pointer text-xs transition-all flex items-center gap-1 active:scale-95"
+                                                            className="p-1.5 bg-slate-200 hover:bg-rose-100 text-slate-600 hover:text-rose-600 dark:bg-slate-800 dark:hover:bg-rose-955/40 dark:text-slate-300 dark:hover:text-rose-400 font-bold rounded-xl border-none cursor-pointer text-xs transition-all flex items-center gap-1 active:scale-95"
                                                             title="حذف هذا الخطأ التقني"
                                                         >
                                                             <Trash2 size={14} />
@@ -1569,10 +1525,10 @@ export default function AiDashboard() {
                 </div>
             )}
 
-            {/* Tab 2: Knowledge Base Items & Coptic Orthodox Sources */}
-            {isGeneralAdmin && subTab === 'kb' && (
+            {/* Tab 2: Knowledge Base Items & Coptic Sources */}
+            {isGeneralManager && subTab === 'kb' && (
                 <div className="space-y-4 animate-in fade-in duration-300">
-                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md">
                         
                         {/* Sub-navigation inside KB: Q&A vs Coptic Orthodox Sources */}
                         <div className="flex items-center gap-2 p-1.5 bg-slate-100 dark:bg-slate-900/80 rounded-2xl w-fit mb-6 border border-slate-200 dark:border-slate-800 flex-wrap">
@@ -1600,12 +1556,12 @@ export default function AiDashboard() {
                             </button>
                         </div>
 
-                        {/* ── Sub-Tab 1: Q&A Items ── */}
+                        {/* ── Sub-Tab 1: Q&A Items (Existing) ── */}
                         {copticKbTab === 'qa' && (
                             <div className="space-y-4">
                                 <div className="flex justify-between items-center mb-4 gap-3 flex-wrap">
                                     <div>
-                                        <h3 className="text-lg font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                                        <h3 className="text-lg font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
                                             <List className="text-indigo-600" size={22} /> قاعدة المعرفة الرسمية للبوت ({kbItems.length})
                                         </h3>
                                         <p className="text-xs text-slate-400 dark:text-slate-500 font-bold mt-1">
@@ -1623,7 +1579,7 @@ export default function AiDashboard() {
 
                                 {/* Direct Add KB Form */}
                                 {showAddKbModal && (
-                                    <form onSubmit={handleAddDirectKB} className="mb-6 p-5 bg-indigo-50/60 dark:bg-indigo-950/30 rounded-2xl border border-indigo-200 dark:border-indigo-900/40 space-y-4 animate-in fade-in duration-200">
+                                    <form onSubmit={handleAddDirectKB} className="mb-6 p-5 bg-indigo-50/60 dark:bg-indigo-950/30 rounded-2xl border border-indigo-150 dark:border-indigo-900/40 space-y-4 animate-in fade-in duration-200">
                                         <h4 className="text-sm font-black text-indigo-900 dark:text-indigo-300 flex items-center gap-2">
                                             <Sparkles size={16} /> إضافة سؤال وإجابة رسمية لقاعدة المعرفة
                                         </h4>
@@ -1651,7 +1607,7 @@ export default function AiDashboard() {
                                         </div>
                                         <button
                                             type="submit"
-                                            className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-black rounded-xl text-xs transition-all flex items-center justify-center gap-2 border-none cursor-pointer shadow-md shadow-indigo-600/10 active:scale-95"
+                                            className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-black rounded-xl text-xs transition-all flex items-center justify-center gap-2 border-none cursor-pointer shadow-md shadow-indigo-600/10 active:scale-98"
                                         >
                                             <Send size={14} />
                                             حفظ وتغذية عقل البوت 🧠✨
@@ -1697,7 +1653,7 @@ export default function AiDashboard() {
                                         <div className="flex gap-2">
                                             <button
                                                 type="submit"
-                                                className="px-6 py-2.5 bg-amber-600 hover:bg-amber-700 text-white font-black rounded-xl text-xs transition-all flex items-center justify-center gap-2 border-none cursor-pointer shadow-md shadow-amber-600/10 active:scale-95"
+                                                className="px-6 py-2.5 bg-amber-600 hover:bg-amber-700 text-white font-black rounded-xl text-xs transition-all flex items-center justify-center gap-2 border-none cursor-pointer shadow-md shadow-amber-600/10 active:scale-98"
                                             >
                                                 <Check size={15} />
                                                 حفظ التعديلات في عقل البوت 🧠✨
@@ -1720,9 +1676,9 @@ export default function AiDashboard() {
                                     </div>
                                 ) : kbItems.length === 0 ? (
                                     <div className="text-center py-16 text-slate-400 dark:text-slate-500 font-bold space-y-2">
-                                        <Info size={32} className="mx-auto text-slate-300" />
+                                        <Info size={32} className="mx-auto text-slate-350" />
                                         <p className="text-sm">قاعدة المعرفة فارغة حالياً</p>
-                                        <p className="text-xs">اضغط زر &quot;إضافة معلومة مباشرة&quot; بالخيار العلوي للبدء بتغذية عقل البوت.</p>
+                                        <p className="text-xs">اضغط زر "إضافة معلومة مباشرة" بالخيار العلوي للبدء بتغذية عقل البوت.</p>
                                     </div>
                                 ) : (
                                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -1738,7 +1694,7 @@ export default function AiDashboard() {
                                                     </button>
                                                     <button
                                                         onClick={() => handleDeleteKBItem(item.id)}
-                                                        className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg border-none cursor-pointer transition-all"
+                                                        className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-955/30 rounded-lg border-none cursor-pointer transition-all"
                                                         title="حذف من المعرفة"
                                                     >
                                                         <Trash2 size={15} />
@@ -1746,7 +1702,7 @@ export default function AiDashboard() {
                                                 </div>
                                                 
                                                 <div className="pl-14 space-y-2 break-all [overflow-wrap:anywhere]">
-                                                    <div className="text-xs font-black text-slate-800 dark:text-slate-100 leading-snug">
+                                                    <div className="text-xs font-black text-slate-850 dark:text-slate-100 leading-snug">
                                                         ❓ السؤال: <span className="font-semibold text-slate-700 dark:text-slate-300 break-all [overflow-wrap:anywhere]">{item.question}</span>
                                                     </div>
                                                     <div className="text-xs font-black text-indigo-600 dark:text-indigo-400 leading-snug">
@@ -1765,16 +1721,16 @@ export default function AiDashboard() {
                             </div>
                         )}
 
-                        {/* ── Sub-Tab 2: Coptic Orthodox Sources & Curriculum ── */}
+                        {/* ── Sub-Tab 2: Coptic Orthodox Sources & Curriculum (Problem 5) ── */}
                         {copticKbTab === 'sources' && (
                             <div className="space-y-5 animate-in fade-in duration-200">
                                 <div className="flex justify-between items-center gap-3 flex-wrap">
                                     <div>
-                                        <h3 className="text-lg font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                                        <h3 className="text-lg font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
                                             <BookOpen className="text-amber-600 dark:text-amber-400" size={22} /> المصادر والمراجع والمناهج الكنسية المعتمدة ({copticSources.length})
                                         </h3>
                                         <p className="text-xs text-slate-400 dark:text-slate-500 font-bold mt-1">
-                                            هنا يتم رفع وإدارة كتب الطقس والعقيدة ومناهج مدارس الأحد والروابط الرسمية التي يستشهد بها المساعد الذكي بدقة دون تخمين.
+                                            هنا يتم رفع وإدارة كتب الطقس والعقيدة ومناهج مدارس الأحد والروابط الرسمية التي يستشهد بها المساعد الذكي بدقة 100% دون هلوسة.
                                         </p>
                                     </div>
                                     <button
@@ -1793,13 +1749,14 @@ export default function AiDashboard() {
                                             <h4 className="text-sm font-black text-amber-900 dark:text-amber-300 flex items-center gap-2">
                                                 <Sparkles size={16} /> إضافة مرجع كنسي جديد لتغذية عقل البوت
                                             </h4>
+                                            {/* Type Toggle */}
                                             <div className="flex items-center gap-1.5 p-1 bg-white dark:bg-slate-900 rounded-xl border border-amber-200 dark:border-amber-800/60">
                                                 <button
                                                     type="button"
                                                     onClick={() => setCopticTypeInput('book_text')}
                                                     className={`px-2.5 py-1 text-xs font-bold rounded-lg transition-all border-none cursor-pointer ${
                                                         copticTypeInput === 'book_text'
-                                                            ? 'bg-amber-600 text-white shadow-sm'
+                                                            ? 'bg-amber-600 text-white shadow-xs'
                                                             : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 bg-transparent'
                                                     }`}
                                                 >
@@ -1810,7 +1767,7 @@ export default function AiDashboard() {
                                                     onClick={() => setCopticTypeInput('church_link')}
                                                     className={`px-2.5 py-1 text-xs font-bold rounded-lg transition-all border-none cursor-pointer ${
                                                         copticTypeInput === 'church_link'
-                                                            ? 'bg-amber-600 text-white shadow-sm'
+                                                            ? 'bg-amber-600 text-white shadow-xs'
                                                             : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 bg-transparent'
                                                     }`}
                                                 >
@@ -1871,7 +1828,7 @@ export default function AiDashboard() {
                                             <div className="flex items-end">
                                                 <label 
                                                     htmlFor="coptic-file-upload-input"
-                                                    className="w-full px-4 py-2.5 bg-white dark:bg-slate-900 hover:bg-amber-100/50 dark:hover:bg-slate-800 border border-dashed border-amber-300 dark:border-amber-700/60 rounded-xl text-xs font-black text-amber-800 dark:text-amber-300 flex items-center justify-center gap-2 cursor-pointer transition-all shadow-sm"
+                                                    className="w-full px-4 py-2.5 bg-white dark:bg-slate-900 hover:bg-amber-100/50 dark:hover:bg-slate-800 border border-dashed border-amber-300 dark:border-amber-700/60 rounded-xl text-xs font-black text-amber-800 dark:text-amber-300 flex items-center justify-center gap-2 cursor-pointer transition-all shadow-xs"
                                                 >
                                                     <Upload size={15} />
                                                     <span>{isFileLoading ? 'جاري قراءة الملف...' : '📂 رفع ملف نصي معتمد (.txt) لملء المحتوى'}</span>
@@ -1900,7 +1857,7 @@ export default function AiDashboard() {
                                         <div className="flex justify-end gap-2">
                                             <button
                                                 type="submit"
-                                                className="px-6 py-2.5 bg-amber-600 hover:bg-amber-700 text-white font-black rounded-xl text-xs transition-all flex items-center justify-center gap-2 border-none cursor-pointer shadow-md shadow-amber-600/10 active:scale-95"
+                                                className="px-6 py-2.5 bg-amber-600 hover:bg-amber-700 text-white font-black rounded-xl text-xs transition-all flex items-center justify-center gap-2 border-none cursor-pointer shadow-md shadow-amber-600/10 active:scale-98"
                                             >
                                                 <Send size={14} />
                                                 حفظ المرجع الكنسي وتغذية البوت 📚✨
@@ -1984,7 +1941,7 @@ export default function AiDashboard() {
                                         <div className="flex justify-end gap-2">
                                             <button
                                                 type="submit"
-                                                className="px-6 py-2.5 bg-amber-600 hover:bg-amber-700 text-white font-black rounded-xl text-xs transition-all flex items-center justify-center gap-2 border-none cursor-pointer shadow-md shadow-amber-600/10 active:scale-95"
+                                                className="px-6 py-2.5 bg-amber-600 hover:bg-amber-700 text-white font-black rounded-xl text-xs transition-all flex items-center justify-center gap-2 border-none cursor-pointer shadow-md shadow-amber-600/10 active:scale-98"
                                             >
                                                 <Check size={14} />
                                                 تحديث المرجع 💾✨
@@ -2002,6 +1959,7 @@ export default function AiDashboard() {
 
                                 {/* Filter Chips & Search Bar */}
                                 <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
+                                    {/* Category Chips */}
                                     <div className="flex items-center gap-1.5 overflow-x-auto pb-1 w-full sm:w-auto scrollbar-none">
                                         {[
                                             { id: 'all', label: 'الكل' },
@@ -2016,7 +1974,7 @@ export default function AiDashboard() {
                                                 onClick={() => setCopticCategoryFilter(cat.id)}
                                                 className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all whitespace-nowrap border-none cursor-pointer ${
                                                     copticCategoryFilter === cat.id
-                                                        ? 'bg-amber-600 text-white shadow-sm'
+                                                        ? 'bg-amber-600 text-white shadow-xs'
                                                         : 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-900/60 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300'
                                                 }`}
                                             >
@@ -2025,6 +1983,7 @@ export default function AiDashboard() {
                                         ))}
                                     </div>
 
+                                    {/* Search Input */}
                                     <div className="relative w-full sm:w-64">
                                         <Search size={14} className="absolute right-3 top-3 text-slate-400" />
                                         <input
@@ -2057,6 +2016,7 @@ export default function AiDashboard() {
                                                 className="p-5 bg-gradient-to-br from-slate-50 to-amber-50/20 dark:from-slate-900/60 dark:to-slate-900/40 rounded-2xl border border-slate-200/80 dark:border-slate-800 space-y-3.5 relative group shadow-sm flex flex-col justify-between transition-all hover:border-amber-300 dark:hover:border-amber-800/80"
                                             >
                                                 <div>
+                                                    {/* Card Header & Badges */}
                                                     <div className="flex items-start justify-between gap-2 mb-2">
                                                         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-amber-100/80 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[10px] font-black rounded-lg">
                                                             {src.type === 'church_link' ? <Globe size={12} /> : <BookOpen size={12} />}
@@ -2072,7 +2032,7 @@ export default function AiDashboard() {
                                                             </button>
                                                             <button
                                                                 onClick={() => handleDeleteCopticSource(src.id, src.title)}
-                                                                className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg border-none cursor-pointer transition-all"
+                                                                className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-955/40 rounded-lg border-none cursor-pointer transition-all"
                                                                 title="حذف المرجع"
                                                             >
                                                                 <Trash2 size={15} />
@@ -2080,6 +2040,7 @@ export default function AiDashboard() {
                                                         </div>
                                                     </div>
 
+                                                    {/* Title & Author */}
                                                     <h4 className="text-sm font-black text-slate-900 dark:text-slate-100 leading-snug">
                                                         {src.title}
                                                     </h4>
@@ -2087,13 +2048,15 @@ export default function AiDashboard() {
                                                         ✍️ {src.author || 'الكنيسة القبطية الأرثوذكسية'}
                                                     </p>
 
+                                                    {/* Content preview */}
                                                     {src.content && (
-                                                        <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-4 mt-2.5 leading-relaxed bg-white/70 dark:bg-slate-950/40 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800/60 whitespace-pre-line">
+                                                        <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-4 mt-2.5 leading-relaxed bg-white/70 dark:bg-slate-950/40 p-2.5 rounded-xl border border-slate-150 dark:border-slate-800/60 whitespace-pre-line">
                                                             {src.content}
                                                         </p>
                                                     )}
                                                 </div>
 
+                                                {/* Footer & Link */}
                                                 <div className="pt-2 border-t border-dashed border-slate-200 dark:border-slate-800 space-y-2">
                                                     {src.url && (
                                                         <a
@@ -2123,12 +2086,12 @@ export default function AiDashboard() {
             )}
 
             {/* Tab 3: History & Audit Log */}
-            {isGeneralAdmin && subTab === 'history' && (
+            {isGeneralManager && subTab === 'history' && (
                 <div className="space-y-6 animate-in fade-in duration-300">
-                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md space-y-6">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-6">
                         <div className="flex justify-between items-center flex-wrap gap-3">
                             <div>
-                                <h3 className="text-lg font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                                <h3 className="text-lg font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
                                     <History className="text-emerald-600 dark:text-emerald-400" size={22} /> سجل الاستفسارات المعتمدة والأرشيف ({currentHistoryList.length})
                                 </h3>
                                 <p className="text-xs text-slate-400 dark:text-slate-500 font-bold mt-1">
@@ -2217,7 +2180,7 @@ export default function AiDashboard() {
                             </div>
                         ) : currentHistoryList.length === 0 ? (
                             <div className="text-center py-16 text-slate-400 dark:text-slate-500 font-bold space-y-2">
-                                <Info size={32} className="mx-auto text-slate-300" />
+                                <Info size={32} className="mx-auto text-slate-350" />
                                 <p className="text-sm">لا توجد رسائل سابقة معتمدة مطابقة في هذا القسم.</p>
                                 <p className="text-xs text-slate-400">عند حسم أو اعتماد الرسائل، ستنتقل تلقائياً لحفظها هنا.</p>
                             </div>
@@ -2312,11 +2275,11 @@ export default function AiDashboard() {
             )}
 
             {/* Tab 4: Blocked Numbers Management */}
-            {subTab === 'blocked' && isGeneralAdmin && (
+            {isGeneralManager && subTab === 'blocked' && (
                 <div className="space-y-6 animate-in fade-in duration-300">
-                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md space-y-6">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-6">
                         <div>
-                            <h3 className="text-lg font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                            <h3 className="text-lg font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
                                 <Ban className="text-rose-600 dark:text-rose-400" size={22} /> إدارة حظر الأرقام (القائمة السوداء)
                             </h3>
                             <p className="text-xs text-slate-400 dark:text-slate-500 font-bold mt-1">
@@ -2325,7 +2288,7 @@ export default function AiDashboard() {
                         </div>
 
                         {/* Add Blocked Number Form */}
-                        <form onSubmit={handleAddBlockedNumber} className="p-5 bg-rose-50/40 dark:bg-rose-950/20 rounded-2xl border border-rose-200 dark:border-rose-900/30 space-y-4">
+                        <form onSubmit={handleAddBlockedNumber} className="p-5 bg-rose-50/40 dark:bg-rose-955/20 rounded-2xl border border-rose-150 dark:border-rose-900/30 space-y-4">
                             <h4 className="text-sm font-black text-rose-800 dark:text-rose-300 flex items-center gap-2">
                                 <PhoneOff size={16} /> حظر رقم هاتف جديد
                             </h4>
@@ -2363,8 +2326,8 @@ export default function AiDashboard() {
                         {/* Search & List of Blocked Numbers */}
                         <div className="space-y-4 pt-2">
                             <div className="flex justify-between items-center flex-wrap gap-3">
-                                <h4 className="text-base font-black text-slate-800 dark:text-slate-200 flex items-center gap-2">
-                                    <ShieldAlert size={18} className="text-rose-500" /> الأرقام المحظورة حالياً ({filteredBlockedNumbers.length})
+                                <h4 className="text-base font-black text-slate-850 dark:text-slate-200 flex items-center gap-2">
+                                    <ShieldAlert size={18} className="text-rose-50" /> الأرقام المحظورة حالياً ({filteredBlockedNumbers.length})
                                 </h4>
 
                                 <div className="relative min-w-[240px]">
@@ -2427,18 +2390,18 @@ export default function AiDashboard() {
             )}
 
             {/* Tab 5: Parent Portal Bot & Auto-Reply Hub */}
-            {subTab === 'parent_bot' && isGeneralAdmin && (
+            {isGeneralManager && subTab === 'parent_bot' && (
                 <div className="space-y-6 animate-in fade-in duration-300">
                     
                     {/* Top Overview & Instructions */}
-                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md space-y-4">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-4">
                         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
                             <div className="flex items-center gap-3">
                                 <div className="p-3 bg-blue-100 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 rounded-2xl">
                                     <Key size={26} />
                                 </div>
                                 <div>
-                                    <h3 className="text-xl font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                                    <h3 className="text-xl font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
                                         نظام استعادة وتفعيل كلمات سر أولياء الأمور عبر البوت 🤖
                                     </h3>
                                     <p className="text-xs text-slate-500 dark:text-slate-400 font-bold mt-0.5">
@@ -2457,9 +2420,9 @@ export default function AiDashboard() {
                     </div>
 
                     {/* Section 1: Bot Settings & Verification Controls */}
-                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md space-y-6">
-                        <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-4">
-                            <h4 className="text-base font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-6">
+                        <div className="flex items-center justify-between border-b border-slate-150 dark:border-slate-800 pb-4">
+                            <h4 className="text-base font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
                                 <Smartphone className="text-blue-600 dark:text-blue-400" size={20} />
                                 <span>إعدادات رقم هاتف البوت والتحقق الأمني</span>
                             </h4>
@@ -2554,10 +2517,10 @@ export default function AiDashboard() {
                     </div>
 
                     {/* Section 2: System Message Templates Customization */}
-                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md space-y-6">
-                        <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-4 flex-wrap gap-3">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-6">
+                        <div className="flex items-center justify-between border-b border-slate-150 dark:border-slate-800 pb-4 flex-wrap gap-3">
                             <div>
-                                <h4 className="text-base font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                                <h4 className="text-base font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
                                     <FileText className="text-indigo-600 dark:text-indigo-400" size={20} />
                                     <span>تخصيص قوالب رسائل البوت النظامية</span>
                                 </h4>
@@ -2618,7 +2581,7 @@ export default function AiDashboard() {
                     </div>
 
                     {/* Section 3: Live Bot Tester & Simulator */}
-                    <div className="bg-gradient-to-tr from-blue-50/60 to-indigo-50/60 dark:from-blue-950/20 dark:to-indigo-950/20 p-6 sm:p-8 rounded-3xl border border-blue-200/80 dark:border-blue-900/40 shadow-md space-y-6">
+                    <div className="bg-gradient-to-tr from-blue-50/60 to-indigo-50/60 dark:from-blue-955/20 dark:to-indigo-955/20 p-6 sm:p-8 rounded-3xl border border-blue-200/80 dark:border-blue-900/40 shadow-md space-y-6">
                         <div className="flex items-center justify-between border-b border-blue-200/60 dark:border-blue-800/40 pb-4">
                             <div>
                                 <h4 className="text-base font-black text-blue-950 dark:text-blue-100 flex items-center gap-2">
@@ -2653,7 +2616,7 @@ export default function AiDashboard() {
                         {testResult && (
                             <div className="animate-in fade-in duration-200 space-y-4">
                                 {testResult.error ? (
-                                    <div className="p-4 bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/40 rounded-2xl text-xs font-bold text-rose-700 dark:text-rose-300 flex items-center gap-2">
+                                    <div className="p-4 bg-rose-50 dark:bg-rose-955/30 border border-rose-200 dark:border-rose-900/40 rounded-2xl text-xs font-bold text-rose-700 dark:text-rose-300 flex items-center gap-2">
                                         <AlertCircle size={18} className="shrink-0" />
                                         <span>{testResult.error}</span>
                                     </div>
@@ -2676,7 +2639,7 @@ export default function AiDashboard() {
 
                                         {/* Linked Children List */}
                                         <div className="flex items-center gap-2 flex-wrap">
-                                            <span className="text-xs font-black text-slate-600 dark:text-slate-300">الأبناء المرتبطين:</span>
+                                            <span className="text-xs font-black text-slate-650 dark:text-slate-350">الأبناء المرتبطين:</span>
                                             {testResult.students.map(s => (
                                                 <span key={s.id} className="px-2.5 py-1 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 rounded-lg text-xs font-bold">
                                                     👤 {s.name} ({s.schoolGrade || s.assignedClass || 'فصل الخدمة'})
@@ -2685,7 +2648,7 @@ export default function AiDashboard() {
                                         </div>
 
                                         {/* Exact Message Preview Box */}
-                                        <div className="p-4 bg-slate-50 dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-medium whitespace-pre-wrap text-slate-800 dark:text-slate-100 leading-relaxed font-mono">
+                                        <div className="p-4 bg-slate-50 dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-medium whitespace-pre-wrap text-slate-850 dark:text-slate-100 leading-relaxed font-mono">
                                             {testResult.message}
                                         </div>
 
@@ -2731,7 +2694,7 @@ export default function AiDashboard() {
                                         <p className="text-xs text-slate-600 dark:text-slate-300 font-medium">
                                             النظام طبق قاعدة الأمان ولن يقوم بتسليم كلمة السر لهذا الرقم. هذه هي الرسالة النظامية التي سيتم الرد بها تلقائياً:
                                         </p>
-                                        <div className="p-4 bg-rose-50/40 dark:bg-rose-950/20 rounded-xl border border-rose-200/80 dark:border-rose-900/30 text-xs font-medium whitespace-pre-wrap text-rose-900 dark:text-rose-200 leading-relaxed font-mono">
+                                        <div className="p-4 bg-rose-50/40 dark:bg-rose-955/20 rounded-xl border border-rose-200/80 dark:border-rose-900/30 text-xs font-medium whitespace-pre-wrap text-rose-900 dark:text-rose-200 leading-relaxed font-mono">
                                             {testResult.message}
                                         </div>
                                     </div>
@@ -2741,10 +2704,10 @@ export default function AiDashboard() {
                     </div>
 
                     {/* Section 4: Quick Lookup & Direct WhatsApp Sender Tool */}
-                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md space-y-6">
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-6">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-150 dark:border-slate-800 pb-4">
                             <div>
-                                <h4 className="text-base font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                                <h4 className="text-base font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
                                     <Users className="text-blue-600 dark:text-blue-400" size={20} />
                                     <span>استعلام وإرسال كلمات السر السريع للمخدومين وأولياء الأمور</span>
                                 </h4>

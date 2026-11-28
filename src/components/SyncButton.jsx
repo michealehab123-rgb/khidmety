@@ -5,22 +5,10 @@ import { RefreshCw, Cloud, CloudOff, Check, AlertCircle } from 'lucide-react';
 import { subscribeOfflineQueue, processOfflineQueue } from '../services/offlineQueue';
 
 export default function SyncButton() {
-    const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
+    const [isOnline, setIsOnline] = useState(navigator.onLine);
     const [syncStatus, setSyncStatus] = useState('idle'); // 'idle' | 'syncing' | 'success' | 'error'
     const [queueState, setQueueState] = useState({ isProcessing: false, count: 0 });
     const prevProcessingRef = useRef(false);
-    const statusTimerRef = useRef(null);
-    const raceTimeoutRef = useRef(null);
-
-    const scheduleStatusReset = (delayMs) => {
-        if (statusTimerRef.current) {
-            clearTimeout(statusTimerRef.current);
-        }
-        statusTimerRef.current = setTimeout(() => {
-            setSyncStatus('idle');
-            statusTimerRef.current = null;
-        }, delayMs);
-    };
 
     useEffect(() => {
         const handleOnline = () => setIsOnline(true);
@@ -35,7 +23,7 @@ export default function SyncButton() {
             // If it was processing and now finished with 0 remaining items, show success
             if (prevProcessingRef.current && !state.isProcessing && state.count === 0) {
                 setSyncStatus('success');
-                scheduleStatusReset(5000);
+                setTimeout(() => setSyncStatus('idle'), 5000);
             }
             prevProcessingRef.current = state.isProcessing;
         });
@@ -44,8 +32,6 @@ export default function SyncButton() {
             window.removeEventListener('online', handleOnline);
             window.removeEventListener('offline', handleOffline);
             if (unsub) unsub();
-            if (statusTimerRef.current) clearTimeout(statusTimerRef.current);
-            if (raceTimeoutRef.current) clearTimeout(raceTimeoutRef.current);
         };
     }, []);
 
@@ -53,16 +39,12 @@ export default function SyncButton() {
 
     const handleSync = async () => {
         if (!isOnline || isSyncing) return;
-        if (statusTimerRef.current) {
-            clearTimeout(statusTimerRef.current);
-            statusTimerRef.current = null;
-        }
         setSyncStatus('syncing');
 
         try {
-            const timeoutPromise = new Promise((_, reject) => {
-                raceTimeoutRef.current = setTimeout(() => reject(new Error('timeout')), 25000);
-            });
+            const timeoutPromise = new Promise((_, reject) =>
+                setTimeout(() => reject(new Error('timeout')), 25000)
+            );
 
             await Promise.race([
                 Promise.all([
@@ -73,16 +55,11 @@ export default function SyncButton() {
             ]);
 
             setSyncStatus('success');
-            scheduleStatusReset(5000);
+            setTimeout(() => setSyncStatus('idle'), 5000);
         } catch (error) {
             console.error('Sync failed:', error);
             setSyncStatus('error');
-            scheduleStatusReset(4000);
-        } finally {
-            if (raceTimeoutRef.current) {
-                clearTimeout(raceTimeoutRef.current);
-                raceTimeoutRef.current = null;
-            }
+            setTimeout(() => setSyncStatus('idle'), 4000);
         }
     };
 

@@ -9,10 +9,12 @@ export default function OfflineBanner() {
 
   useEffect(() => {
     const handleOnline = () => {
+      // إلغاء أي timer للإخفاء
       if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
       setIsOnline(true);
       setShowBanner(true);
       setShowBackOnlineNotice(true);
+      // إخفاء رسالة "تم استعادة الاتصال" بعد 3.5 ثانية
       hideTimerRef.current = setTimeout(() => {
         setShowBanner(false);
         setShowBackOnlineNotice(false);
@@ -20,10 +22,12 @@ export default function OfflineBanner() {
     };
 
     const handleOffline = () => {
+      // إلغاء أي timer سابق
       if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
       setIsOnline(false);
       setShowBackOnlineNotice(false);
       setShowBanner(true);
+      // إخفاء رسالة "أوفلاين" تلقائياً بعد 5 ثواني
       hideTimerRef.current = setTimeout(() => {
         setShowBanner(false);
       }, 5000);
@@ -43,36 +47,28 @@ export default function OfflineBanner() {
 
   return (
     <div 
-      className={`fixed bottom-4 left-4 right-4 sm:left-auto sm:right-6 sm:w-96 z-50 rounded-2xl p-3.5 shadow-2xl border backdrop-blur-md transition-all duration-300 flex items-center gap-3 animate-in slide-in-from-bottom-5 ${
-        isOnline
-          ? 'bg-emerald-600/95 border-emerald-400 text-white'
-          : 'bg-amber-950/95 border-amber-500/80 text-amber-100'
-      }`}
       dir="rtl"
+      className={`fixed top-2 left-3 right-3 z-[9999] mx-auto max-w-md p-3 rounded-2xl shadow-xl backdrop-blur-md transition-all duration-300 transform flex items-center justify-between gap-3 text-xs font-bold ${
+        isOnline 
+          ? 'bg-emerald-600/95 text-white border border-emerald-400/40' 
+          : 'bg-amber-600/95 dark:bg-amber-700/95 text-white border border-amber-400/40'
+      }`}
     >
-      {isOnline && showBackOnlineNotice ? (
-        <>
-          <div className="bg-white/20 p-2 rounded-xl shrink-0">
-            <CheckCircle2 size={20} className="text-white animate-pulse" />
-          </div>
-          <div className="flex-1 text-xs font-bold leading-relaxed">
-            تم استعادة الاتصال بالإنترنت 🌐✅
-            <br />
-            <span className="font-normal opacity-90 text-[11px]">جاري مزامنة أي عمليات محفوظة محلياً...</span>
-          </div>
-        </>
-      ) : (
-        <>
-          <div className="bg-amber-500/20 p-2 rounded-xl shrink-0 text-amber-400">
-            <WifiOff size={20} className="animate-pulse" />
-          </div>
-          <div className="flex-1 text-xs font-bold leading-relaxed">
-            أنت تعمل الآن في وضع الأوفلاين 📡
-            <br />
-            <span className="font-normal opacity-85 text-[11px]">البيانات متاحة وتُحفظ أي تعديلات للمزامنة فور عودة الإنترنت.</span>
-          </div>
-        </>
-      )}
+      <div className="flex items-center gap-2.5">
+        <div className="p-1.5 rounded-xl bg-white/20 shrink-0">
+          {isOnline ? <CheckCircle2 size={16} /> : <WifiOff size={16} className="animate-pulse" />}
+        </div>
+        <div className="space-y-0.5 leading-tight">
+          <p className="font-black text-sm">
+            {isOnline ? 'تم استعادة الاتصال بالإنترنت! ⚡' : 'وضع العمل بدون إنترنت (أوفلاين) 📶'}
+          </p>
+          <p className="text-[11px] text-white/90">
+            {isOnline 
+              ? 'تتم مزامنة البيانات تلقائياً مع السيرفر الآن.' 
+              : 'جميع وظائف التطبيق تعمل محلياً ويتم الحفظ على الهاتف.'}
+          </p>
+        </div>
+      </div>
     </div>
   );
 }

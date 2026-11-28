@@ -1,9 +1,8 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { doc, onSnapshot, updateDoc, db, deleteField, collection, query, where, setDoc } from '../firebase';
-import { getStudentStage } from '../utils/storeConfig';
-import { normalizeArabic } from '../utils/arabicSearch';
+import { doc, onSnapshot, updateDoc, db, deleteField, collection, query, where, setDoc, addDoc, serverTimestamp, increment } from '../firebase';
+import { getEffectiveStreak, getStreakMilestoneInfo, getStreakCycleProgress } from '../utils/dashboardHelpers';
 import { 
     Gift, 
     Star, 
@@ -34,8 +33,8 @@ import {
     ChevronLeft
 } from 'lucide-react';
 import StudentCard from '../components/StudentCard';
-import PullToRefresh from '../components/PullToRefresh';
 import StudentPhotoModal from '../components/StudentPhotoModal';
+import PullToRefresh from '../components/PullToRefresh';
 
 const TRIP_STAGES = [
     { key: 'gathering', label: 'التجمع بالكنيسة', icon: '⛪', desc: 'تجمع المخدومين والخدام بفناء الكنيسة' },
@@ -61,6 +60,44 @@ const getSafeClassId = (className) => {
     return className.replace(/\//g, '-');
 };
 
+const compressImage = (file, maxWidth = 400, maxHeight = 400) => {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.readAsDataURL(file);
+        reader.onload = (event) => {
+            const img = new Image();
+            img.src = event.target.result;
+            img.onload = () => {
+                const canvas = document.createElement('canvas');
+                let width = img.width;
+                let height = img.height;
+
+                if (width > height) {
+                    if (width > maxWidth) {
+                        height = Math.round((height * maxWidth) / width);
+                        width = maxWidth;
+                    }
+                } else {
+                    if (height > maxHeight) {
+                        width = Math.round((width * maxHeight) / height);
+                        height = maxHeight;
+                    }
+                }
+
+                canvas.width = width;
+                canvas.height = height;
+                const ctx = canvas.getContext('2d');
+                ctx.drawImage(img, 0, 0, width, height);
+                // Compress to jpeg format at 0.85 quality for crisp resolution
+                const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+                resolve(dataUrl);
+            };
+            img.onerror = (err) => reject(err);
+        };
+        reader.onerror = (err) => reject(err);
+    });
+};
+
 export default function StudentDashboard() {
     const [student, setStudent] = useState(null);
     const [loading, setLoading] = useState(true);
@@ -76,12 +113,14 @@ export default function StudentDashboard() {
     const [confirmPassword, setConfirmPassword] = useState('');
     const isInit = useRef(false);
     const [consecutiveGiftEnabled, setConsecutiveGiftEnabled] = useState(false);
+    const [streakConfig, setStreakConfig] = useState({});
+    const effectiveStreak = useMemo(() => getEffectiveStreak(student), [student]);
     const [showCardModal, setShowCardModal] = useState(false);
+    const [isPhotoModalOpen, setIsPhotoModalOpen] = useState(false);
     const navigate = useNavigate();
     const { storeVisible } = useAuth();
     const [gettingLocation, setGettingLocation] = useState(false);
     const [isMutatingConfession, setIsMutatingConfession] = useState(false);
-    const [isPhotoModalOpen, setIsPhotoModalOpen] = useState(false);
 
     // ── Events & Live Trip Tracking States ──
     const [eventsList, setEventsList] = useState([]);
@@ -176,32 +215,26 @@ export default function StudentDashboard() {
         const registeredEventIds = new Set(
             studentRegistrations.filter(r => r.status !== 'cancelled').map(r => r.eventId)
         );
-        const canonicalStage = normalizeArabic(getStudentStage(student));
-        const rawStageNorm = normalizeArabic(student.assignedStage || student.schoolGrade || '');
-        const normClass = normalizeArabic(student.assignedClass || '');
+        const studentStage = student.assignedStage || student.schoolGrade || '';
+        const studentClass = student.assignedClass || '';
 
         return eventsList.filter(e => {
             if (e.status !== 'upcoming' && e.status !== 'active') return false;
             if (registeredEventIds.has(e.id)) return false; // already booked
 
             // Check target stages if specified
-            if (e.targetStages && e.targetStages.length > 0 && (canonicalStage || rawStageNorm)) {
-                const matchStage = e.targetStages.some(stg => {
-                    const ns = normalizeArabic(stg);
-                    return (
-                        (canonicalStage && ns === canonicalStage) ||
-                        (rawStageNorm && (rawStageNorm.includes(ns) || ns.includes(rawStageNorm)))
-                    );
-                });
+            if (e.targetStages && e.targetStages.length > 0 && studentStage) {
+                const matchStage = e.targetStages.some(stg => 
+                    studentStage.includes(stg) || stg.includes(studentStage)
+                );
                 if (!matchStage) return false;
             }
 
             // Check target classes if specified
-            if (e.targetClasses && e.targetClasses.length > 0 && normClass) {
-                const matchClass = e.targetClasses.some(cls => {
-                    const nc = normalizeArabic(cls);
-                    return normClass === nc || normClass.includes(nc) || nc.includes(normClass);
-                });
+            if (e.targetClasses && e.targetClasses.length > 0 && studentClass) {
+                const matchClass = e.targetClasses.some(cls =>
+                    studentClass.includes(cls) || cls.includes(studentClass)
+                );
                 if (!matchClass) return false;
             }
 
@@ -241,8 +274,14 @@ export default function StudentDashboard() {
             return;
         }
 
+        const eventConfirmedCount = allRegistrations.filter(r => r.eventId === selectedEventToBook.id && r.status !== 'waitlist').length;
+        const eventWaitlistCount = allRegistrations.filter(r => r.eventId === selectedEventToBook.id && r.status === 'waitlist').length;
+        const isWaitlist = eventConfirmedCount >= (selectedEventToBook.capacity || 100);
+
         try {
             setBookingSubmitting(true);
+            const defaultBus = selectedEventToBook.buses?.[0]?.id || 'bus_1';
+            const busObj = selectedEventToBook.buses?.find(b => b.id === defaultBus);
 
             const regDocId = `${selectedEventToBook.id}_${student.id}`;
             const payload = {
@@ -326,13 +365,12 @@ export default function StudentDashboard() {
         return () => unsub();
     }, [navigate]);
 
-    const assignedClass = student?.assignedClass;
     useEffect(() => {
-        if (!assignedClass) {
+        if (!student || !student.assignedClass) {
             setConsecutiveGiftEnabled(false);
             return;
         }
-        const safeClassId = getSafeClassId(assignedClass);
+        const safeClassId = getSafeClassId(student.assignedClass);
         if (!safeClassId) {
             setConsecutiveGiftEnabled(false);
             return;
@@ -340,16 +378,19 @@ export default function StudentDashboard() {
         const docRef = doc(db, 'attendance_config', safeClassId);
         const unsub = onSnapshot(docRef, (docSnap) => {
             if (docSnap.exists()) {
-                setConsecutiveGiftEnabled(!!docSnap.data().consecutiveGiftEnabled);
+                const data = docSnap.data();
+                setConsecutiveGiftEnabled(!!data.consecutiveGiftEnabled);
+                setStreakConfig(data);
             } else {
                 setConsecutiveGiftEnabled(false);
+                setStreakConfig({});
             }
         }, (error) => {
             console.error("Error fetching class config:", error);
             setConsecutiveGiftEnabled(false);
         });
         return () => unsub();
-    }, [assignedClass]);
+    }, [student?.assignedClass]);
 
     const checkBirthday = (dateString) => {
         if (!dateString) return;
@@ -449,16 +490,9 @@ export default function StudentDashboard() {
         }
 
         try {
-            const updatedAtMs = Date.now();
-            try {
-                localStorage.setItem('studentLastPasswordUpdate', String(updatedAtMs));
-                localStorage.setItem('studentLastPasswordUpdateId', student.id);
-            } catch { /* ignore storage errors */ }
-
             await updateDoc(doc(db, 'students', student.id), {
                 password: newPassword,
-                isPasswordChanged: true,
-                lastPasswordUpdate: updatedAtMs
+                isPasswordChanged: true
             });
             alert('تم تغيير كلمة المرور بنجاح');
             setNewPassword('');
@@ -503,6 +537,28 @@ export default function StudentDashboard() {
         }
     };
 
+    const handlePhotoUpload = async (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+
+        if (!file.type.startsWith('image/')) {
+            alert('الرجاء اختيار ملف صورة صالح');
+            return;
+        }
+
+        try {
+            const base64Str = await compressImage(file, 400, 400);
+            await updateDoc(doc(db, 'students', student.id), {
+                photoUrl: base64Str
+            });
+            alert('تم تحديث صورتك الشخصية بنجاح 🥳');
+        } catch (error) {
+            console.error("Error uploading photo:", error);
+            alert('حدث خطأ أثناء رفع الصورة');
+        }
+    };
+
+
     if (loading) {
         return (
             <div className="flex flex-col items-center justify-center min-h-[60vh] gap-4">
@@ -514,7 +570,7 @@ export default function StudentDashboard() {
     
     if (!student) return null;
 
-    const currentStreakVal = student.currentStreak ?? student.attendanceStreak ?? 0;
+    const virtues = student.virtues || {};
 
     const handlePullRefresh = async () => {
         await new Promise(r => setTimeout(r, 600));
@@ -571,7 +627,7 @@ export default function StudentDashboard() {
                             المواظبة المتتالية (استريك)
                         </span>
                         <span className="text-3xl font-black text-orange-500 dark:text-orange-400">
-                            🔥 {currentStreakVal} <span className="text-xs font-bold text-slate-400">أسابيع</span>
+                            🔥 {effectiveStreak} <span className="text-xs font-bold text-slate-400">أسابيع</span>
                         </span>
                         <span className="text-[11px] font-bold text-slate-400 block">
                             الاستمرار بدون انقطاع
@@ -583,24 +639,32 @@ export default function StudentDashboard() {
                 </div>
 
                 {/* 3. Gifts Ready Card */}
-                {consecutiveGiftEnabled && (
-                    <div className="bg-white dark:bg-[#1e293b] p-5 rounded-3xl shadow-sm border border-slate-200/80 dark:border-slate-800 flex items-center justify-between group hover:border-emerald-400 dark:hover:border-emerald-500/40 transition-all">
-                        <div className="space-y-1">
-                            <span className="text-xs font-black text-slate-400 dark:text-slate-500 block">
-                                جوائز الاستريك الجاهزة
-                            </span>
-                            <span className="text-3xl font-black text-emerald-600 dark:text-emerald-400">
-                                🎁 {student.pendingGifts || 0} <span className="text-xs font-bold text-slate-400">هدية</span>
-                            </span>
-                            <span className="text-[11px] font-bold text-slate-400 block">
-                                {currentStreakVal % 4 === 0 && currentStreakVal > 0 ? 'مستحقة للاستلام! 🎉' : `متبقي ${4 - (currentStreakVal % 4 || 4)} أسابيع للهدية`}
-                            </span>
+                {consecutiveGiftEnabled && (() => {
+                    const nextMilestone = getStreakMilestoneInfo((student.consecutiveGiftsClaimed || 0) + 1, streakConfig);
+                    const cycleProgress = getStreakCycleProgress(effectiveStreak, streakConfig);
+                    return (
+                        <div className="bg-white dark:bg-[#1e293b] p-5 rounded-3xl shadow-sm border border-slate-200/80 dark:border-slate-800 flex items-center justify-between group hover:border-emerald-400 dark:hover:border-emerald-500/40 transition-all">
+                            <div className="space-y-1">
+                                <span className="text-xs font-black text-slate-400 dark:text-slate-500 block">
+                                    جوائز الاستريك الجاهزة
+                                </span>
+                                <span className="text-3xl font-black text-emerald-600 dark:text-emerald-400">
+                                    🎁 {student.pendingGifts || 0} <span className="text-xs font-bold text-slate-400">({nextMilestone.points} صفة)</span>
+                                </span>
+                                <span className="text-[11px] font-bold text-slate-400 block">
+                                    {(student.pendingGifts || 0) > 0 
+                                        ? `مستحقة للاستلام: مكافأة الـ ${nextMilestone.cycleLabel} (+${nextMilestone.points} صفة)! 🎉` 
+                                        : (student.consecutiveGiftsClaimed || 0) > 0 && effectiveStreak > 0 && effectiveStreak % 4 === 0 
+                                            ? 'تم استلام المكافأة وإضافة الصفات بنجاح! 🎁👏' 
+                                            : `مرحلة الـ ${cycleProgress.targetLabel}: متبقي ${4 - (effectiveStreak % 4 || 4)} أسابيع (+${cycleProgress.targetPoints} صفة)`}
+                                </span>
+                            </div>
+                            <div className="w-12 h-12 rounded-2xl bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0 shadow-sm group-hover:scale-105 transition-transform">
+                                <Gift size={24} />
+                            </div>
                         </div>
-                        <div className="w-12 h-12 rounded-2xl bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0 shadow-sm group-hover:scale-105 transition-transform">
-                            <Gift size={24} />
-                        </div>
-                    </div>
-                )}
+                    );
+                })()}
 
                 {/* 4. Monthly Confession Card (الاعتراف في الشهر) */}
                 {(() => {
@@ -913,7 +977,7 @@ export default function StudentDashboard() {
 
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                 {availableEventsToBook.map((ev) => {
-                                    const confirmedCount = allRegistrations.filter(r => r.eventId === ev.id && (r.status === 'confirmed' || (!r.status && r.status !== 'waitlist' && r.status !== 'cancelled' && r.status !== 'pending_parent_approval'))).length;
+                                    const confirmedCount = allRegistrations.filter(r => r.eventId === ev.id && r.status !== 'waitlist').length;
                                     const isFull = confirmedCount >= (ev.capacity || 100);
                                     const remainingSeats = Math.max((ev.capacity || 100) - confirmedCount, 0);
 
@@ -998,23 +1062,14 @@ export default function StudentDashboard() {
                                                         </span>
                                                     </div>
                                                 ) : (
-                                                    <div className="flex flex-wrap items-center gap-2">
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => handleOpenBookingModal(ev)}
-                                                            className="px-4 py-2.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white rounded-xl text-xs font-black shadow-md flex items-center gap-1.5 transition cursor-pointer"
-                                                        >
-                                                            <span>طلب اشتراك 🎒</span>
-                                                        </button>
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => navigate(`/student/events?eventId=${ev.id}`)}
-                                                            className="px-3.5 py-2.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-black flex items-center gap-1 transition cursor-pointer"
-                                                        >
-                                                            <span>التفاصيل</span>
-                                                            <ChevronLeft size={14} />
-                                                        </button>
-                                                    </div>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => navigate(`/student/events?eventId=${ev.id}`)}
+                                                        className="px-5 py-2.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white rounded-xl text-xs font-black shadow-md flex items-center gap-1.5 transition cursor-pointer"
+                                                    >
+                                                        <span>استعراض وحجز الرحلة 🎒</span>
+                                                        <ChevronLeft size={15} />
+                                                    </button>
                                                 )}
                                             </div>
                                         </div>
@@ -1039,16 +1094,16 @@ export default function StudentDashboard() {
                             <div className="relative group cursor-pointer" onClick={() => setIsPhotoModalOpen(true)}>
                                 <div className="w-32 h-32 bg-slate-50 dark:bg-[#0f172a] rounded-full flex items-center justify-center border-4 border-slate-200 dark:border-slate-800 shadow-md overflow-hidden transition-all duration-300 group-hover:border-blue-500 group-hover:scale-105">
                                     {student.photoUrl ? (
-                                        <img
-                                            src={student.photoUrl}
-                                            alt="الصورة الشخصية"
-                                            className="w-full h-full object-cover"
+                                        <img 
+                                            src={student.photoUrl} 
+                                            alt="الصورة الشخصية" 
+                                            className="w-full h-full object-cover" 
                                         />
                                     ) : (
-                                        <User size={56} className="text-slate-400 dark:text-slate-500" />
+                                        <User size={56} className="text-slate-400 dark:text-slate-555" />
                                     )}
                                 </div>
-                                <button
+                                <button 
                                     type="button"
                                     onClick={(e) => { e.stopPropagation(); setIsPhotoModalOpen(true); }}
                                     className="absolute bottom-0 right-0 bg-blue-600 hover:bg-blue-700 text-white p-2.5 rounded-full shadow-lg cursor-pointer transition-all duration-200 hover:scale-110 flex items-center justify-center z-10"
@@ -1057,7 +1112,7 @@ export default function StudentDashboard() {
                                     <Camera size={16} className="text-white" />
                                 </button>
                             </div>
-                            <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest mt-3">عرض وتحديث الصورة الشخصية 📸</p>
+                            <p className="text-[10px] font-black text-slate-450 uppercase tracking-widest mt-3">عرض وتحديث الصورة الشخصية 📸</p>
                         </div>
 
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

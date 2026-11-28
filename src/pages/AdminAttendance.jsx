@@ -1,27 +1,40 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { collection, onSnapshot, db } from '../firebase';
 import { Printer, Filter, Calendar, CheckCircle, XCircle, Search, FileSpreadsheet } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { exportToExcelGeneric } from '../utils/excelExport';
+import { exportAttendanceToExcel, exportToExcelGeneric } from '../utils/excelExport';
 import { matchArabicText } from '../utils/arabicSearch';
-import { STAGE_CLASS_MAP } from '../constants';
-import { normalizeArabic } from '../utils/dashboardHelpers';
 
-const MODULE_LOAD_TIME = Date.now();
+const STAGE_CLASS_MAP = {
+  'ابتدائي': [
+    'حضانة/ملائكة',
+    'أولى ابتدائى',
+    'ثانية ابتدائى',
+    'ثالثة ابتدائى',
+    'رابعة ابتدائى',
+    'خامسة ابتدائى',
+    'سادسة ابتدائي'
+  ],
+  'اعدادي': [
+    'اولي اعدادي',
+    'تانيه اعدادي',
+    'تالته اعدادي'
+  ],
+  'ثانوي': [
+    'اولي ثانوي',
+    'تانيه ثانوي',
+    'تالته ثانوي'
+  ]
+};
 
-const parseLocalAttendanceDate = (dateStr) => {
-    if (!dateStr) return null;
-    if (typeof dateStr === 'string') {
-        const match = dateStr.trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-        if (match) {
-            const d = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]), 12, 0, 0, 0);
-            return Number.isNaN(d.getTime()) ? null : d;
-        }
-    }
-    const d = dateStr?.toDate ? dateStr.toDate() : new Date(dateStr);
-    if (Number.isNaN(d.getTime())) return null;
-    return new Date(d.getFullYear(), d.getMonth(), d.getDate(), 12, 0, 0, 0);
+const normalizeArabic = (str) => {
+    if (!str) return '';
+    return str
+        .replace(/[أإآا]/g, 'ا')
+        .replace(/[ىي]/g, 'ي')
+        .replace(/[ةه]/g, 'ه')
+        .trim();
 };
 
 const parseFilterValues = (filterStr) => {
@@ -32,7 +45,7 @@ const parseFilterValues = (filterStr) => {
     
     const values = new Set();
     // Split by comma, dot, semicolon, slash, or whitespace
-    const tokens = str.split(/[.,;，\s/]+/);
+    const tokens = str.split(/[\.,;，\s\/]+/);
     for (let token of tokens) {
         token = token.trim();
         if (!token) continue;
@@ -94,27 +107,25 @@ export default function AdminAttendance() {
     const [students, setStudents] = useState([]);
     const [isFetching, setIsFetching] = useState(true);
 
-    const initialDates = useMemo(() => {
-        const now = new Date();
-        const ago = new Date();
-        ago.setDate(now.getDate() - 30);
-        return {
-            todayYear: String(now.getFullYear()),
-            todayMonth: String(now.getMonth() + 1),
-            todayFriday: String(getClosestFridayInMonth(now.getFullYear(), now.getMonth() + 1, now.getDate())),
-            startYear: String(ago.getFullYear()),
-            startMonth: String(ago.getMonth() + 1),
-            startFriday: String(getClosestFridayInMonth(ago.getFullYear(), ago.getMonth() + 1, ago.getDate()))
-        };
-    }, []);
+    const todayDate = new Date();
+    const formatDateToYYYYMMDD = (date) => {
+        const y = date.getFullYear();
+        const m = String(date.getMonth() + 1).padStart(2, '0');
+        const d = String(date.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
+    };
+    const oneMonthAgo = new Date();
+    oneMonthAgo.setDate(todayDate.getDate() - 30);
     
-    const [userOverrides, setUserOverrides] = useState({ userKey: null });
+    const [selectedStage, setSelectedStage] = useState('');
+    const [selectedClass, setSelectedClass] = useState('');
     const [resultSearchQuery, setResultSearchQuery] = useState('');
     const [minAttendanceFilter, setMinAttendanceFilter] = useState('');
     const [minLiturgyFilter, setMinLiturgyFilter] = useState('');
     const [minConfessionFilter, setMinConfessionFilter] = useState('');
-
-    const currentUserId = (isGeneralAdmin && user?.uid) || servant?.id || 'guest';
+    
+    const isFilterInitialized = useRef(false);
+    const prevUserIdRef = useRef(null);
 
     const allowedStages = useMemo(() => {
         if (isGeneralAdmin) return Object.keys(STAGE_CLASS_MAP);
@@ -124,11 +135,10 @@ export default function AdminAttendance() {
             if (stages.length > 0) return stages;
         }
         const rawStage = servant.assignedStage || servant.grade || '';
-        const normRawStage = normalizeArabic(rawStage);
         const stages = [];
-        if (normRawStage.includes('ابتدائي')) stages.push('ابتدائي');
-        if (normRawStage.includes('اعدادي')) stages.push('اعدادي');
-        if (normRawStage.includes('ثانوي')) stages.push('ثانوي');
+        if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) stages.push('ابتدائي');
+        if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) stages.push('اعدادي');
+        if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) stages.push('ثانوي');
         
         const allClasses = [
             ...(Array.isArray(servant.managedClasses) ? servant.managedClasses : []),
@@ -146,16 +156,58 @@ export default function AdminAttendance() {
         return stages.length > 0 ? stages : Object.keys(STAGE_CLASS_MAP);
     }, [isGeneralAdmin, servant, authorizedClasses]);
 
+    let myStage = allowedStages[0] || 'ابتدائي';
+
+    const hasExplicitManagedClasses = useMemo(() => {
+        if (!servant || !isStageServant) return false;
+        const parseField = (field) => {
+            if (!field) return [];
+            if (Array.isArray(field)) {
+                return field.flatMap(item => typeof item === 'string' ? item.split(',').map(c => c.trim()) : [item]);
+            }
+            if (typeof field === 'string') {
+                return field.split(',').map(c => c.trim());
+            }
+            return [field];
+        };
+        const explicit = [
+            ...parseField(servant.managedClasses),
+            ...parseField(servant.myClasses),
+            ...parseField(servant.assignedClasses),
+            ...(servant.assignedClass ? [servant.assignedClass] : []),
+            ...(servant.assignment ? [servant.assignment] : [])
+        ].filter(Boolean);
+        return explicit.length > 0;
+    }, [servant, isStageServant]);
+
     const allAuthorizedClasses = useMemo(() => {
         if (isGeneralAdmin) return Object.values(STAGE_CLASS_MAP).flat();
         if (!servant) return [];
+
+        const parseField = (field) => {
+            if (!field) return [];
+            if (Array.isArray(field)) {
+                return field.flatMap(item => typeof item === 'string' ? item.split(',').map(c => c.trim()) : [item]);
+            }
+            if (typeof field === 'string') {
+                return field.split(',').map(c => c.trim());
+            }
+            return [field];
+        };
+
         if (isStageServant) {
-            const managed = Array.isArray(servant.managedClasses) && servant.managedClasses.length > 0
-                ? servant.managedClasses
-                : [];
-            if (managed.length > 0) return managed;
+            const explicit = [
+                ...parseField(servant.managedClasses),
+                ...parseField(servant.myClasses),
+                ...parseField(servant.assignedClasses),
+                ...(servant.assignedClass ? [servant.assignedClass] : []),
+                ...(servant.assignment ? [servant.assignment] : [])
+            ].filter(Boolean);
+            const uniqueExplicit = [...new Set(explicit)];
+            if (uniqueExplicit.length > 0) return uniqueExplicit;
             return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
         }
+
         const myClasses = authorizedClasses && authorizedClasses.length > 0
             ? authorizedClasses
             : (servant.myClasses && servant.myClasses.length > 0
@@ -165,110 +217,67 @@ export default function AdminAttendance() {
         return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
     }, [isGeneralAdmin, servant, isStageServant, allowedStages, authorizedClasses]);
 
-    const defaultFilterValues = useMemo(() => {
-        const prefilledStage = location.state?.prefilledStage;
-        const prefilledClass = location.state?.prefilledClass;
-        const storedStage = localStorage.getItem('selectedStageFilter');
-        const storedClass = localStorage.getItem('selectedClassFilter');
+    const myClasses = allAuthorizedClasses;
+    const myClassesKey = useMemo(() => myClasses.join(','), [myClasses]);
 
-        const stageToUse = (prefilledStage !== undefined && (prefilledStage === '' || allowedStages.includes(prefilledStage)))
-            ? prefilledStage
-            : ((storedStage && (storedStage === '' || allowedStages.includes(storedStage)))
-                ? storedStage
-                : (allowedStages.length > 1 ? '' : (allowedStages[0] || '')));
-
-        const stageCls = stageToUse ? (STAGE_CLASS_MAP[stageToUse] || []) : allAuthorizedClasses;
-        const validClasses = allAuthorizedClasses.filter(c => !stageToUse || stageCls.includes(c));
-
-        let classToUse = '';
-        if (prefilledClass !== undefined && (prefilledClass === '' || validClasses.includes(prefilledClass))) {
-            classToUse = prefilledClass;
-        } else if (storedClass && (storedClass === '' || validClasses.includes(storedClass))) {
-            classToUse = storedClass;
-        } else if (validClasses.length === 1 && !isGeneralAdmin && !isStageServant) {
-            classToUse = validClasses[0];
+    const selectableClasses = useMemo(() => {
+        if (isGeneralAdmin) {
+            return selectedStage 
+                ? (STAGE_CLASS_MAP[selectedStage] || []) 
+                : Object.values(STAGE_CLASS_MAP).flat();
         }
+        if (selectedStage) {
+            const stageClasses = STAGE_CLASS_MAP[selectedStage] || [];
+            return stageClasses.filter(cls => allAuthorizedClasses.includes(cls));
+        }
+        return allAuthorizedClasses;
+    }, [isGeneralAdmin, selectedStage, allAuthorizedClasses]);
 
-        return {
-            stage: stageToUse,
-            cls: classToUse,
-            applied: {
-                day: initialDates.todayFriday,
-                month: initialDates.todayMonth,
-                year: initialDates.todayYear,
-                status: 'attended',
-                grade: classToUse,
-                searchMode: 'single',
-                startDay: initialDates.startFriday,
-                startMonth: initialDates.startMonth,
-                startYear: initialDates.startYear,
-                endDay: initialDates.todayFriday,
-                endMonth: initialDates.todayMonth,
-                endYear: initialDates.todayYear
-            }
-        };
-    }, [location.state, allowedStages, allAuthorizedClasses, isGeneralAdmin, isStageServant, initialDates]);
+    const initialFriday = String(getClosestFridayInMonth(todayDate.getFullYear(), todayDate.getMonth() + 1, todayDate.getDate()));
+    const initialStartFriday = String(getClosestFridayInMonth(oneMonthAgo.getFullYear(), oneMonthAgo.getMonth() + 1, oneMonthAgo.getDate()));
 
-    const activeOverride = userOverrides.userKey === currentUserId ? userOverrides : null;
-    const selectedStage = activeOverride?.stage !== undefined ? activeOverride.stage : defaultFilterValues.stage;
-    const selectedClass = activeOverride?.cls !== undefined ? activeOverride.cls : defaultFilterValues.cls;
-    const appliedFilters = activeOverride?.appliedFilters || (authLoading ? null : defaultFilterValues.applied);
-
-    const setSelectedStage = (nextStage) => {
-        setUserOverrides(prev => ({
-            ...(prev.userKey === currentUserId ? prev : {}),
-            userKey: currentUserId,
-            stage: nextStage
-        }));
-    };
-
-    const setSelectedClass = (nextClass) => {
-        setUserOverrides(prev => ({
-            ...(prev.userKey === currentUserId ? prev : {}),
-            userKey: currentUserId,
-            cls: nextClass
-        }));
-    };
-
-    const [filters, setFilters] = useState(() => ({
-        day: initialDates.todayFriday,
-        month: initialDates.todayMonth,
-        year: initialDates.todayYear,
+    const [filters, setFilters] = useState({
+        day: initialFriday,
+        month: String(todayDate.getMonth() + 1),
+        year: String(todayDate.getFullYear()),
         status: 'attended',
         grade: '',
         searchMode: 'single',
-        startDay: initialDates.startFriday,
-        startMonth: initialDates.startMonth,
-        startYear: initialDates.startYear,
-        endDay: initialDates.todayFriday,
-        endMonth: initialDates.todayMonth,
-        endYear: initialDates.todayYear
-    }));
+        startDay: initialStartFriday,
+        startMonth: String(oneMonthAgo.getMonth() + 1),
+        startYear: String(oneMonthAgo.getFullYear()),
+        endDay: initialFriday,
+        endMonth: String(todayDate.getMonth() + 1),
+        endYear: String(todayDate.getFullYear())
+    });
+
+    const [appliedFilters, setAppliedFilters] = useState(null);
 
     // جلب وحماية البيانات اللحظية بناءً على نطاق أمين المرحلة لمنع التسريب كلياً
     useEffect(() => {
         if (authLoading) return;
 
         if (!isGeneralAdmin && !isServant) {
-            navigate('/admin/login');
+            navigate('/login');
             return;
         }
 
         const unsub = onSnapshot(collection(db, 'students'), (snapshot) => {
             const list = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
             
+            const normAuthClasses = allAuthorizedClasses.map(normalizeArabic);
             const visibleStudents = isGeneralAdmin
                 ? list
                 : list.filter(st => {
                     const studentClass = normalizeArabic(st.assignedClass || '');
                     const studentGrade = normalizeArabic(st.schoolGrade || '');
-                    const normAuthClasses = allAuthorizedClasses.map(normalizeArabic);
-                    if (normAuthClasses.includes(studentClass)) return true;
-                    if (isStageServant && (!Array.isArray(servant?.managedClasses) || servant.managedClasses.length === 0)) {
+                    if (isStageServant && !hasExplicitManagedClasses) {
+                        const allowedStageClasses = allowedStages.flatMap(stg => STAGE_CLASS_MAP[stg] || []).map(normalizeArabic);
                         const normAllowedStages = allowedStages.map(normalizeArabic);
-                        return normAllowedStages.includes(studentGrade);
+                        return normAllowedStages.includes(studentGrade) || allowedStageClasses.includes(studentClass);
+                    } else {
+                        return normAuthClasses.includes(studentClass);
                     }
-                    return false;
                 });
 
             setStudents(visibleStudents);
@@ -279,7 +288,72 @@ export default function AdminAttendance() {
         });
 
         return () => unsub();
-    }, [isGeneralAdmin, isServant, isStageServant, servant, allowedStages, allAuthorizedClasses, authLoading, navigate]);
+    }, [isGeneralAdmin, isServant, isStageServant, hasExplicitManagedClasses, allowedStages, allAuthorizedClasses, authLoading, navigate]);
+
+    // عسكري حراسة ذكي لتصفير وتثبيت فلاتر الصفحة بأمان ومنع اللووب الدائري
+    useEffect(() => {
+        if (authLoading) return;
+
+        const currentUserId = (isGeneralAdmin && user?.uid) || servant?.id || 'guest';
+        
+        if (prevUserIdRef.current !== currentUserId) {
+            isFilterInitialized.current = false;
+            prevUserIdRef.current = currentUserId;
+        }
+
+        if (isFilterInitialized.current) return;
+
+        const prefilledStage = location.state?.prefilledStage;
+        const prefilledClass = location.state?.prefilledClass;
+        const storedStage = localStorage.getItem('selectedStageFilter');
+        const storedClass = localStorage.getItem('selectedClassFilter');
+
+        const stageToUse = (prefilledStage && (prefilledStage === '' || allowedStages.includes(prefilledStage)))
+            ? prefilledStage
+            : ((storedStage && (storedStage === '' || allowedStages.includes(storedStage)))
+                ? storedStage
+                : (allowedStages.length > 1 ? '' : (allowedStages[0] || '')));
+
+        const stageCls = stageToUse ? (STAGE_CLASS_MAP[stageToUse] || []) : allAuthorizedClasses;
+        const validClasses = allAuthorizedClasses.filter(c => !stageToUse || stageCls.includes(c));
+
+        let classToUse = '';
+        if (prefilledClass && (prefilledClass === '' || validClasses.includes(prefilledClass))) {
+            classToUse = prefilledClass;
+        } else if (storedClass && (storedClass === '' || validClasses.includes(storedClass))) {
+            classToUse = storedClass;
+        } else if (validClasses.length === 1 && !isGeneralAdmin) {
+            classToUse = validClasses[0];
+        }
+
+        setSelectedStage(stageToUse);
+        setSelectedClass(classToUse);
+        setFilters(prev => ({
+            ...prev,
+            grade: classToUse
+        }));
+        setAppliedFilters({
+            day: initialFriday,
+            month: String(todayDate.getMonth() + 1),
+            year: String(todayDate.getFullYear()),
+            status: 'attended',
+            grade: classToUse,
+            searchMode: 'single',
+            startDay: initialStartFriday,
+            startMonth: String(oneMonthAgo.getMonth() + 1),
+            startYear: String(oneMonthAgo.getFullYear()),
+            endDay: initialFriday,
+            endMonth: String(todayDate.getMonth() + 1),
+            endYear: String(todayDate.getFullYear())
+        });
+
+        isFilterInitialized.current = true;
+    }, [isServant, servant, isGeneralAdmin, authLoading, user, allowedStages, allAuthorizedClasses, isStageServant, hasExplicitManagedClasses, location]);
+
+    // ربط الفصل المختار بحقل التصفية الداخلي بشكل مستقر
+    useEffect(() => {
+        setFilters(prev => ({ ...prev, grade: selectedClass }));
+    }, [selectedClass]);
 
     useEffect(() => {
         const originalTitle = document.title;
@@ -320,12 +394,8 @@ export default function AdminAttendance() {
     }
 
     const handleSearch = () => {
-        const snapshot = { ...filters, grade: selectedClass };
-        setUserOverrides(prev => ({
-            ...(prev.userKey === currentUserId ? prev : {}),
-            userKey: currentUserId,
-            appliedFilters: snapshot
-        }));
+        const snapshot = { ...filters };
+        setAppliedFilters(snapshot);
     };
 
     const handlePrint = () => {
@@ -369,17 +439,15 @@ export default function AdminAttendance() {
                 const targetYear = parseInt(appliedFilters.year, 10);
                 
                 const attendedLiturgyToday = (student.liturgyAttendance || []).some(dateStr => {
-                    const date = parseLocalAttendanceDate(dateStr);
-                    return date &&
-                           date.getDate() === targetDay &&
+                    const date = new Date(dateStr);
+                    return date.getDate() === targetDay &&
                            date.getMonth() === targetMonth &&
                            date.getFullYear() === targetYear;
                 });
                 
                 const attendedToday = (student.attendance || []).some(dateStr => {
-                    const date = parseLocalAttendanceDate(dateStr);
-                    return date &&
-                           date.getDate() === targetDay &&
+                    const date = new Date(dateStr);
+                    return date.getDate() === targetDay &&
                            date.getMonth() === targetMonth &&
                            date.getFullYear() === targetYear;
                 });
@@ -414,7 +482,7 @@ export default function AdminAttendance() {
 
     const getCleanCreatedAtTime = (st) => {
         if (!st) return 0;
-        if (st.createdAt === null) return MODULE_LOAD_TIME;
+        if (st.createdAt === null) return Date.now();
         if (typeof st.createdAt === 'undefined') return 0;
         if (typeof st.createdAt.toDate === 'function') return st.createdAt.toDate().getTime();
         if (st.createdAt && typeof st.createdAt.seconds === 'number') return st.createdAt.seconds * 1000;
@@ -460,46 +528,58 @@ export default function AdminAttendance() {
             sheetTimestamp = selectedDate.getTime();
         }
 
-        const isDateInPeriod = (dateStr) => {
-            const date = parseLocalAttendanceDate(dateStr);
-            if (!date) return false;
-            const time = date.getTime();
-            return time >= startLimit.getTime() && time <= endLimit.getTime();
-        };
-
-        const isDateMatchingTarget = (dateStr) => {
-            const date = parseLocalAttendanceDate(dateStr);
-            return !!date &&
-                   date.getDate() === targetDay &&
-                   date.getMonth() === targetMonth &&
-                   date.getFullYear() === targetYear;
-        };
-
         const filteredList = students.filter(student => {
             const studentCreationTimestamp = getCleanCreatedAtTime(student);
 
-            const hasAttendance = isRange
-                ? (student.attendance || []).some(isDateInPeriod) || (student.liturgyAttendance || []).some(isDateInPeriod)
-                : (student.attendance || []).some(isDateMatchingTarget) || (student.liturgyAttendance || []).some(isDateMatchingTarget);
+            let hasAttendance = false;
+            if (isRange) {
+                hasAttendance = (student.attendance || []).some(dateStr => {
+                    const date = new Date(dateStr);
+                    const time = date.getTime();
+                    return time >= startLimit.getTime() && time <= endLimit.getTime();
+                }) || (student.liturgyAttendance || []).some(dateStr => {
+                    const date = new Date(dateStr);
+                    const time = date.getTime();
+                    return time >= startLimit.getTime() && time <= endLimit.getTime();
+                });
+            } else {
+                hasAttendance = (student.attendance || []).some(dateStr => {
+                    const date = new Date(dateStr);
+                    return date.getDate() === targetDay &&
+                           date.getMonth() === targetMonth &&
+                           date.getFullYear() === targetYear;
+                }) || (student.liturgyAttendance || []).some(dateStr => {
+                    const date = new Date(dateStr);
+                    return date.getDate() === targetDay &&
+                           date.getMonth() === targetMonth &&
+                           date.getFullYear() === targetYear;
+                });
+            }
 
             if (sheetTimestamp < studentCreationTimestamp && !hasAttendance) {
                 return false;
             }
 
             if (selectedStage) {
-                const stageClasses = (STAGE_CLASS_MAP[selectedStage] || []).map(normalizeArabic);
-                if (normalizeArabic(student.schoolGrade || '') !== normalizeArabic(selectedStage) &&
-                    !stageClasses.includes(normalizeArabic(student.assignedClass || ''))) {
-                    return false;
-                }
+                const stageClasses = STAGE_CLASS_MAP[selectedStage] || [];
+                if (student.schoolGrade !== selectedStage && !stageClasses.includes(student.assignedClass)) return false;
             }
 
-            if (appliedFilters.grade && normalizeArabic(student.assignedClass || '') !== normalizeArabic(appliedFilters.grade)) {
-                return false;
+            const studentClass = student.assignedClass || '';
+            if (appliedFilters.grade) {
+                if (studentClass !== appliedFilters.grade) return false;
+            } else if (!isGeneralAdmin && (hasExplicitManagedClasses || !isStageServant)) {
+                const normAuthClasses = allAuthorizedClasses.map(normalizeArabic);
+                if (!normAuthClasses.includes(normalizeArabic(studentClass))) return false;
             }
 
             if (isRange) {
-                const attendanceInPeriod = (student.attendance || []).filter(isDateInPeriod);
+                const attendanceInPeriod = (student.attendance || []).filter(dateStr => {
+                    const date = new Date(dateStr);
+                    const time = date.getTime();
+                    return time >= startLimit.getTime() && time <= endLimit.getTime();
+                });
+                
                 const count = attendanceInPeriod.length;
 
                 // Only apply default status filtering if no custom attendance filter is typed
@@ -508,7 +588,12 @@ export default function AdminAttendance() {
                     if (appliedFilters.status === 'absent' && count > 0) return false;
                 }
             } else {
-                const didAttend = (student.attendance || []).some(isDateMatchingTarget);
+                const didAttend = (student.attendance || []).some(dateStr => {
+                    const date = new Date(dateStr);
+                    return date.getDate() === targetDay &&
+                           date.getMonth() === targetMonth &&
+                           date.getFullYear() === targetYear;
+                });
 
                 if (appliedFilters.status === 'attended' && !didAttend) return false;
                 if (appliedFilters.status === 'absent' && didAttend) return false;
@@ -519,8 +604,16 @@ export default function AdminAttendance() {
 
         const mappedList = filteredList.map(student => {
             if (isRange) {
-                const attendanceInPeriod = (student.attendance || []).filter(isDateInPeriod);
-                const liturgyInPeriod = (student.liturgyAttendance || []).filter(isDateInPeriod);
+                const attendanceInPeriod = (student.attendance || []).filter(dateStr => {
+                    const date = new Date(dateStr);
+                    const time = date.getTime();
+                    return time >= startLimit.getTime() && time <= endLimit.getTime();
+                });
+                const liturgyInPeriod = (student.liturgyAttendance || []).filter(dateStr => {
+                    const date = new Date(dateStr);
+                    const time = date.getTime();
+                    return time >= startLimit.getTime() && time <= endLimit.getTime();
+                });
                 const confessionsInPeriod = Object.values(student.confessions || {}).filter(c => {
                     if (!c || c.status !== true || !c.date) return false;
                     const time = new Date(c.date).getTime();
@@ -533,7 +626,12 @@ export default function AdminAttendance() {
                     confessionCount: confessionsInPeriod.length
                 };
             } else {
-                const attendedLiturgyToday = (student.liturgyAttendance || []).some(isDateMatchingTarget);
+                const attendedLiturgyToday = (student.liturgyAttendance || []).some(dateStr => {
+                    const date = new Date(dateStr);
+                    return date.getDate() === targetDay &&
+                           date.getMonth() === targetMonth &&
+                           date.getFullYear() === targetYear;
+                });
                 return {
                     ...student,
                     attendedLiturgyToday
@@ -593,6 +691,7 @@ export default function AdminAttendance() {
         return filtered;
     })();
 
+    const days = Array.from({ length: 31 }, (_, i) => i + 1);
     const months = Array.from({ length: 12 }, (_, i) => i + 1);
     const currentYear = new Date().getFullYear();
     const years = [currentYear - 1, currentYear, currentYear + 1, currentYear + 2];
@@ -679,7 +778,7 @@ export default function AdminAttendance() {
                     </button>
                 </div>
                 
-                <div className={`grid grid-cols-1 md:grid-cols-2 gap-4 ${filters.searchMode === 'range' ? 'lg:grid-cols-8' : 'lg:grid-cols-6'}`}>
+                <div className={`grid grid-cols-1 md:grid-cols-2 lg:grid-cols-${filters.searchMode === 'range' ? '8' : '6'} gap-4`}>
                     {/* Status Filter */}
                     <div className="space-y-2">
                         <label className="text-xs font-bold text-slate-500 dark:text-slate-400">حالة المخدوم</label>
@@ -703,8 +802,11 @@ export default function AdminAttendance() {
                                 const nextStage = e.target.value;
                                 setSelectedStage(nextStage);
                                 localStorage.setItem('selectedStageFilter', nextStage);
-                                setSelectedClass('');
-                                localStorage.setItem('selectedClassFilter', '');
+                                const stageCls = nextStage ? (STAGE_CLASS_MAP[nextStage] || []) : allAuthorizedClasses;
+                                const nextValidClasses = allAuthorizedClasses.filter(c => !nextStage || stageCls.includes(c));
+                                const nextClass = (nextValidClasses.length === 1 && !isGeneralAdmin) ? nextValidClasses[0] : '';
+                                setSelectedClass(nextClass);
+                                localStorage.setItem('selectedClassFilter', nextClass);
                             }}
                             disabled={!isGeneralAdmin && allowedStages.length <= 1}
                         >
@@ -726,14 +828,14 @@ export default function AdminAttendance() {
                                 setSelectedClass(nextClass);
                                 localStorage.setItem('selectedClassFilter', nextClass);
                             }}
-                            disabled={!isGeneralAdmin && ((selectedStage ? (STAGE_CLASS_MAP[selectedStage] || []).filter(cls => isGeneralAdmin || allAuthorizedClasses.includes(cls)) : allAuthorizedClasses).length <= 1)}
+                            disabled={!isGeneralAdmin && selectableClasses.length <= 1}
                         >
-                            <option value="">{selectedStage ? 'كل فصول المرحلة' : 'كل الفصول'}</option>
-                            {(
-                                selectedStage 
-                                    ? (STAGE_CLASS_MAP[selectedStage] || []).filter(cls => isGeneralAdmin || allAuthorizedClasses.includes(cls))
-                                    : allAuthorizedClasses
-                            ).map(cls => (
+                            <option value="">
+                                {hasExplicitManagedClasses 
+                                    ? 'كل الفصول المصرح بها' 
+                                    : (selectedStage ? 'كل فصول المرحلة' : 'كل الفصول')}
+                            </option>
+                            {selectableClasses.map(cls => (
                                 <option key={cls} value={cls}>{cls}</option>
                             ))}
                         </select>
@@ -1039,7 +1141,7 @@ export default function AdminAttendance() {
                                                 {student.assignedClass || '—'}
                                             </td>
                                             {!appliedFilters.grade && (
-                                                <td className="p-4 border border-slate-300 dark:border-slate-800 text-center text-sm font-bold text-slate-600 dark:text-slate-400">
+                                                <td className="p-4 border border-slate-300 dark:border-slate-800 text-center text-sm font-bold text-slate-600 dark:text-slate-400 block print:table-cell">
                                                     {student.schoolGrade || '—'}
                                                 </td>
                                             )}

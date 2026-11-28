@@ -16,20 +16,22 @@ import {
   onSnapshot, 
   db 
 } from '../firebase';
-import { useAuth } from '../context/AuthContext';
 import { 
   ShieldCheck, 
   Search, 
   FileSpreadsheet, 
+  Calendar, 
+  User, 
   Activity, 
   Star, 
   Clock, 
   ShoppingBag, 
   Users, 
-  UserCheck,
   Settings, 
   Lock, 
-  RefreshCw
+  RefreshCw,
+  SlidersHorizontal,
+  ChevronDown
 } from 'lucide-react';
 import { exportToExcelGeneric } from '../utils/excelExport';
 import { matchArabicText } from '../utils/arabicSearch';
@@ -41,23 +43,19 @@ const CATEGORY_MAP = {
   [AUDIT_CATEGORIES.ATTENDANCE]: { label: 'الغياب والحضور', icon: Clock, color: 'bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400 border-blue-200 dark:border-blue-800/40' },
   [AUDIT_CATEGORIES.STORE]: { label: 'المتجر والمنتجات', icon: ShoppingBag, color: 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800/40' },
   [AUDIT_CATEGORIES.STUDENTS]: { label: 'شؤون المخدومين', icon: Users, color: 'bg-purple-50 dark:bg-purple-950/40 text-purple-600 dark:text-purple-400 border-purple-200 dark:border-purple-800/40' },
-  [AUDIT_CATEGORIES.SERVANTS]: { label: 'شؤون الخدام', icon: UserCheck, color: 'bg-teal-50 dark:bg-teal-950/40 text-teal-600 dark:text-teal-400 border-teal-200 dark:border-teal-800/40' },
   [AUDIT_CATEGORIES.SETTINGS]: { label: 'الإعدادات والأمان', icon: Settings, color: 'bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 border-rose-200 dark:border-rose-800/40' },
-  [AUDIT_CATEGORIES.SECURITY]: { label: 'الأمان والدخول', icon: Lock, color: 'bg-indigo-50 dark:bg-indigo-950/40 text-indigo-600 dark:text-indigo-400 border-indigo-200 dark:border-indigo-800/40' },
 };
 
 export default function AuditLogTab() {
-  const { isGeneralAdmin } = useAuth();
   const [logs, setLogs] = useState([]);
-  const [loading, setLoading] = useState(Boolean(isGeneralAdmin));
+  const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [dateFilter, setDateFilter] = useState('all'); // 'today' | 'week' | 'month' | 'all'
   const [limitCount, setLimitCount] = useState(150);
 
   useEffect(() => {
-    if (!isGeneralAdmin) return undefined;
-
+    setLoading(true);
     const q = query(
       collection(db, 'audit_logs'),
       orderBy('createdAt', 'desc'),
@@ -91,7 +89,7 @@ export default function AuditLogTab() {
     });
 
     return () => unsubscribe();
-  }, [limitCount, isGeneralAdmin]);
+  }, [limitCount]);
 
   // Filtering Logic
   const filteredLogs = useMemo(() => {
@@ -155,39 +153,20 @@ export default function AuditLogTab() {
       return;
     }
 
-    const headers = [
-      '#',
-      'العملية',
-      'التصنيف',
-      'الخادم الفاعل',
-      'الصفة / الدور',
-      'المستهدف (طالب / عنصر)',
-      'تفاصيل العملية',
-      'التاريخ',
-      'الوقت'
-    ];
+    const exportData = filteredLogs.map((log, idx) => ({
+      '#': idx + 1,
+      'العملية': log.action || 'غير محدد',
+      'التصنيف': CATEGORY_MAP[log.category]?.label || log.category || 'عام',
+      'الخادم الفاعل': log.performerName || 'غير معروف',
+      'الصفة / الدور': log.performerRole || 'مسؤول',
+      'المستهدف (طالب / عنصر)': log.targetName || '-',
+      'تفاصيل العملية': log.details || '-',
+      'التاريخ': log.formattedDate,
+      'الوقت': log.formattedTime
+    }));
 
-    const rows = filteredLogs.map((log, idx) => [
-      idx + 1,
-      log.action || 'غير محدد',
-      CATEGORY_MAP[log.category]?.label || log.category || 'عام',
-      log.performerName || 'غير معروف',
-      log.performerRole || 'مسؤول',
-      log.targetName || '-',
-      log.details || '-',
-      log.formattedDate || '',
-      log.formattedTime || ''
-    ]);
-
-    exportToExcelGeneric(
-      headers,
-      rows,
-      'سجل التدقيق',
-      `سجل_تدقيق_الأنشطة_${new Date().toISOString().split('T')[0]}`
-    );
+    exportToExcelGeneric(exportData, `سجل_تدقيق_الأنشطة_${new Date().toISOString().split('T')[0]}`);
   };
-
-  if (!isGeneralAdmin) return null;
 
   return (
     <div className="space-y-6">
@@ -372,10 +351,7 @@ export default function AuditLogTab() {
         {logs.length >= limitCount && (
           <div className="p-4 text-center border-t border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/20">
             <button
-              onClick={() => {
-                setLoading(true);
-                setLimitCount(prev => prev + 150);
-              }}
+              onClick={() => setLimitCount(prev => prev + 150)}
               className="text-xs font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
             >
               تحميل المزيد من السجلات القديمة...

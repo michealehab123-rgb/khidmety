@@ -1,16 +1,13 @@
 import { useState, useEffect, useMemo } from 'react';
-import { collection, onSnapshot, query, where, runTransaction, db, doc, deleteDoc, setDoc, updateDoc } from '../firebase';
-import { UserPlus, Search, Users, Shield, MapPin, Phone, Lock, Mail, Trash2, Calendar, Check, ClipboardList, FileSpreadsheet } from 'lucide-react';
-import { Link, useLocation } from 'react-router-dom';
+import { collection, addDoc, onSnapshot, query, where, getDocs, db, doc, deleteDoc, setDoc, updateDoc } from '../firebase';
+import { UserPlus, Search, Users, Shield, MapPin, Phone, Hash, Lock, Briefcase, Mail, Trash2, Calendar, Check, ClipboardList, FileSpreadsheet } from 'lucide-react';
+import { Navigate, Link, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { exportToExcelGeneric } from '../utils/excelExport';
+import { exportServantsToExcel, exportToExcelGeneric } from '../utils/excelExport';
 import { matchArabicText } from '../utils/arabicSearch';
-import { STAGE_CLASS_MAP } from '../constants';
-import { normalizeArabic } from '../utils/dashboardHelpers';
-import { logAuditEvent, AUDIT_CATEGORIES } from '../services/auditLogger';
 import { getLastFridayDate } from '../utils/dateHelpers';
 
-const generateWeeks = () => {
+const generateWeeks = (count = 12) => {
     const weeks = [];
     const today = new Date();
     
@@ -83,7 +80,7 @@ const getFridaysInMonth = (year, month) => {
     return fridays;
 };
 
-const weeksList = generateWeeks();
+const weeksList = generateWeeks(12);
 
 const getCleanCreatedAtTime = (s) => {
     if (!s || !s.createdAt) return 0;
@@ -107,36 +104,53 @@ const isServantActiveInWeek = (s, fridayStr) => {
     
     const parts = fridayStr.split('-');
     const friday = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+    // Set to the end of Friday (23:59:59.999)
     friday.setHours(23, 59, 59, 999);
     
     return createdTime <= friday.getTime();
+};
+
+const STAGE_CLASS_MAP = {
+  'ابتدائي': [
+    'حضانة/ملائكة',
+    'أولى ابتدائى',
+    'ثانية ابتدائى',
+    'ثالثة ابتدائى',
+    'رابعة ابتدائى',
+    'خامسة ابتدائى',
+    'سادسة ابتدائي'
+  ],
+  'اعدادي': [
+    'اولي اعدادي',
+    'تانيه اعدادي',
+    'تالته اعدادي'
+  ],
+  'ثانوي': [
+    'اولي ثانوي',
+    'تانيه ثانوي',
+    'تالته ثانوي'
+  ]
+};
+
+const normalizeArabic = (str) => {
+    if (!str) return '';
+    return str
+        .replace(/[أإآا]/g, 'ا')
+        .replace(/[ىي]/g, 'ي')
+        .replace(/[ةه]/g, 'ه')
+        .trim();
 };
 
 const calculateFirstAvailableCode = (servantsList) => {
     let newCode = 4001;
     const existingCodes = servantsList
         .filter(s => s.status !== 'rejected' && s.status !== 'deleted')
-        .map(s => Number(s.code || s.servantCode))
+        .map(s => Number(s.code || s.servantCode || s.id))
         .filter(Boolean);
     while (existingCodes.includes(newCode)) {
         newCode++;
     }
     return String(newCode);
-};
-
-const getServantAssignedLabel = (sv) => {
-    if (!sv) return '—';
-    const roleNorm = normalizeArabic(sv.role || '');
-    if (roleNorm.includes('مرحله')) {
-        if (Array.isArray(sv.managedClasses) && sv.managedClasses.length > 0) {
-            return sv.managedClasses.join('، ');
-        }
-        return sv.assignedStage ? `كل فصول (${sv.assignedStage})` : 'أمين مرحلة';
-    }
-    if (Array.isArray(sv.myClasses) && sv.myClasses.length > 0) {
-        return sv.myClasses.join('، ');
-    }
-    return sv.assignedClass || sv.assignment || '—';
 };
 
 export default function AdminServants() {
@@ -160,25 +174,11 @@ export default function AdminServants() {
     const [pendingLoading, setPendingLoading] = useState(true);
     const [isRegOpen, setIsRegOpen] = useState(true);
 
-    const nextAvailableCode = useMemo(() => calculateFirstAvailableCode(allServants), [allServants]);
-    const actorName = typeof servant?.name === 'object' ? servant?.name?.name : servant?.name;
-    const performerName = actorName || user?.email || 'مسؤول';
-    const performerId = servant?.id || user?.uid || 'system';
-    const performerRole = servant?.role || (isGeneralAdmin ? 'أمين عام' : 'خادم');
-
     const handleApprove = async (id) => {
         try {
-            const target = pendingServants.find(p => p.id === id);
-            await updateDoc(doc(db, 'servants', id), { status: 'approved' });
-            logAuditEvent({
-                action: 'قبول طلب تسجيل خادم',
-                category: AUDIT_CATEGORIES.SERVANTS,
-                details: `تمت الموافقة على انضمام الخادم "${target?.name || id}" (كود: ${target?.code || id})`,
-                targetName: target?.name || id,
-                targetId: id,
-                performerName,
-                performerId,
-                performerRole
+            await updateDoc(doc(db, 'servants', id), { 
+                status: 'approved',
+                isActive: true
             });
             alert('تم قبول الخادم وتفعيل الحساب بنجاح ✅');
         } catch (error) {
@@ -191,18 +191,7 @@ export default function AdminServants() {
         const confirmReject = window.confirm("هل أنت متأكد من رفض هذا الطلب وحذفه نهائياً؟");
         if (!confirmReject) return;
         try {
-            const target = pendingServants.find(p => p.id === id);
             await deleteDoc(doc(db, 'servants', id));
-            logAuditEvent({
-                action: 'رفض طلب تسجيل خادم',
-                category: AUDIT_CATEGORIES.SERVANTS,
-                details: `تم رفض وحذف طلب تسجيل الخادم "${target?.name || id}" (كود: ${target?.code || id})`,
-                targetName: target?.name || id,
-                targetId: id,
-                performerName,
-                performerId,
-                performerRole
-            });
             alert('تم رفض وحذف طلب تسجيل الخادم نهائياً ❌');
         } catch (error) {
             console.error("Error rejecting servant:", error);
@@ -212,20 +201,9 @@ export default function AdminServants() {
 
     const handleToggleRegistration = async () => {
         try {
-            const nextState = !isRegOpen;
             await setDoc(doc(db, 'settings', 'registration'), {
-                isRegistrationOpen: nextState
+                isRegistrationOpen: !isRegOpen
             }, { merge: true });
-            logAuditEvent({
-                action: nextState ? 'فتح تسجيل الخدام الجدد' : 'إغلاق تسجيل الخدام الجدد',
-                category: AUDIT_CATEGORIES.SETTINGS,
-                details: `تم ${nextState ? 'فتح' : 'إغلاق'} رابط تسجيل الخدام الجدد`,
-                targetName: 'إعدادات التسجيل',
-                targetId: 'registration',
-                performerName,
-                performerId,
-                performerRole
-            });
         } catch (error) {
             console.error("Error toggling registration:", error);
             alert("حدث خطأ أثناء تعديل إعدادات التسجيل");
@@ -235,7 +213,12 @@ export default function AdminServants() {
     // Resolve Stage Admin / Class Servant
     const roleNorm = servant?.role ? normalizeArabic(servant.role) : '';
     const isStageServant = roleNorm === 'امين مرحله';
+    const isClassServant = roleNorm === 'امين فصل' || roleNorm === 'خادم فصل' || roleNorm === 'خادم';
     const isAuthorized = isGeneralAdmin || isStageServant;
+
+    // Resolve Stage Admin's stage scope
+    const rawStage = servant ? (servant.assignedStage || servant.grade || '') : '';
+    const normalizedRawStage = normalizeArabic(rawStage);
 
     const allowedStages = useMemo(() => {
         if (isGeneralAdmin) return Object.keys(STAGE_CLASS_MAP);
@@ -245,11 +228,10 @@ export default function AdminServants() {
             if (stages.length > 0) return stages;
         }
         const rawStage = servant.assignedStage || servant.grade || '';
-        const normRawStage = normalizeArabic(rawStage);
         const stages = [];
-        if (normRawStage.includes('ابتدائي')) stages.push('ابتدائي');
-        if (normRawStage.includes('اعدادي')) stages.push('اعدادي');
-        if (normRawStage.includes('ثانوي')) stages.push('ثانوي');
+        if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) stages.push('ابتدائي');
+        if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) stages.push('اعدادي');
+        if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) stages.push('ثانوي');
         
         const allClasses = [
             ...(Array.isArray(servant.managedClasses) ? servant.managedClasses : []),
@@ -267,24 +249,70 @@ export default function AdminServants() {
         return stages.length > 0 ? stages : Object.keys(STAGE_CLASS_MAP);
     }, [isGeneralAdmin, servant, authorizedClasses]);
 
-    const myStage = allowedStages[0] || 'الكل';
+    let myStage = allowedStages[0] || 'الكل';
+
+    const hasExplicitManagedClasses = useMemo(() => {
+        if (!servant || !isStageServant) return false;
+        const parseField = (field) => {
+            if (!field) return [];
+            if (Array.isArray(field)) {
+                return field.flatMap(item => typeof item === 'string' ? item.split(',').map(c => c.trim()) : [item]);
+            }
+            if (typeof field === 'string') {
+                return field.split(',').map(c => c.trim());
+            }
+            return [field];
+        };
+        const explicit = [
+            ...parseField(servant.managedClasses),
+            ...parseField(servant.myClasses),
+            ...parseField(servant.assignedClasses),
+            ...(servant.assignedClass ? parseField(servant.assignedClass) : []),
+            ...(servant.assignment ? parseField(servant.assignment) : [])
+        ].filter(Boolean);
+        return explicit.length > 0;
+    }, [servant, isStageServant]);
 
     const allAuthorizedClasses = useMemo(() => {
         if (isGeneralAdmin) return Object.values(STAGE_CLASS_MAP).flat();
         if (!servant) return [];
+
+        const parseField = (field) => {
+            if (!field) return [];
+            if (Array.isArray(field)) {
+                return field.flatMap(item => typeof item === 'string' ? item.split(',').map(c => c.trim()) : [item]);
+            }
+            if (typeof field === 'string') {
+                return field.split(',').map(c => c.trim());
+            }
+            return [field];
+        };
+
         if (isStageServant) {
-            const managed = Array.isArray(servant.managedClasses) && servant.managedClasses.length > 0
-                ? servant.managedClasses
-                : [];
-            if (managed.length > 0) return managed;
+            const explicit = [
+                ...parseField(servant.managedClasses),
+                ...parseField(servant.myClasses),
+                ...parseField(servant.assignedClasses),
+                ...(servant.assignedClass ? parseField(servant.assignedClass) : []),
+                ...(servant.assignment ? parseField(servant.assignment) : [])
+            ].filter(Boolean);
+            const uniqueExplicit = [...new Set(explicit)];
+            if (uniqueExplicit.length > 0) return uniqueExplicit;
             return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
         }
+
         const myClassesList = authorizedClasses && authorizedClasses.length > 0
             ? authorizedClasses
-            : (servant.myClasses && servant.myClasses.length > 0
-                ? servant.myClasses
-                : (servant.assignedClass || servant.assignment ? [servant.assignedClass || servant.assignment] : []));
-        if (myClassesList.length > 0) return myClassesList;
+            : [
+                ...parseField(servant.myClasses),
+                ...parseField(servant.managedClasses),
+                ...parseField(servant.assignedClasses),
+                ...(servant.assignedClass ? parseField(servant.assignedClass) : []),
+                ...(servant.assignment ? parseField(servant.assignment) : [])
+            ].filter(Boolean);
+
+        const uniqueClasses = [...new Set(myClassesList)];
+        if (uniqueClasses.length > 0) return uniqueClasses;
         return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
     }, [isGeneralAdmin, servant, isStageServant, allowedStages, authorizedClasses]);
     
@@ -295,26 +323,26 @@ export default function AdminServants() {
         birthDate: '',
         code: '',
         password: '',
-        role: 'امين فصل',
+        role: 'خادم فصل',
         assignedStage: '',
         assignedStages: [],
         assignedClass: '',
         managedClasses: [],
-        myClasses: []
+        myClasses: [],
+        openingService: false
     });
 
-    // Auto-populate stage for Stage Servant on initial scope resolution
+    // Auto-populate stage for Stage Servant
     useEffect(() => {
         if (isStageServant && allowedStages.length > 0) {
-            setFormData(prev => {
-                if (prev.assignedStages && prev.assignedStages.length > 0) return prev;
-                return {
-                    ...prev,
-                    assignedStage: allowedStages.join(' - '),
-                    assignedStages: allowedStages
-                };
-            });
-            setSelectedStage(prev => prev || (allowedStages.length === 1 ? allowedStages[0] : ''));
+            setFormData(prev => ({
+                ...prev,
+                assignedStage: allowedStages.join(' - '),
+                assignedStages: allowedStages
+            }));
+            if (!selectedStage) {
+                setSelectedStage(allowedStages.length === 1 ? allowedStages[0] : '');
+            }
         }
     }, [isStageServant, allowedStages]);
 
@@ -329,21 +357,41 @@ export default function AdminServants() {
         }
     }, [location]);
 
-    const authorizedClassesKey = useMemo(() => allAuthorizedClasses.join(','), [allAuthorizedClasses]);
-    const allowedStagesKey = useMemo(() => allowedStages.join(','), [allowedStages]);
+    const authorizedClassesStr = (allAuthorizedClasses || []).join(',');
+    
+
 
     useEffect(() => {
-        if (loading) return;
-        if (!isGeneralAdmin && !servant) return;
-        if (!isAuthorized) return;
+        // Gate 1: Check Auth loading
+        if (loading) {
+            console.log("AdminServants Fetch -> Auth is still loading, bypassing listener setup.");
+            return;
+        }
+
+        // Gate 2: If we are not General Admin, servant must be resolved
+        if (!isGeneralAdmin && !servant) {
+            console.log("AdminServants Fetch -> Servant data is undefined, bypassing listener setup.");
+            return;
+        }
+
+        // Gate 3: Check authorization
+        if (!isAuthorized) {
+            console.log("AdminServants Fetch -> User is not authorized, bypassing listener setup.");
+            return;
+        }
+
+        console.log("AdminServants Fetch -> Subscribing to 'servants' collection. Admin Stage:", myStage);
 
         const servantsRef = collection(db, 'servants');
 
         const unsub = onSnapshot(servantsRef, (snapshot) => {
-            const allList = snapshot.docs.map(d => {
-                const data = d.data();
+            console.log("AdminServants Fetch -> Total fetched from Firestore:", snapshot.size, "Admin Stage:", myStage);
+
+            const allList = snapshot.docs.map(doc => {
+                const data = doc.data();
+                // Sanitize name if it's an object
                 const sanitizedName = typeof data.name === 'object' ? data.name.name : data.name;
-                return { id: d.id, ...data, name: sanitizedName || '' };
+                return { id: doc.id, ...data, name: sanitizedName || '' };
             });
 
             setAllServants(allList);
@@ -352,26 +400,61 @@ export default function AdminServants() {
 
             // Client-Side Scoped Filtering for Stage/Class Admins
             if (!isGeneralAdmin) {
-                const myAuthorizedNorm = allAuthorizedClasses.map(normalizeArabic);
-                const allowedStagesNorm = allowedStages.map(normalizeArabic);
-                list = list.filter(s => {
-                    const sRoleNorm = normalizeArabic(s.role || '');
-                    if (sRoleNorm.includes('مرحله') || sRoleNorm.includes('امين عام')) return false;
+                const myAuthorizedNorm = allAuthorizedClasses.map(c => normalizeArabic(c));
+                const allowedStagesNorm = allowedStages.map(s => normalizeArabic(s));
 
+                const parseField = (field) => {
+                    if (!field) return [];
+                    if (Array.isArray(field)) {
+                        return field.flatMap(item => typeof item === 'string' ? item.split(',').map(c => c.trim()) : [item]);
+                    }
+                    if (typeof field === 'string') {
+                        return field.split(',').map(c => c.trim());
+                    }
+                    return [field];
+                };
+
+                list = list.filter(s => {
                     const sStage = s.assignedStage || s.grade || '';
                     const sStages = Array.isArray(s.assignedStages) ? s.assignedStages : (sStage ? sStage.split(/[-–—,،]/).map(x => x.trim()) : []);
                     const stageMatch = sStages.some(st => allowedStagesNorm.includes(normalizeArabic(st)));
 
-                    const sClasses = s.myClasses || (s.assignedClass ? [s.assignedClass] : []);
-                    const sClassesNorm = sClasses.map(normalizeArabic);
-                    const sManagedNorm = (s.managedClasses || []).map(normalizeArabic);
-                    const allServantClassesNorm = [...sClassesNorm, ...sManagedNorm];
-                    
-                    return stageMatch || allServantClassesNorm.some(cls => myAuthorizedNorm.includes(cls));
+                    const sClasses = [
+                        ...parseField(s.managedClasses),
+                        ...parseField(s.myClasses),
+                        ...parseField(s.openingClasses),
+                        ...parseField(s.assignedClasses),
+                        ...(s.assignedClass ? parseField(s.assignedClass) : []),
+                        ...(s.assignment ? parseField(s.assignment) : [])
+                    ].filter(Boolean);
+
+                    const allServantClassesNorm = sClasses.map(c => normalizeArabic(c));
+                    const hasClassMatch = allServantClassesNorm.some(cls => myAuthorizedNorm.includes(cls));
+
+                    const isStageLeader = normalizeArabic(s.role || '').includes('مرحله');
+                    const isGeneralStageLeader = isStageLeader && sClasses.length === 0;
+                    if (hasExplicitManagedClasses) {
+                        return hasClassMatch || (isGeneralStageLeader && stageMatch);
+                    }
+
+                    return stageMatch || hasClassMatch;
                 });
             }
 
             setServants(list);
+            
+            // Auto code assignment
+            const nextCode = calculateFirstAvailableCode(allList);
+            setFormData(prev => ({ 
+                ...prev, 
+                code: prev.code || nextCode, 
+                password: prev.password || nextCode,
+                assignedStage: prev.assignedStage || (isStageServant && myStage !== 'الكل' ? myStage : ''),
+                assignedStages: (prev.assignedStages && prev.assignedStages.length > 0)
+                    ? prev.assignedStages
+                    : (isStageServant && myStage !== 'الكل' ? [myStage] : (prev.assignedStage ? [prev.assignedStage] : []))
+            }));
+
             setServantsLoading(false);
         }, (error) => {
             console.error("Error fetching servants:", error);
@@ -379,21 +462,7 @@ export default function AdminServants() {
         });
 
         return () => unsub();
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [servant?.id, isGeneralAdmin, isAuthorized, loading, myStage, authorizedClassesKey, allowedStagesKey]);
-
-    // Keep add-form code synced only when user hasn't customized password
-    useEffect(() => {
-        setFormData(prev => {
-            const wasDefaultPassword = !prev.password || prev.password === prev.code;
-            if (prev.code === nextAvailableCode && !wasDefaultPassword) return prev;
-            return {
-                ...prev,
-                code: nextAvailableCode,
-                password: wasDefaultPassword ? nextAvailableCode : prev.password
-            };
-        });
-    }, [nextAvailableCode]);
+    }, [servant, isGeneralAdmin, isAuthorized, loading, myStage, authorizedClassesStr, hasExplicitManagedClasses, allowedStages]);
 
     // 1. Listen to registration settings
     useEffect(() => {
@@ -413,29 +482,50 @@ export default function AdminServants() {
         if (!isAuthorized) return;
         const q = query(collection(db, 'servants'), where('status', '==', 'pending'));
         const unsub = onSnapshot(q, (snapshot) => {
-            let list = snapshot.docs.map(d => {
-                const data = d.data();
+            let list = snapshot.docs.map(doc => {
+                const data = doc.data();
                 const sanitizedName = typeof data.name === 'object' ? data.name.name : data.name;
-                return { id: d.id, ...data, name: sanitizedName || '' };
+                return { id: doc.id, ...data, name: sanitizedName || '' };
             });
             // Client-Side Scoped Filtering for Stage Admins
             if (!isGeneralAdmin) {
-                const myAuthorizedNorm = allAuthorizedClasses.map(normalizeArabic);
-                const allowedStagesNorm = allowedStages.map(normalizeArabic);
-                list = list.filter(s => {
-                    const sRoleNorm = normalizeArabic(s.role || '');
-                    if (sRoleNorm.includes('مرحله')) return false;
+                const myAuthorizedNorm = allAuthorizedClasses.map(c => normalizeArabic(c));
+                const allowedStagesNorm = allowedStages.map(s => normalizeArabic(s));
 
+                const parseField = (field) => {
+                    if (!field) return [];
+                    if (Array.isArray(field)) {
+                        return field.flatMap(item => typeof item === 'string' ? item.split(',').map(c => c.trim()) : [item]);
+                    }
+                    if (typeof field === 'string') {
+                        return field.split(',').map(c => c.trim());
+                    }
+                    return [field];
+                };
+
+                list = list.filter(s => {
                     const sStage = s.assignedStage || s.grade || '';
                     const sStages = Array.isArray(s.assignedStages) ? s.assignedStages : (sStage ? sStage.split(/[-–—,،]/).map(x => x.trim()) : []);
                     const stageMatch = sStages.some(st => allowedStagesNorm.includes(normalizeArabic(st)));
 
-                    const sClasses = s.myClasses || (s.assignedClass ? [s.assignedClass] : []);
-                    const sClassesNorm = sClasses.map(normalizeArabic);
-                    const sManagedNorm = (s.managedClasses || []).map(normalizeArabic);
-                    const allServantClassesNorm = [...sClassesNorm, ...sManagedNorm];
-                    
-                    return stageMatch || allServantClassesNorm.some(cls => myAuthorizedNorm.includes(cls));
+                    const sClasses = [
+                        ...parseField(s.managedClasses),
+                        ...parseField(s.myClasses),
+                        ...parseField(s.openingClasses),
+                        ...parseField(s.assignedClasses),
+                        ...(s.assignedClass ? parseField(s.assignedClass) : []),
+                        ...(s.assignment ? parseField(s.assignment) : [])
+                    ].filter(Boolean);
+
+                    const allServantClassesNorm = sClasses.map(c => normalizeArabic(c));
+                    const hasClassMatch = allServantClassesNorm.some(cls => myAuthorizedNorm.includes(cls));
+
+                    // If stage coordinator is restricted to specific classes, ONLY show requests for those classes
+                    if (hasExplicitManagedClasses) {
+                        return hasClassMatch;
+                    }
+
+                    return stageMatch || hasClassMatch;
                 });
             }
             setPendingServants(list);
@@ -445,180 +535,7 @@ export default function AdminServants() {
             setPendingLoading(false);
         });
         return () => unsub();
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [isAuthorized, isGeneralAdmin, authorizedClassesKey, allowedStagesKey]);
-
-    // Move ALL useMemo hooks BEFORE early returns (Rules of Hooks!)
-    const filteredServants = useMemo(() => servants.filter(s => {
-        if (searchTerm && searchTerm.trim()) {
-            const combinedText = [s.name, s.code, s.phone, ...(s.phones || [])].filter(Boolean).join(' ');
-            if (!matchArabicText(searchTerm, combinedText)) return false;
-        }
-
-        if (selectedStage) {
-            const sStage = s.assignedStage || s.grade || '';
-            const sStages = Array.isArray(s.assignedStages) ? s.assignedStages : (sStage ? sStage.split(/[-–—,،]/).map(x => x.trim()) : []);
-            const match = sStages.some(st => normalizeArabic(st).includes(normalizeArabic(selectedStage))) || normalizeArabic(sStage).includes(normalizeArabic(selectedStage));
-            if (!match) return false;
-        }
-        if (selectedClass) {
-            const sClasses = s.myClasses || (s.assignedClass ? [s.assignedClass] : []);
-            const isManaged = s.managedClasses?.includes(selectedClass);
-            const isAssigned = sClasses.includes(selectedClass);
-            if (!isManaged && !isAssigned) return false;
-        }
-
-        return true;
-    }), [servants, searchTerm, selectedStage, selectedClass]);
-
-    const currentFridaysOfMonth = useMemo(() => {
-        return getFridaysInMonth(selectedYear, selectedMonth);
-    }, [selectedYear, selectedMonth]);
-
-    const followUpActiveServants = useMemo(() => {
-        if (activeTab !== 'followup') return [];
-
-        return filteredServants.filter(s => {
-            if (reportType === 'weekly') {
-                return isServantActiveInWeek(s, selectedWeekKey);
-            }
-            return currentFridaysOfMonth.some(fKey => isServantActiveInWeek(s, fKey));
-        });
-    }, [filteredServants, activeTab, reportType, selectedWeekKey, currentFridaysOfMonth]);
-
-    const followUpFilteredServants = useMemo(() => {
-        if (followUpFilter === 'all') return followUpActiveServants;
-
-        return followUpActiveServants.filter(s => {
-            if (reportType === 'weekly') {
-                const fData = s.weeklyFollowUp?.[selectedWeekKey] || {};
-                switch (followUpFilter) {
-                    case 'liturgy_attended': return fData.attendanceLiturgy === true;
-                    case 'liturgy_absent': return fData.attendanceLiturgy !== true;
-                    case 'service_attended': return fData.attendanceService === true;
-                    case 'service_absent': return fData.attendanceService !== true;
-                    case 'meeting_attended': return fData.attendanceMeeting === true;
-                    case 'meeting_absent': return fData.attendanceMeeting !== true;
-                    case 'prep_completed': return fData.preparation === true;
-                    case 'prep_absent': return fData.preparation !== true;
-                    default: return true;
-                }
-            }
-            const servantActiveFridays = currentFridaysOfMonth.filter(fKey => isServantActiveInWeek(s, fKey));
-            let attService = 0;
-            let attLiturgy = 0;
-            let attMeeting = 0;
-            let prepLesson = 0;
-
-            servantActiveFridays.forEach(fKey => {
-                const fData = s.weeklyFollowUp?.[fKey] || {};
-                if (fData.attendanceService) attService++;
-                if (fData.attendanceLiturgy) attLiturgy++;
-                if (fData.attendanceMeeting) attMeeting++;
-                if (fData.preparation) prepLesson++;
-            });
-
-            switch (followUpFilter) {
-                case 'liturgy_attended': return attLiturgy > 0;
-                case 'liturgy_absent': return attLiturgy === 0;
-                case 'service_attended': return attService > 0;
-                case 'service_absent': return attService === 0;
-                case 'meeting_attended': return attMeeting > 0;
-                case 'meeting_absent': return attMeeting === 0;
-                case 'prep_completed': return prepLesson > 0;
-                case 'prep_absent': return prepLesson === 0;
-                default: return true;
-            }
-        });
-    }, [followUpActiveServants, reportType, selectedWeekKey, currentFridaysOfMonth, followUpFilter]);
-
-    const followUpStats = useMemo(() => {
-        const totalServants = followUpActiveServants.length;
-        if (totalServants === 0) {
-            return { service: 0, liturgy: 0, meeting: 0, prep: 0, details: {} };
-        }
-
-        if (reportType === 'weekly') {
-            let serviceCount = 0;
-            let liturgyCount = 0;
-            let meetingCount = 0;
-            let prepCount = 0;
-            
-            followUpActiveServants.forEach(s => {
-                const data = s.weeklyFollowUp?.[selectedWeekKey] || {};
-                if (data.attendanceService) serviceCount++;
-                if (data.attendanceLiturgy) liturgyCount++;
-                if (data.attendanceMeeting) meetingCount++;
-                if (data.preparation) prepCount++;
-            });
-            
-            return {
-                service: Math.round((serviceCount / totalServants) * 100),
-                liturgy: Math.round((liturgyCount / totalServants) * 100),
-                meeting: Math.round((meetingCount / totalServants) * 100),
-                prep: Math.round((prepCount / totalServants) * 100),
-                details: {
-                    service: `${serviceCount} من ${totalServants}`,
-                    liturgy: `${liturgyCount} من ${totalServants}`,
-                    meeting: `${meetingCount} من ${totalServants}`,
-                    prep: `${prepCount} من ${totalServants}`
-                }
-            };
-        }
-        const fridaysCount = currentFridaysOfMonth.length;
-        if (fridaysCount === 0) {
-            return { service: 0, liturgy: 0, meeting: 0, prep: 0, details: {} };
-        }
-        
-        let serviceCount = 0;
-        let liturgyCount = 0;
-        let meetingCount = 0;
-        let prepCount = 0;
-        let totalPossible = 0;
-        
-        followUpActiveServants.forEach(s => {
-            const servantActiveFridays = currentFridaysOfMonth.filter(fKey => isServantActiveInWeek(s, fKey));
-            totalPossible += servantActiveFridays.length;
-            
-            servantActiveFridays.forEach(fKey => {
-                const data = s.weeklyFollowUp?.[fKey] || {};
-                if (data.attendanceService) serviceCount++;
-                if (data.attendanceLiturgy) liturgyCount++;
-                if (data.attendanceMeeting) meetingCount++;
-                if (data.preparation) prepCount++;
-            });
-        });
-        
-        if (totalPossible === 0) {
-            return { service: 0, liturgy: 0, meeting: 0, prep: 0, details: {} };
-        }
-
-        return {
-            service: Math.round((serviceCount / totalPossible) * 100),
-            liturgy: Math.round((liturgyCount / totalPossible) * 100),
-            meeting: Math.round((meetingCount / totalPossible) * 100),
-            prep: Math.round((prepCount / totalPossible) * 100),
-            details: {
-                service: `${serviceCount} من ${totalPossible}`,
-                liturgy: `${liturgyCount} من ${totalPossible}`,
-                meeting: `${meetingCount} من ${totalPossible}`,
-                prep: `${prepCount} من ${totalPossible}`
-            }
-        };
-    }, [followUpActiveServants, selectedWeekKey, reportType, currentFridaysOfMonth]);
-
-    const availableClasses = useMemo(() => {
-        const formStages = (formData.assignedStages && formData.assignedStages.length > 0)
-            ? formData.assignedStages
-            : (formData.assignedStage ? [formData.assignedStage] : (isGeneralAdmin ? [] : allowedStages));
-        
-        if (formStages.length > 0) {
-            const stageClasses = formStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
-            if (isGeneralAdmin) return stageClasses;
-            return stageClasses.filter(c => allAuthorizedClasses.includes(c));
-        }
-        return isGeneralAdmin ? Object.values(STAGE_CLASS_MAP).flat() : allAuthorizedClasses;
-    }, [isGeneralAdmin, formData.assignedStages, formData.assignedStage, allowedStages, allAuthorizedClasses]);
+    }, [isAuthorized, isGeneralAdmin, authorizedClassesStr, hasExplicitManagedClasses, allowedStages]);
 
     if (loading) {
         return (
@@ -632,13 +549,13 @@ export default function AdminServants() {
     if (!isAuthorized) {
         return (
             <div className="min-h-[70vh] flex flex-col items-center justify-center p-4">
-                <div className="bg-white dark:bg-[#1e293b] p-8 md:p-12 rounded-3xl shadow-xl border border-red-100 dark:border-red-955/30 max-w-md w-full text-center space-y-6 animate-in fade-in zoom-in-95 duration-300">
-                    <div className="w-20 h-20 bg-red-50 dark:bg-red-955/20 text-red-500 rounded-2xl flex items-center justify-center mx-auto shadow-inner">
+                <div className="bg-white dark:bg-[#1e293b] p-8 md:p-12 rounded-3xl shadow-xl border border-red-100 dark:border-red-950/30 max-w-md w-full text-center space-y-6 animate-in fade-in zoom-in-95 duration-300">
+                    <div className="w-20 h-20 bg-red-50 dark:bg-red-950/20 text-red-500 rounded-2xl flex items-center justify-center mx-auto shadow-inner">
                         <Shield className="w-12 h-12" />
                     </div>
                     <div className="space-y-2">
                         <h2 className="text-2xl font-black text-slate-800 dark:text-slate-100">وصول غير مصرح به</h2>
-                        <p className="text-slate-550 dark:text-slate-400 font-medium leading-relaxed">
+                        <p className="text-slate-500 dark:text-slate-400 font-medium leading-relaxed">
                             عذراً، هذه الصفحة مخصصة للمشرفين وأمناء المراحل فقط. لا تملك الصلاحيات الكافية لاستعراض بيانات الخدام.
                         </p>
                     </div>
@@ -668,7 +585,8 @@ export default function AdminServants() {
             password: nextCode,
             assignedClass: '',
             managedClasses: [],
-            myClasses: []
+            myClasses: [],
+            openingService: false
         }));
     };
 
@@ -722,113 +640,117 @@ export default function AdminServants() {
     const handleAddServant = async (e) => {
         e.preventDefault();
         
-        const selectedStagesList = isGeneralAdmin 
-            ? ((formData.assignedStages && formData.assignedStages.length > 0) 
-                ? formData.assignedStages 
-                : (formData.assignedStage ? [formData.assignedStage] : []))
-            : ((formData.assignedStages && formData.assignedStages.length > 0)
-                ? formData.assignedStages.filter(st => allowedStages.includes(st))
-                : allowedStages);
+        // Basic Validation
+        const formStages = (formData.assignedStages && formData.assignedStages.length > 0)
+            ? formData.assignedStages
+            : (formData.assignedStage ? [formData.assignedStage] : []);
 
-        if (!formData.name || !formData.password || selectedStagesList.length === 0) {
+        const candidateStages = formStages.length > 0 
+            ? formStages 
+            : (allowedStages.length > 0 ? allowedStages : (myStage && myStage !== 'الكل' ? [myStage] : []));
+
+        const selectedStagesList = isGeneralAdmin
+            ? candidateStages
+            : candidateStages.filter(st => allowedStages.includes(st) || st === myStage);
+
+        const finalStages = selectedStagesList.length > 0 
+            ? selectedStagesList 
+            : (!isGeneralAdmin && allowedStages.length > 0 ? allowedStages : []);
+
+        if (!formData.name || !formData.password || finalStages.length === 0) {
             alert('برجاء ملء الحقول الأساسية وتحديد المرحلة الدراسية بشكل صحيح (الاسم، كلمة المرور، المرحلة)');
             return;
         }
 
-        const finalStage = selectedStagesList.join(' - ');
+        if ((formData.role === 'خادم فصل' || formData.role === 'امين فصل') && (!formData.myClasses || formData.myClasses.length === 0) && !formData.openingService) {
+            alert('برجاء تحديد الفصول المسؤول عنها الخادم أو اختيار خدمة افتتاحية 🏫');
+            return;
+        }
+
+        const finalStage = finalStages.join(' - ');
 
         try {
-            let candidateNum = Number(nextAvailableCode) || 4001;
-            let assignedCode = '';
+            // Fetch all existing servants to guarantee fresh gap check
+            const servantsSnap = await getDocs(collection(db, 'servants'));
+            const servantsList = servantsSnap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
 
-            const isPasswordDefault = formData.password === formData.code;
+            // Dynamically calculate the first available code
+            const finalCode = calculateFirstAvailableCode(servantsList);
 
-            for (let attempt = 0; attempt < 25; attempt++) {
-                const tryCode = String(candidateNum);
-                const finalPassword = isPasswordDefault ? tryCode : formData.password;
+            // Check if there is an existing rejected or deleted servant with this code
+            const rejectedServant = servantsList.find(s => 
+                String(s.code || s.servantCode || s.id) === String(finalCode) && 
+                (s.status === 'rejected' || s.status === 'deleted')
+            );
 
-                const payload = {
-                    name: formData.name.trim(),
-                    phone: formData.phone,
-                    address: formData.address,
-                    birthDate: formData.birthDate || '',
-                    code: tryCode,
-                    email: `${tryCode}@church.com`,
-                    password: finalPassword,
-                    role: formData.role,
-                    assignedStage: finalStage,
-                    assignedStages: selectedStagesList,
-                    grade: finalStage,
-                    status: 'approved',
-                    createdAt: new Date().toISOString()
-                };
-
-                if (formData.role === 'امين مرحله') {
-                    payload.managedClasses = formData.managedClasses || [];
-                    payload.assignedClass = '';
-                    payload.assignment = '';
-                    payload.myClasses = [];
-                } else {
-                    payload.myClasses = formData.myClasses || [];
-                    payload.assignedClass = formData.myClasses?.[0] || '';
-                    payload.assignment = formData.myClasses?.[0] || '';
-                    payload.managedClasses = [];
-                }
-
+            if (rejectedServant) {
+                console.log("Found rejected servant in firestore with code", finalCode, ". Deleting document to avoid duplicate...");
                 try {
-                    await runTransaction(db, async (transaction) => {
-                        const targetRef = doc(db, 'servants', tryCode);
-                        const existingSnap = await transaction.get(targetRef);
-                        if (existingSnap.exists()) {
-                            const existingStatus = existingSnap.data().status;
-                            if (existingStatus !== 'rejected' && existingStatus !== 'deleted') {
-                                throw new Error('CODE_TAKEN');
-                            }
-                        }
-                        transaction.set(targetRef, payload);
-                    });
-                    assignedCode = tryCode;
-                    break;
-                } catch (txErr) {
-                    if (txErr.message === 'CODE_TAKEN') {
-                        candidateNum++;
-                        continue;
-                    }
-                    throw txErr;
+                    await deleteDoc(doc(db, 'servants', rejectedServant.id));
+                } catch (err) {
+                    console.error("Error deleting rejected servant document:", err);
                 }
             }
 
-            if (!assignedCode) {
-                throw new Error('تعذر العثور على كود متاح في النظام');
+            const autoGeneratedEmail = `${finalCode}@church.com`;
+
+            // If they didn't customize the password, update it to match the new code
+            const isPasswordDefault = formData.password === formData.code;
+            const finalPassword = isPasswordDefault ? finalCode : formData.password;
+
+            const payload = {
+                name: formData.name.trim(),
+                phone: (formData.phone || '').trim(),
+                address: (formData.address || '').trim(),
+                birthDate: formData.birthDate || '',
+                code: finalCode,
+                email: autoGeneratedEmail,
+                password: finalPassword,
+                role: formData.role,
+                assignedStage: finalStage,
+                assignedStages: finalStages,
+                grade: finalStage, // Backward compatibility
+                openingService: Boolean(formData.openingService),
+                openingClasses: formData.openingService ? (formData.openingClasses || []) : [],
+                status: 'approved',
+                isActive: true,
+                createdAt: new Date().toISOString()
+            };
+
+            if (formData.role === 'امين مرحله') {
+                payload.managedClasses = formData.managedClasses || [];
+                payload.assignedClass = '';
+                payload.assignment = '';
+                payload.myClasses = [];
+            } else {
+                payload.myClasses = formData.myClasses || [];
+                payload.assignedClass = formData.myClasses?.[0] || '';
+                payload.assignment = formData.myClasses?.[0] || ''; // Backward compatibility
+                payload.managedClasses = [];
             }
 
-            logAuditEvent({
-                action: 'إضافة خادم جديد',
-                category: AUDIT_CATEGORIES.SERVANTS,
-                details: `تمت إضافة الخادم "${formData.name}" بكود ${assignedCode} (${finalStage})`,
-                targetName: formData.name,
-                targetId: assignedCode,
-                performerName,
-                performerId,
-                performerRole
-            });
+            await setDoc(doc(db, 'servants', String(finalCode)), payload);
+
+            // Calculate next code for next addition so form doesn't become empty/blank
+            const nextCodeForFuture = calculateFirstAvailableCode([...servantsList, payload]);
 
             setFormData({
                 name: '',
                 phone: '',
                 address: '',
                 birthDate: '',
-                code: '',
-                password: '',
-                role: 'امين فصل',
-                assignedStage: isStageServant ? allowedStages.join(' - ') : '',
-                assignedStages: isStageServant ? allowedStages : [],
+                code: nextCodeForFuture,
+                password: nextCodeForFuture,
+                role: 'خادم فصل',
+                assignedStage: isStageServant && myStage !== 'الكل' ? myStage : '',
+                assignedStages: isStageServant && myStage !== 'الكل' ? [myStage] : [],
                 assignedClass: '',
                 managedClasses: [],
-                myClasses: []
+                myClasses: [],
+                openingService: false
             });
             setShowAddForm(false);
-            alert(`تم إضافة الخادم بنجاح بكود: ${assignedCode}`);
+            alert(`تم إضافة الخادم بنجاح بكود: ${finalCode}`);
         } catch (error) {
             console.error("Error adding servant:", error);
             alert('حدث خطأ أثناء الإضافة');
@@ -846,38 +768,46 @@ export default function AdminServants() {
         }
 
         if (isStageServant) {
-            const targetRoleNorm = normalizeArabic(targetServant.role || '');
-            if (targetRoleNorm.includes('مرحله') || targetRoleNorm.includes('امين عام')) {
-                alert('خطأ أمني: لا تملك صلاحية حذف أمين مرحلة أو أمين عام.');
+            const targetStages = Array.isArray(targetServant.assignedStages) 
+                ? targetServant.assignedStages 
+                : (targetServant.assignedStage ? targetServant.assignedStage.split(/[-–—,،]/).map(x => x.trim()) : []);
+            const targetStageNorms = targetStages.map(s => normalizeArabic(s));
+            const allowedStagesNorm = allowedStages.map(s => normalizeArabic(s));
+            const stageMatches = targetStageNorms.some(st => allowedStagesNorm.includes(st)) || allowedStagesNorm.includes(normalizeArabic(targetServant.assignedStage || targetServant.grade || ''));
+
+            if (!stageMatches) {
+                alert('خطأ أمني: لا تملك صلاحية حذف خادم خارج نطاق مرحلتك الدراسية.');
                 return;
             }
-            const targetStages = Array.isArray(targetServant.assignedStages) && targetServant.assignedStages.length > 0
-                ? targetServant.assignedStages
-                : String(targetServant.assignedStage || targetServant.grade || '')
-                    .split(/[-–—,،]/)
-                    .map(x => x.trim())
-                    .filter(Boolean);
-            const normAllowedStages = allowedStages.map(normalizeArabic);
-            const isWithinScope = targetStages.length > 0 && targetStages.every(st => normAllowedStages.includes(normalizeArabic(st)));
-            if (!isWithinScope) {
-                alert('خطأ أمني: لا تملك صلاحية حذف خادم يتبع مرحلة أخرى خارج نطاق صلاحياتك.');
-                return;
+
+            if (hasExplicitManagedClasses) {
+                const parseField = (field) => {
+                    if (!field) return [];
+                    if (Array.isArray(field)) return field.flatMap(item => typeof item === 'string' ? item.split(',').map(c => c.trim()) : [item]);
+                    if (typeof field === 'string') return field.split(',').map(c => c.trim());
+                    return [field];
+                };
+                const tClasses = [
+                    ...parseField(targetServant.managedClasses),
+                    ...parseField(targetServant.myClasses),
+                    ...parseField(targetServant.openingClasses),
+                    ...parseField(targetServant.assignedClasses),
+                    ...(targetServant.assignedClass ? [targetServant.assignedClass] : []),
+                    ...(targetServant.assignment ? [targetServant.assignment] : [])
+                ].map(c => normalizeArabic(c));
+                const myAuthNorm = allAuthorizedClasses.map(c => normalizeArabic(c));
+                const isTargetStageLeader = normalizeArabic(targetServant.role || '').includes('مرحله');
+                const classMatches = tClasses.some(c => myAuthNorm.includes(c)) || isTargetStageLeader;
+                if (!classMatches) {
+                    alert('خطأ أمني: لا تملك صلاحية حذف خادم خارج نطاق فصولك المسؤولة.');
+                    return;
+                }
             }
         }
 
         try {
             await deleteDoc(doc(db, 'servants', servantId));
             setServants(prev => prev.filter(s => s.id !== servantId));
-            logAuditEvent({
-                action: 'حذف حساب خادم',
-                category: AUDIT_CATEGORIES.SERVANTS,
-                details: `تم حذف الخادم "${targetServant.name || servantId}" (كود: ${targetServant.code || servantId})`,
-                targetName: targetServant.name || servantId,
-                targetId: servantId,
-                performerName,
-                performerId,
-                performerRole
-            });
             alert("تم حذف حساب الخادم نهائياً 🗑️");
         } catch (error) {
             console.error("Error deleting servant:", error);
@@ -908,7 +838,7 @@ export default function AdminServants() {
                 s.address || '',
                 s.role || '',
                 s.assignedStage || '',
-                getServantAssignedLabel(s),
+                [s.myClasses && s.myClasses.length > 0 ? s.myClasses.join('، ') : (s.managedClasses && s.managedClasses.length > 0 ? s.managedClasses.join('، ') : (s.assignedClass || '')), s.openingService ? 'خدمة افتتاحية' : ''].filter(Boolean).join('، '),
                 s.birthDate || ''
             ];
         });
@@ -932,20 +862,30 @@ export default function AdminServants() {
                 'حضور الخدمة',
                 'حضور القداس',
                 'حضور اجتماع الخدام',
-                'التحضير للدرس'
+                'التحضير للدرس',
+                'النسبة المئوية'
             ];
             rows = followUpFilteredServants.map((s, idx) => {
                 const nameStr = typeof s.name === 'object' ? s.name.name : s.name;
                 const fData = s.weeklyFollowUp?.[selectedWeekKey] || {};
+                const completedCount = [
+                    fData.attendanceService,
+                    fData.attendanceLiturgy,
+                    fData.attendanceMeeting,
+                    fData.preparation
+                ].filter(Boolean).length;
+                const percent = Math.round((completedCount / 4) * 100);
+
                 return [
                     idx + 1,
                     nameStr || '',
                     s.code || s.servantCode || '',
-                    getServantAssignedLabel(s),
+                    s.myClasses && s.myClasses.length > 0 ? s.myClasses.join('، ') : (s.managedClasses && s.managedClasses.length > 0 ? s.managedClasses.join('، ') : (s.assignedClass || '')),
                     fData.attendanceService ? 'حاضر ✅' : 'غائب ❌',
                     fData.attendanceLiturgy ? 'حاضر ✅' : 'غائب ❌',
                     fData.attendanceMeeting ? 'حاضر ✅' : 'غائب ❌',
-                    fData.preparation ? 'تم التحضير ✅' : 'لم يحضر ❌'
+                    fData.preparation ? 'تم التحضير ✅' : 'لم يحضر ❌',
+                    `${percent}% (${completedCount}/4)`
                 ];
             });
         } else {
@@ -957,37 +897,43 @@ export default function AdminServants() {
                 'نسبة حضور الخدمة',
                 'نسبة حضور القداس',
                 'نسبة حضور الاجتماع',
-                'نسبة التحضير'
+                'نسبة التحضير',
+                'النسبة المئوية'
             ];
             rows = followUpFilteredServants.map((s, idx) => {
                 const nameStr = typeof s.name === 'object' ? s.name.name : s.name;
                 
-                const servantActiveFridays = currentFridaysOfMonth.filter(fKey => isServantActiveInWeek(s, fKey));
+                // Calculate percentages for this month
+                const fridays = currentFridaysOfMonth;
                 let serviceCount = 0;
                 let liturgyCount = 0;
                 let meetingCount = 0;
                 let prepCount = 0;
                 
-                servantActiveFridays.forEach(fKey => {
-                    const fData = s.weeklyFollowUp?.[fKey] || {};
+                fridays.forEach(fri => {
+                    const fData = s.weeklyFollowUp?.[fri.key] || {};
                     if (fData.attendanceService) serviceCount++;
                     if (fData.attendanceLiturgy) liturgyCount++;
                     if (fData.attendanceMeeting) meetingCount++;
                     if (fData.preparation) prepCount++;
                 });
                 
-                const total = servantActiveFridays.length;
-                const getPct = count => total > 0 ? `${Math.round((count / total) * 100)}% (${count}/${total})` : '0% (0/0)';
+                const total = fridays.length || 1;
+                const getPct = count => `${Math.round((count / total) * 100)}% (${count}/${total})`;
+                const totalPossible = total * 4;
+                const totalCompleted = serviceCount + liturgyCount + meetingCount + prepCount;
+                const overallPct = Math.round((totalCompleted / totalPossible) * 100);
 
                 return [
                     idx + 1,
                     nameStr || '',
                     s.code || s.servantCode || '',
-                    getServantAssignedLabel(s),
+                    s.myClasses && s.myClasses.length > 0 ? s.myClasses.join('، ') : (s.managedClasses && s.managedClasses.length > 0 ? s.managedClasses.join('، ') : (s.assignedClass || '')),
                     getPct(serviceCount),
                     getPct(liturgyCount),
                     getPct(meetingCount),
-                    getPct(prepCount)
+                    getPct(prepCount),
+                    `${overallPct}% (${totalCompleted}/${totalPossible})`
                 ];
             });
         }
@@ -1020,13 +966,12 @@ export default function AdminServants() {
             if (targetData.attendanceLiturgy) activities.push('حضور القداس');
             if (targetData.attendanceMeeting) activities.push('حضور اجتماع الخدام');
             if (targetData.preparation) activities.push('التحضير للدرس');
-
             setDoc(doc(db, 'servantActivityLogs', `${servantId}_${weekKey}`), {
-                servantId: String(s?.id || s?.code || servantId),
-                servantName: typeof s?.name === 'object' ? s?.name?.name : (s?.name || ''),
-                servantPhone: s?.phone || '',
-                stage: s?.assignedStage || s?.stage || '',
-                className: s?.assignedClass || s?.myClass || '',
+                servantId: String(s.id || s.code || ''),
+                servantName: typeof s.name === 'object' ? s.name?.name : (s.name || ''),
+                servantPhone: s.phone || '',
+                stage: s.assignedStage || s.stage || '',
+                className: s.assignedClass || s.myClass || '',
                 fridayDate: weekKey,
                 status: activities.length > 0 ? 'attended' : 'absent',
                 activities,
@@ -1039,6 +984,7 @@ export default function AdminServants() {
     };
 
     const handleToggleSelfFollowUp = async (servantId, currentAllowed) => {
+        if (!servantId) return;
         const nextAllowed = !currentAllowed;
         try {
             await updateDoc(doc(db, 'servants', servantId), {
@@ -1046,9 +992,192 @@ export default function AdminServants() {
             });
         } catch (error) {
             console.error("Error toggling allowSelfFollowUp:", error);
-            alert('حدث خطأ أثناء تحديث حالة التسجيل الذاتي للخادم');
+            alert('حدث خطأ أثناء تحديث حالة ميزة أنا رايح فين؟');
         }
     };
+
+    const filteredServants = servants.filter(s => {
+        if (searchTerm && searchTerm.trim()) {
+            const combinedText = [s.name, s.code, s.phone, ...(s.phones || [])].filter(Boolean).join(' ');
+            if (!matchArabicText(searchTerm, combinedText)) return false;
+        }
+
+        if (selectedStage) {
+            const sStage = s.assignedStage || s.grade || '';
+            const sStages = Array.isArray(s.assignedStages) ? s.assignedStages : (sStage ? sStage.split(/[-–—,،]/).map(x => x.trim()) : []);
+            const match = sStages.some(st => normalizeArabic(st).includes(normalizeArabic(selectedStage))) || normalizeArabic(sStage).includes(normalizeArabic(selectedStage));
+            if (!match) return false;
+        }
+        if (selectedClass) {
+            if (selectedClass === '__opening__') {
+                if (!s.openingService) return false;
+            } else {
+                const selNorm = normalizeArabic(selectedClass);
+            const sClasses = [
+                ...(Array.isArray(s.myClasses) ? s.myClasses : (s.assignedClass ? [s.assignedClass] : [])),
+                ...(Array.isArray(s.managedClasses) ? s.managedClasses : []),
+                ...(Array.isArray(s.openingClasses) ? s.openingClasses : [])
+            ];
+            const isManaged = (s.managedClasses || []).some(c => normalizeArabic(c) === selNorm);
+            const isAssigned = sClasses.some(c => normalizeArabic(c) === selNorm);
+            if (!isManaged && !isAssigned) return false;
+            }
+        }
+
+        return true;
+    });
+
+    const currentFridaysOfMonth = useMemo(() => {
+        return getFridaysInMonth(selectedYear, selectedMonth);
+    }, [selectedYear, selectedMonth]);
+
+    const followUpActiveServants = useMemo(() => {
+        if (activeTab !== 'followup') return [];
+
+        return filteredServants.filter(s => {
+            if (reportType === 'weekly') {
+                return isServantActiveInWeek(s, selectedWeekKey);
+            } else {
+                return currentFridaysOfMonth.some(fKey => isServantActiveInWeek(s, fKey));
+            }
+        });
+    }, [filteredServants, activeTab, reportType, selectedWeekKey, currentFridaysOfMonth]);
+
+    const followUpFilteredServants = useMemo(() => {
+        if (followUpFilter === 'all') return followUpActiveServants;
+
+        return followUpActiveServants.filter(s => {
+            if (reportType === 'weekly') {
+                const fData = s.weeklyFollowUp?.[selectedWeekKey] || {};
+                switch (followUpFilter) {
+                    case 'liturgy_attended': return fData.attendanceLiturgy === true;
+                    case 'liturgy_absent': return fData.attendanceLiturgy !== true;
+                    case 'service_attended': return fData.attendanceService === true;
+                    case 'service_absent': return fData.attendanceService !== true;
+                    case 'meeting_attended': return fData.attendanceMeeting === true;
+                    case 'meeting_absent': return fData.attendanceMeeting !== true;
+                    case 'prep_completed': return fData.preparation === true;
+                    case 'prep_absent': return fData.preparation !== true;
+                    default: return true;
+                }
+            } else {
+                const servantActiveFridays = currentFridaysOfMonth.filter(fKey => isServantActiveInWeek(s, fKey));
+                let attService = 0;
+                let attLiturgy = 0;
+                let attMeeting = 0;
+                let prepLesson = 0;
+
+                servantActiveFridays.forEach(fKey => {
+                    const fData = s.weeklyFollowUp?.[fKey] || {};
+                    if (fData.attendanceService) attService++;
+                    if (fData.attendanceLiturgy) attLiturgy++;
+                    if (fData.attendanceMeeting) attMeeting++;
+                    if (fData.preparation) prepLesson++;
+                });
+
+                switch (followUpFilter) {
+                    case 'liturgy_attended': return attLiturgy > 0;
+                    case 'liturgy_absent': return attLiturgy === 0;
+                    case 'service_attended': return attService > 0;
+                    case 'service_absent': return attService === 0;
+                    case 'meeting_attended': return attMeeting > 0;
+                    case 'meeting_absent': return attMeeting === 0;
+                    case 'prep_completed': return prepLesson > 0;
+                    case 'prep_absent': return prepLesson === 0;
+                    default: return true;
+                }
+            }
+        });
+    }, [followUpActiveServants, reportType, selectedWeekKey, currentFridaysOfMonth, followUpFilter]);
+
+    const followUpStats = useMemo(() => {
+        const totalServants = followUpActiveServants.length;
+        if (totalServants === 0) {
+            return { service: 0, liturgy: 0, meeting: 0, prep: 0, details: {} };
+        }
+
+        if (reportType === 'weekly') {
+            let serviceCount = 0;
+            let liturgyCount = 0;
+            let meetingCount = 0;
+            let prepCount = 0;
+            
+            followUpActiveServants.forEach(s => {
+                const data = s.weeklyFollowUp?.[selectedWeekKey] || {};
+                if (data.attendanceService) serviceCount++;
+                if (data.attendanceLiturgy) liturgyCount++;
+                if (data.attendanceMeeting) meetingCount++;
+                if (data.preparation) prepCount++;
+            });
+            
+            return {
+                service: Math.round((serviceCount / totalServants) * 100),
+                liturgy: Math.round((liturgyCount / totalServants) * 100),
+                meeting: Math.round((meetingCount / totalServants) * 100),
+                prep: Math.round((prepCount / totalServants) * 100),
+                details: {
+                    service: `${serviceCount} من ${totalServants}`,
+                    liturgy: `${liturgyCount} من ${totalServants}`,
+                    meeting: `${meetingCount} من ${totalServants}`,
+                    prep: `${prepCount} من ${totalServants}`
+                }
+            };
+        } else {
+            const fridaysCount = currentFridaysOfMonth.length;
+            if (fridaysCount === 0) {
+                return { service: 0, liturgy: 0, meeting: 0, prep: 0, details: {} };
+            }
+            
+            let serviceCount = 0;
+            let liturgyCount = 0;
+            let meetingCount = 0;
+            let prepCount = 0;
+            let totalPossible = 0;
+            
+            followUpActiveServants.forEach(s => {
+                const servantActiveFridays = currentFridaysOfMonth.filter(fKey => isServantActiveInWeek(s, fKey));
+                totalPossible += servantActiveFridays.length;
+                
+                servantActiveFridays.forEach(fKey => {
+                    const data = s.weeklyFollowUp?.[fKey] || {};
+                    if (data.attendanceService) serviceCount++;
+                    if (data.attendanceLiturgy) liturgyCount++;
+                    if (data.attendanceMeeting) meetingCount++;
+                    if (data.preparation) prepCount++;
+                });
+            });
+            
+            if (totalPossible === 0) {
+                return { service: 0, liturgy: 0, meeting: 0, prep: 0, details: {} };
+            }
+
+            return {
+                service: Math.round((serviceCount / totalPossible) * 100),
+                liturgy: Math.round((liturgyCount / totalPossible) * 100),
+                meeting: Math.round((meetingCount / totalPossible) * 100),
+                prep: Math.round((prepCount / totalPossible) * 100),
+                details: {
+                    service: `${serviceCount} من ${totalPossible}`,
+                    liturgy: `${liturgyCount} من ${totalPossible}`,
+                    meeting: `${meetingCount} من ${totalPossible}`,
+                    prep: `${prepCount} من ${totalPossible}`
+                }
+            };
+        }
+    }, [followUpActiveServants, selectedWeekKey, reportType, currentFridaysOfMonth]);
+
+    const availableClasses = useMemo(() => {
+        const formStages = (formData.assignedStages && formData.assignedStages.length > 0)
+            ? formData.assignedStages
+            : (formData.assignedStage ? [formData.assignedStage] : (isGeneralAdmin ? [] : allowedStages));
+        
+        if (formStages.length > 0) {
+            const stageClasses = formStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+            if (isGeneralAdmin) return stageClasses;
+            return stageClasses.filter(c => allAuthorizedClasses.includes(c));
+        }
+        return isGeneralAdmin ? Object.values(STAGE_CLASS_MAP).flat() : allAuthorizedClasses;
+    }, [isGeneralAdmin, formData.assignedStages, formData.assignedStage, allowedStages, allAuthorizedClasses]);
 
     return (
         <div className="w-full max-w-7xl mx-auto p-4 md:p-8" dir="rtl">
@@ -1071,7 +1200,7 @@ export default function AdminServants() {
                             placeholder="بحث بالاسم أو الكود..."
                             value={searchTerm}
                             onChange={(e) => setSearchTerm(e.target.value)}
-                            className="w-full pr-10 pl-4 py-3 bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-850 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none transition-all shadow-sm text-sm text-slate-800 dark:text-slate-100"
+                            className="w-full pr-10 pl-4 py-3 bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none transition-all shadow-sm text-sm text-slate-800 dark:text-slate-100"
                         />
                     </div>
                     {activeTab === 'followup' && followUpFilteredServants.length > 0 && (
@@ -1099,10 +1228,20 @@ export default function AdminServants() {
                                 </button>
                             )}
                             <button 
-                                onClick={() => setShowAddForm(!showAddForm)}
+                                onClick={() => {
+                                    if (!showAddForm && (!formData.code || formData.code === '')) {
+                                        const nextCode = calculateFirstAvailableCode(allServants);
+                                        setFormData(prev => ({
+                                            ...prev,
+                                            code: nextCode,
+                                            password: prev.password || nextCode
+                                        }));
+                                    }
+                                    setShowAddForm(!showAddForm);
+                                }}
                                 className={`flex items-center justify-center gap-2 px-6 py-3 rounded-xl font-bold transition-all shadow-lg text-sm md:text-base cursor-pointer border-none shrink-0 ${
                                     showAddForm 
-                                    ? 'bg-red-50 text-red-600 border border-red-100 dark:bg-red-955/30 dark:text-red-400 dark:border-red-950/50' 
+                                    ? 'bg-red-50 text-red-600 border border-red-100 dark:bg-red-950/30 dark:text-red-400 dark:border-red-950/50' 
                                     : 'bg-blue-600 text-white hover:bg-blue-700 active:scale-95 shadow-blue-200 dark:shadow-none'
                                 }`}
                             >
@@ -1173,7 +1312,7 @@ export default function AdminServants() {
                             <select
                                 value={selectedClass}
                                 onChange={e => setSelectedClass(e.target.value)}
-                                disabled={!isGeneralAdmin && ((selectedStage ? (STAGE_CLASS_MAP[selectedStage] || []).filter(cls => isGeneralAdmin || allAuthorizedClasses.includes(cls)) : allAuthorizedClasses).length <= 1)}
+                                disabled={!isGeneralAdmin && ((selectedStage ? (STAGE_CLASS_MAP[selectedStage] || []).filter(cls => isGeneralAdmin || allAuthorizedClasses.includes(cls)) : allAuthorizedClasses).length === 0)}
                                 className="w-full sm:w-48 p-3 bg-slate-50 dark:bg-[#0f172a] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-800 rounded-xl font-bold outline-none focus:ring-2 focus:ring-blue-500 transition-colors duration-300 disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                                 <option value="">{selectedStage ? 'كل فصول المرحلة' : 'كل الفصول'}</option>
@@ -1184,6 +1323,7 @@ export default function AdminServants() {
                                 ).map(cls => (
                                     <option key={cls} value={cls}>{cls}</option>
                                 ))}
+                                <option value="__opening__">🎤 خدمة افتتاحية</option>
                             </select>
                         </div>
                     </div>
@@ -1250,7 +1390,7 @@ export default function AdminServants() {
                                         onChange={e => setSelectedYear(Number(e.target.value))}
                                         className="p-2.5 bg-slate-50 dark:bg-[#0f172a] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-800 rounded-xl font-bold outline-none focus:ring-2 focus:ring-blue-500 transition-colors duration-300 cursor-pointer text-sm"
                                     >
-                                        {Array.from({ length: 4 }, (_, i) => new Date().getFullYear() - 2 + i).map(year => (
+                                        {[2025, 2026, 2027].map(year => (
                                             <option key={year} value={year}>{year}</option>
                                         ))}
                                     </select>
@@ -1326,7 +1466,7 @@ export default function AdminServants() {
                                             value={formData.role}
                                             onChange={e => handleRoleChange(e.target.value)}
                                         >
-                                            <option value="امين فصل">امين فصل</option>
+                                            <option value="خادم فصل">خادم فصل</option>
                                             {isGeneralAdmin && <option value="امين مرحله">امين مرحله</option>}
                                         </select>
                                     </div>
@@ -1368,7 +1508,21 @@ export default function AdminServants() {
                                     </div>
                                 </div>
 
-                                {formData.role === 'امين فصل' && (
+                                {(formData.role === 'خادم فصل' || formData.role === 'امين فصل') && (
+                                    <div className="lg:col-span-3">
+                                        <label className="flex items-center gap-3 p-3.5 bg-purple-50 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-900/50 rounded-xl cursor-pointer hover:bg-purple-100/60 dark:hover:bg-purple-900/40 transition-colors font-bold text-purple-800 dark:text-purple-300 text-sm shadow-sm">
+                                            <input
+                                                type="checkbox"
+                                                className="accent-purple-600 rounded w-5 h-5 cursor-pointer"
+                                                checked={Boolean(formData.openingService)}
+                                                onChange={() => setFormData(prev => ({ ...prev, openingService: !prev.openingService }))}
+                                            />
+                                            <span>🎤 خدمة افتتاحية (غير مرتبطة بمخدومين - يمكن اختيارها بمفردها أو بجانب الفصول)</span>
+                                        </label>
+                                    </div>
+                                )}
+
+                                {(formData.role === 'خادم فصل' || formData.role === 'امين فصل') && (
                                     <div className="space-y-3 lg:col-span-3">
                                         <label className="text-sm font-bold text-slate-600 dark:text-slate-400 mr-1 italic">الفصول المسؤول عنها </label>
                                         {(formData.assignedStages?.length > 0 || !isGeneralAdmin) ? (
@@ -1478,7 +1632,7 @@ export default function AdminServants() {
                                                     <Link to={`/admin/servant/${servant.id}`} className="font-black text-slate-800 dark:text-slate-200 text-base hover:text-blue-600 dark:hover:text-blue-400 transition-colors block leading-tight">
                                                         {nameStr} - {servant.code || servant.servantCode}
                                                     </Link>
-                                                    {servant.isActive === false && <span className="text-xs bg-red-100 dark:bg-red-955/30 text-red-700 dark:text-red-400 px-2 rounded-full font-bold inline-block mt-1">معطل</span>}
+                                                    {servant.isActive === false && <span className="text-xs bg-red-100 dark:bg-red-950/30 text-red-700 dark:text-red-400 px-2 rounded-full font-bold inline-block mt-1">معطل</span>}
                                                 </div>
                                             </div>
                                         </td>
@@ -1492,13 +1646,20 @@ export default function AdminServants() {
                                             </div>
                                         </td>
                                         <td className="py-5 px-8 font-black text-blue-600 dark:text-blue-400">
-                                            {getServantAssignedLabel(servant)}
+                                            <div className="flex flex-wrap items-center gap-1.5">
+                                                <span>{(servant.myClasses && servant.myClasses.length > 0 ? servant.myClasses.join('، ') : (servant.managedClasses && servant.managedClasses.length > 0 ? servant.managedClasses.join('، ') : (servant.assignedClass || servant.assignment || (servant.openingService ? '' : '—'))))}</span>
+                                                {servant.openingService && (
+                                                    <span className="inline-flex items-center gap-1 text-xs bg-purple-100 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300 px-2 py-0.5 rounded-full font-bold border border-purple-200 dark:border-purple-800">
+                                                        🎤 خدمة افتتاحية
+                                                    </span>
+                                                )}
+                                            </div>
                                         </td>
                                         <td className="py-5 px-6 text-center">
                                             <button
                                                 type="button"
                                                 onClick={() => handleToggleSelfFollowUp(servant.id, servant.allowSelfFollowUp !== false)}
-                                                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-black text-xs transition-all cursor-pointer border shadow-sm active:scale-95 ${
+                                                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-black text-xs transition-all cursor-pointer border shadow-xs active:scale-95 ${
                                                     servant.allowSelfFollowUp !== false
                                                         ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/60 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-900/40'
                                                         : 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800/60 text-amber-700 dark:text-amber-400 hover:bg-amber-100 dark:hover:bg-amber-900/40'
@@ -1540,7 +1701,7 @@ export default function AdminServants() {
                                             <Link to={`/admin/servant/${servant.id}`} className="font-black text-slate-800 dark:text-slate-200 text-lg leading-tight block hover:text-blue-600 dark:hover:text-blue-400">
                                                 {nameStr} - <span className="text-slate-500 dark:text-slate-400 text-sm">#{servant.code || servant.servantCode}</span>
                                             </Link>
-                                            {servant.isActive === false && <span className="text-xs bg-red-100 dark:bg-red-955/30 text-red-700 dark:text-red-400 px-2 rounded-full font-bold mt-1 inline-block">معطل</span>}
+                                            {servant.isActive === false && <span className="text-xs bg-red-100 dark:bg-red-950/30 text-red-700 dark:text-red-400 px-2 rounded-full font-bold mt-1 inline-block">معطل</span>}
                                         </div>
                                     </div>
                                     <div className="flex items-center gap-2">
@@ -1558,9 +1719,14 @@ export default function AdminServants() {
                                 <div className="grid grid-cols-2 gap-4 pt-2 border-t border-slate-50 dark:border-slate-800">
                                     <div>
                                         <p className="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase mb-1">المسؤولية / المرحلة</p>
-                                        <p className="text-sm font-black text-blue-600 dark:text-blue-400">
-                                            {getServantAssignedLabel(servant)}
-                                        </p>
+                                        <div className="text-sm font-black text-blue-600 dark:text-blue-400 flex flex-wrap items-center gap-1">
+                                            <span>{(servant.myClasses && servant.myClasses.length > 0 ? servant.myClasses.join('، ') : (servant.managedClasses && servant.managedClasses.length > 0 ? servant.managedClasses.join('، ') : (servant.assignedClass || servant.assignment || (servant.openingService ? '' : '—'))))}</span>
+                                            {servant.openingService && (
+                                                <span className="inline-flex items-center gap-1 text-[11px] bg-purple-100 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300 px-2 py-0.5 rounded-full font-bold">
+                                                    🎤 خدمة افتتاحية
+                                                </span>
+                                            )}
+                                        </div>
                                     </div>
                                     <div>
                                         <p className="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase mb-1">رقم التليفون</p>
@@ -1573,7 +1739,7 @@ export default function AdminServants() {
                                         <button
                                             type="button"
                                             onClick={() => handleToggleSelfFollowUp(servant.id, servant.allowSelfFollowUp !== false)}
-                                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-black text-xs transition-all cursor-pointer border shadow-sm active:scale-95 ${
+                                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-black text-xs transition-all cursor-pointer border shadow-xs active:scale-95 ${
                                                 servant.allowSelfFollowUp !== false
                                                     ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/60 text-emerald-700 dark:text-emerald-400'
                                                     : 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800/60 text-amber-700 dark:text-amber-400'
@@ -1600,7 +1766,7 @@ export default function AdminServants() {
                     {/* Stats Indicators */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 mb-8">
                         {/* Service Attendance Card */}
-                        <div className="bg-gradient-to-br from-blue-500 to-indigo-650 text-white rounded-3xl p-6 shadow-xl relative overflow-hidden transition-all duration-300 hover:shadow-2xl">
+                        <div className="bg-gradient-to-br from-blue-500 to-indigo-600 text-white rounded-3xl p-6 shadow-xl relative overflow-hidden transition-all duration-300 hover:shadow-2xl">
                             <div className="absolute right-0 bottom-0 opacity-10 translate-x-4 translate-y-4">
                                 <ClipboardList size={120} />
                             </div>
@@ -1616,7 +1782,7 @@ export default function AdminServants() {
                             </div>
                         </div>
                         {/* Liturgy Attendance Card */}
-                        <div className="bg-gradient-to-br from-emerald-500 to-teal-650 text-white rounded-3xl p-6 shadow-xl relative overflow-hidden transition-all duration-300 hover:shadow-2xl">
+                        <div className="bg-gradient-to-br from-emerald-500 to-teal-600 text-white rounded-3xl p-6 shadow-xl relative overflow-hidden transition-all duration-300 hover:shadow-2xl">
                             <div className="absolute right-0 bottom-0 opacity-10 translate-x-4 translate-y-4">
                                 <ClipboardList size={120} />
                             </div>
@@ -1632,7 +1798,7 @@ export default function AdminServants() {
                             </div>
                         </div>
                         {/* Meeting Attendance Card */}
-                        <div className="bg-gradient-to-br from-purple-500 to-violet-650 text-white rounded-3xl p-6 shadow-xl relative overflow-hidden transition-all duration-300 hover:shadow-2xl">
+                        <div className="bg-gradient-to-br from-purple-500 to-violet-600 text-white rounded-3xl p-6 shadow-xl relative overflow-hidden transition-all duration-300 hover:shadow-2xl">
                             <div className="absolute right-0 bottom-0 opacity-10 translate-x-4 translate-y-4">
                                 <ClipboardList size={120} />
                             </div>
@@ -1648,7 +1814,7 @@ export default function AdminServants() {
                             </div>
                         </div>
                         {/* Preparation Card */}
-                        <div className="bg-gradient-to-br from-amber-500 to-orange-655 text-white rounded-3xl p-6 shadow-xl relative overflow-hidden transition-all duration-300 hover:shadow-2xl">
+                        <div className="bg-gradient-to-br from-amber-500 to-orange-600 text-white rounded-3xl p-6 shadow-xl relative overflow-hidden transition-all duration-300 hover:shadow-2xl">
                             <div className="absolute right-0 bottom-0 opacity-10 translate-x-4 translate-y-4">
                                 <ClipboardList size={120} />
                             </div>
@@ -1676,6 +1842,8 @@ export default function AdminServants() {
                                     <th className="py-5 px-6 border-b border-slate-100 dark:border-slate-800 text-center">حضور القداس</th>
                                     <th className="py-5 px-6 border-b border-slate-100 dark:border-slate-800 text-center">حضور الاجتماع</th>
                                     <th className="py-5 px-6 border-b border-slate-100 dark:border-slate-800 text-center">التحضير للدرس</th>
+                                    <th className="py-5 px-6 border-b border-slate-100 dark:border-slate-800 text-center">النسبة المئوية</th>
+                                    <th className="py-5 px-6 border-b border-slate-100 dark:border-slate-800 text-center">أنا رايح فين؟</th>
                                 </tr>
                             </thead>
                             <tbody className="text-slate-600 dark:text-slate-300 text-sm">
@@ -1685,6 +1853,14 @@ export default function AdminServants() {
                                     
                                     if (reportType === 'weekly') {
                                         const fData = s.weeklyFollowUp?.[selectedWeekKey] || {};
+                                        const completedCount = [
+                                            fData.attendanceService,
+                                            fData.attendanceLiturgy,
+                                            fData.attendanceMeeting,
+                                            fData.preparation
+                                        ].filter(Boolean).length;
+                                        const percent = Math.round((completedCount / 4) * 100);
+
                                         return (
                                             <tr key={s.id} className="border-b border-slate-50 dark:border-slate-800/80 hover:bg-blue-50/40 dark:hover:bg-blue-900/20 transition-colors">
                                                 <td className="py-5 px-8">
@@ -1701,14 +1877,14 @@ export default function AdminServants() {
                                                     </div>
                                                 </td>
                                                 <td className="py-5 px-8 font-black text-blue-600 dark:text-blue-400">
-                                                    {getServantAssignedLabel(s)}
+                                                    {(s.myClasses && s.myClasses.length > 0 ? s.myClasses.join('، ') : (s.managedClasses && s.managedClasses.length > 0 ? s.managedClasses.join('، ') : (s.assignedClass || s.assignment || '—')))}
                                                 </td>
                                                 <td className="py-5 px-6 text-center">
                                                     <button
                                                         onClick={() => handleToggleWeeklyFollowUp(s.id, selectedWeekKey, 'attendanceService', !!fData.attendanceService)}
                                                         className={`inline-flex items-center justify-center w-8 h-8 rounded-full transition-all cursor-pointer border-0 ${
                                                             fData.attendanceService 
-                                                            ? 'bg-emerald-100 hover:bg-emerald-250 dark:bg-emerald-950/40 dark:hover:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400' 
+                                                            ? 'bg-emerald-100 hover:bg-emerald-200 dark:bg-emerald-950/40 dark:hover:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400' 
                                                             : 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-400 dark:text-slate-600'
                                                         }`}
                                                         title="تعديل حضور الخدمة"
@@ -1721,7 +1897,7 @@ export default function AdminServants() {
                                                         onClick={() => handleToggleWeeklyFollowUp(s.id, selectedWeekKey, 'attendanceLiturgy', !!fData.attendanceLiturgy)}
                                                         className={`inline-flex items-center justify-center w-8 h-8 rounded-full transition-all cursor-pointer border-0 ${
                                                             fData.attendanceLiturgy 
-                                                            ? 'bg-emerald-100 hover:bg-emerald-250 dark:bg-emerald-950/40 dark:hover:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400' 
+                                                            ? 'bg-emerald-100 hover:bg-emerald-200 dark:bg-emerald-950/40 dark:hover:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400' 
                                                             : 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-400 dark:text-slate-600'
                                                         }`}
                                                         title="تعديل حضور القداس"
@@ -1734,7 +1910,7 @@ export default function AdminServants() {
                                                         onClick={() => handleToggleWeeklyFollowUp(s.id, selectedWeekKey, 'attendanceMeeting', !!fData.attendanceMeeting)}
                                                         className={`inline-flex items-center justify-center w-8 h-8 rounded-full transition-all cursor-pointer border-0 ${
                                                             fData.attendanceMeeting 
-                                                            ? 'bg-emerald-100 hover:bg-emerald-250 dark:bg-emerald-950/40 dark:hover:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400' 
+                                                            ? 'bg-emerald-100 hover:bg-emerald-200 dark:bg-emerald-950/40 dark:hover:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400' 
                                                             : 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-400 dark:text-slate-600'
                                                         }`}
                                                         title="تعديل حضور اجتماع الخدام"
@@ -1747,12 +1923,43 @@ export default function AdminServants() {
                                                         onClick={() => handleToggleWeeklyFollowUp(s.id, selectedWeekKey, 'preparation', !!fData.preparation)}
                                                         className={`inline-flex items-center justify-center w-8 h-8 rounded-full transition-all cursor-pointer border-0 ${
                                                             fData.preparation 
-                                                            ? 'bg-emerald-100 hover:bg-emerald-250 dark:bg-emerald-950/40 dark:hover:bg-emerald-950/60 text-emerald-650 dark:text-emerald-400' 
+                                                            ? 'bg-emerald-100 hover:bg-emerald-200 dark:bg-emerald-950/40 dark:hover:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400' 
                                                             : 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-400 dark:text-slate-600'
                                                         }`}
                                                         title="تعديل تحضير الدرس"
                                                     >
                                                         {fData.preparation ? <Check size={18} strokeWidth={3} /> : <span className="text-lg leading-none font-bold">—</span>}
+                                                    </button>
+                                                </td>
+                                                <td className="py-5 px-6 text-center">
+                                                    <span className={`inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-xl font-black text-sm border shadow-sm ${
+                                                        percent === 100
+                                                            ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700/60 text-emerald-600 dark:text-emerald-400'
+                                                            : percent >= 75
+                                                            ? 'bg-blue-50 dark:bg-blue-950/40 border-blue-300 dark:border-blue-700/60 text-blue-600 dark:text-blue-400'
+                                                            : percent >= 50
+                                                            ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700/60 text-amber-600 dark:text-amber-400'
+                                                            : percent > 0
+                                                            ? 'bg-orange-50 dark:bg-orange-950/40 border-orange-300 dark:border-orange-700/60 text-orange-600 dark:text-orange-400'
+                                                            : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400'
+                                                    }`}>
+                                                        <span>{percent}%</span>
+                                                        <span className="text-[11px] opacity-75 font-bold">({completedCount}/4)</span>
+                                                    </span>
+                                                </td>
+                                                <td className="py-5 px-6 text-center">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleToggleSelfFollowUp(s.id, s.allowSelfFollowUp !== false)}
+                                                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-black text-xs transition-all cursor-pointer border shadow-xs active:scale-95 ${
+                                                            s.allowSelfFollowUp !== false
+                                                                ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/60 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-900/40'
+                                                                : 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800/60 text-amber-700 dark:text-amber-400 hover:bg-amber-100 dark:hover:bg-amber-900/40'
+                                                        }`}
+                                                        title={s.allowSelfFollowUp !== false ? 'اضغط لإيقاف التسجيل الذاتي للخادم' : 'اضغط لتفعيل التسجيل الذاتي للخادم'}
+                                                    >
+                                                        <span>{s.allowSelfFollowUp !== false ? '🔓' : '🔒'}</span>
+                                                        <span>{s.allowSelfFollowUp !== false ? 'مفعّل' : 'متوقف'}</span>
                                                     </button>
                                                 </td>
                                             </tr>
@@ -1789,7 +1996,7 @@ export default function AdminServants() {
                                                     </div>
                                                 </td>
                                                 <td className="py-5 px-8 font-black text-blue-600 dark:text-blue-400">
-                                                    {getServantAssignedLabel(s)}
+                                                    {(s.myClasses && s.myClasses.length > 0 ? s.myClasses.join('، ') : (s.managedClasses && s.managedClasses.length > 0 ? s.managedClasses.join('، ') : (s.assignedClass || s.assignment || '—')))}
                                                 </td>
                                                 <td className="py-5 px-6 text-center font-bold">
                                                     <span className={`inline-flex items-center justify-center px-3 py-1 rounded-full text-sm font-black ${
@@ -1797,7 +2004,7 @@ export default function AdminServants() {
                                                         ? 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-600 dark:text-emerald-400'
                                                         : attService >= fCount / 2
                                                         ? 'bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400'
-                                                        : 'bg-rose-50 dark:bg-rose-900/20 text-rose-600 dark:text-rose-450'
+                                                        : 'bg-rose-50 dark:bg-rose-900/20 text-rose-600 dark:text-rose-400'
                                                     }`}>
                                                         {attService} / {fCount}
                                                     </span>
@@ -1808,7 +2015,7 @@ export default function AdminServants() {
                                                         ? 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-600 dark:text-emerald-400'
                                                         : attLiturgy >= fCount / 2
                                                         ? 'bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400'
-                                                        : 'bg-rose-50 dark:bg-rose-900/20 text-rose-600 dark:text-rose-450'
+                                                        : 'bg-rose-50 dark:bg-rose-900/20 text-rose-600 dark:text-rose-400'
                                                     }`}>
                                                         {attLiturgy} / {fCount}
                                                     </span>
@@ -1819,7 +2026,7 @@ export default function AdminServants() {
                                                         ? 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-600 dark:text-emerald-400'
                                                         : attMeeting >= fCount / 2
                                                         ? 'bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400'
-                                                        : 'bg-rose-50 dark:bg-rose-900/20 text-rose-600 dark:text-rose-450'
+                                                        : 'bg-rose-50 dark:bg-rose-900/20 text-rose-600 dark:text-rose-400'
                                                     }`}>
                                                         {attMeeting} / {fCount}
                                                     </span>
@@ -1830,10 +2037,48 @@ export default function AdminServants() {
                                                         ? 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-600 dark:text-emerald-400'
                                                         : prepLesson >= fCount / 2
                                                         ? 'bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400'
-                                                        : 'bg-rose-50 dark:bg-rose-900/20 text-rose-600 dark:text-rose-450'
+                                                        : 'bg-rose-50 dark:bg-rose-900/20 text-rose-600 dark:text-rose-400'
                                                     }`}>
                                                         {prepLesson} / {fCount}
                                                     </span>
+                                                </td>
+                                                <td className="py-5 px-6 text-center font-bold">
+                                                    {(() => {
+                                                        const totalPossible = (fCount * 4) || 1;
+                                                        const totalCompleted = attService + attLiturgy + attMeeting + prepLesson;
+                                                        const monthlyPercent = Math.round((totalCompleted / totalPossible) * 100);
+                                                        return (
+                                                            <span className={`inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-xl font-black text-sm border shadow-sm ${
+                                                                monthlyPercent === 100
+                                                                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700/60 text-emerald-600 dark:text-emerald-400'
+                                                                    : monthlyPercent >= 75
+                                                                    ? 'bg-blue-50 dark:bg-blue-950/40 border-blue-300 dark:border-blue-700/60 text-blue-600 dark:text-blue-400'
+                                                                    : monthlyPercent >= 50
+                                                                    ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700/60 text-amber-600 dark:text-amber-400'
+                                                                    : monthlyPercent > 0
+                                                                    ? 'bg-orange-50 dark:bg-orange-950/40 border-orange-300 dark:border-orange-700/60 text-orange-600 dark:text-orange-400'
+                                                                    : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400'
+                                                            }`}>
+                                                                <span>{monthlyPercent}%</span>
+                                                                <span className="text-[11px] opacity-75 font-bold">({totalCompleted}/{totalPossible})</span>
+                                                            </span>
+                                                        );
+                                                    })()}
+                                                </td>
+                                                <td className="py-5 px-6 text-center">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleToggleSelfFollowUp(s.id, s.allowSelfFollowUp !== false)}
+                                                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-black text-xs transition-all cursor-pointer border shadow-xs active:scale-95 ${
+                                                            s.allowSelfFollowUp !== false
+                                                                ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/60 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-900/40'
+                                                                : 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800/60 text-amber-700 dark:text-amber-400 hover:bg-amber-100 dark:hover:bg-amber-900/40'
+                                                        }`}
+                                                        title={s.allowSelfFollowUp !== false ? 'اضغط لإيقاف التسجيل الذاتي للخادم' : 'اضغط لتفعيل التسجيل الذاتي للخادم'}
+                                                    >
+                                                        <span>{s.allowSelfFollowUp !== false ? '🔓' : '🔒'}</span>
+                                                        <span>{s.allowSelfFollowUp !== false ? 'مفعّل' : 'متوقف'}</span>
+                                                    </button>
                                                 </td>
                                             </tr>
                                         );
@@ -1851,18 +2096,41 @@ export default function AdminServants() {
                             
                             if (reportType === 'weekly') {
                                 const fData = s.weeklyFollowUp?.[selectedWeekKey] || {};
+                                const completedCount = [
+                                    fData.attendanceService,
+                                    fData.attendanceLiturgy,
+                                    fData.attendanceMeeting,
+                                    fData.preparation
+                                ].filter(Boolean).length;
+                                const percent = Math.round((completedCount / 4) * 100);
+
                                 return (
                                     <div key={s.id} className="bg-white dark:bg-[#1e293b] p-5 rounded-2xl shadow-md border border-slate-100 dark:border-slate-800 space-y-4 group">
-                                        <div className="flex items-center gap-3">
-                                            <div className="h-12 w-12 rounded-xl bg-blue-600 flex items-center justify-center text-white font-black text-xl shrink-0">
-                                                {initial}
+                                        <div className="flex items-center justify-between">
+                                            <div className="flex items-center gap-3">
+                                                <div className="h-12 w-12 rounded-xl bg-blue-600 flex items-center justify-center text-white font-black text-xl shrink-0">
+                                                    {initial}
+                                                </div>
+                                                <div>
+                                                    <Link to={`/admin/servant/${s.id}`} className="font-black text-slate-800 dark:text-slate-200 text-lg leading-tight block hover:text-blue-600 dark:hover:text-blue-400">
+                                                        {nameStr} - <span className="text-slate-500 dark:text-slate-400 text-sm">#{s.code || s.servantCode}</span>
+                                                    </Link>
+                                                    {(s.assignedStage || s.grade) && <span className="text-xs text-slate-400 dark:text-slate-500 font-bold block mt-1">{s.assignedStage || s.grade}</span>}
+                                                </div>
                                             </div>
-                                            <div>
-                                                <Link to={`/admin/servant/${s.id}`} className="font-black text-slate-800 dark:text-slate-200 text-lg leading-tight block hover:text-blue-600 dark:hover:text-blue-400">
-                                                    {nameStr} - <span className="text-slate-500 dark:text-slate-400 text-sm">#{s.code || s.servantCode}</span>
-                                                </Link>
-                                                {(s.assignedStage || s.grade) && <span className="text-xs text-slate-400 dark:text-slate-500 font-bold block mt-1">{s.assignedStage || s.grade}</span>}
-                                            </div>
+                                            <span className={`px-2.5 py-1 rounded-xl text-xs font-black border ${
+                                                percent === 100
+                                                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700/60 text-emerald-600 dark:text-emerald-400'
+                                                    : percent >= 75
+                                                    ? 'bg-blue-50 dark:bg-blue-950/40 border-blue-300 dark:border-blue-700/60 text-blue-600 dark:text-blue-400'
+                                                    : percent >= 50
+                                                    ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700/60 text-amber-600 dark:text-amber-400'
+                                                    : percent > 0
+                                                    ? 'bg-orange-50 dark:bg-orange-950/40 border-orange-300 dark:border-orange-700/60 text-orange-600 dark:text-orange-400'
+                                                    : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400'
+                                            }`}>
+                                                {percent}% ({completedCount}/4)
+                                            </span>
                                         </div>
 
                                         <div className="grid grid-cols-2 gap-3 pt-3 border-t border-slate-100 dark:border-slate-800 text-sm">
@@ -1946,6 +2214,20 @@ export default function AdminServants() {
                                                     <span>{fData.preparation ? 'حضر' : 'غائب'}</span>
                                                 </button>
                                             </div>
+                                            <div className="col-span-2 flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800/60">
+                                                <span className="text-xs font-bold text-slate-500 dark:text-slate-400">أنا رايح فين؟ (تسجيل ذاتي):</span>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => handleToggleSelfFollowUp(s.id, s.allowSelfFollowUp !== false)}
+                                                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-black text-xs transition-all cursor-pointer border shadow-xs active:scale-95 ${
+                                                        s.allowSelfFollowUp !== false
+                                                            ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/60 text-emerald-700 dark:text-emerald-400'
+                                                            : 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800/60 text-amber-700 dark:text-amber-400'
+                                                    }`}
+                                                >
+                                                    <span>{s.allowSelfFollowUp !== false ? '🔓 مفعّل' : '🔒 متوقف'}</span>
+                                                </button>
+                                            </div>
                                         </div>
                                     </div>
                                 );
@@ -1967,17 +2249,39 @@ export default function AdminServants() {
 
                                 return (
                                     <div key={s.id} className="bg-white dark:bg-[#1e293b] p-5 rounded-2xl shadow-md border border-slate-100 dark:border-slate-800 space-y-4 group">
-                                        <div className="flex items-center gap-3">
-                                            <div className="h-12 w-12 rounded-xl bg-blue-600 flex items-center justify-center text-white font-black text-xl shrink-0">
-                                                {initial}
-                                            </div>
-                                            <div>
-                                                <Link to={`/admin/servant/${s.id}`} className="font-black text-slate-800 dark:text-slate-200 text-lg leading-tight block hover:text-blue-600 dark:hover:text-blue-400">
-                                                    {nameStr} - <span className="text-slate-500 dark:text-slate-400 text-sm">#{s.code || s.servantCode}</span>
-                                                </Link>
-                                                {(s.assignedStage || s.grade) && <span className="text-xs text-slate-400 dark:text-slate-500 font-bold block mt-1">{s.assignedStage || s.grade}</span>}
-                                            </div>
-                                        </div>
+                                        {(() => {
+                                            const totalPossible = (fCount * 4) || 1;
+                                            const totalCompleted = attService + attLiturgy + attMeeting + prepLesson;
+                                            const monthlyPercent = Math.round((totalCompleted / totalPossible) * 100);
+                                            return (
+                                                <div className="flex items-center justify-between">
+                                                    <div className="flex items-center gap-3">
+                                                        <div className="h-12 w-12 rounded-xl bg-blue-600 flex items-center justify-center text-white font-black text-xl shrink-0">
+                                                            {initial}
+                                                        </div>
+                                                        <div>
+                                                            <Link to={`/admin/servant/${s.id}`} className="font-black text-slate-800 dark:text-slate-200 text-lg leading-tight block hover:text-blue-600 dark:hover:text-blue-400">
+                                                                {nameStr} - <span className="text-slate-500 dark:text-slate-400 text-sm">#{s.code || s.servantCode}</span>
+                                                            </Link>
+                                                            {(s.assignedStage || s.grade) && <span className="text-xs text-slate-400 dark:text-slate-500 font-bold block mt-1">{s.assignedStage || s.grade}</span>}
+                                                        </div>
+                                                    </div>
+                                                    <span className={`px-2.5 py-1 rounded-xl text-xs font-black border ${
+                                                        monthlyPercent === 100
+                                                            ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700/60 text-emerald-600 dark:text-emerald-400'
+                                                            : monthlyPercent >= 75
+                                                            ? 'bg-blue-50 dark:bg-blue-950/40 border-blue-300 dark:border-blue-700/60 text-blue-600 dark:text-blue-400'
+                                                            : monthlyPercent >= 50
+                                                            ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700/60 text-amber-600 dark:text-amber-400'
+                                                            : monthlyPercent > 0
+                                                            ? 'bg-orange-50 dark:bg-orange-950/40 border-orange-300 dark:border-orange-700/60 text-orange-600 dark:text-orange-400'
+                                                            : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400'
+                                                    }`}>
+                                                        {monthlyPercent}% ({totalCompleted}/{totalPossible})
+                                                    </span>
+                                                </div>
+                                            );
+                                        })()}
 
                                         <div className="grid grid-cols-2 gap-4 pt-2 border-t border-slate-50 dark:border-slate-800 text-sm">
                                             <div>
@@ -2003,6 +2307,20 @@ export default function AdminServants() {
                                                 <p className="text-sm font-black text-slate-700 dark:text-slate-200">
                                                     {prepLesson} من {fCount} أسابيع
                                                 </p>
+                                            </div>
+                                            <div className="col-span-2 flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800/60">
+                                                <span className="text-xs font-bold text-slate-500 dark:text-slate-400">أنا رايح فين؟ (تسجيل ذاتي):</span>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => handleToggleSelfFollowUp(s.id, s.allowSelfFollowUp !== false)}
+                                                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-black text-xs transition-all cursor-pointer border shadow-xs active:scale-95 ${
+                                                        s.allowSelfFollowUp !== false
+                                                            ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/60 text-emerald-700 dark:text-emerald-400'
+                                                            : 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800/60 text-amber-700 dark:text-amber-400'
+                                                    }`}
+                                                >
+                                                    <span>{s.allowSelfFollowUp !== false ? '🔓 مفعّل' : '🔒 متوقف'}</span>
+                                                </button>
                                             </div>
                                         </div>
                                     </div>
@@ -2030,23 +2348,33 @@ export default function AdminServants() {
                                 عند إغلاق التسجيل، لن يتمكن الخدام الجدد من إنشاء حسابات عبر الرابط الخارجي.
                             </p>
                         </div>
-                        <button
-                            onClick={handleToggleRegistration}
-                            className={`px-6 py-3 rounded-xl font-bold text-sm md:text-base transition-all shadow-md cursor-pointer flex items-center gap-2 ${
+                        {isGeneralAdmin ? (
+                            <button
+                                onClick={handleToggleRegistration}
+                                className={`px-6 py-3 rounded-xl font-bold text-sm md:text-base transition-all shadow-md cursor-pointer flex items-center gap-2 ${
+                                    isRegOpen
+                                    ? 'bg-amber-500 hover:bg-amber-600 text-white'
+                                    : 'bg-blue-600 hover:bg-blue-700 text-white shadow-blue-200 dark:shadow-none'
+                                }`}
+                            >
+                                {isRegOpen ? 'إغلاق التسجيل 🔒' : 'فتح التسجيل 🔓'}
+                            </button>
+                        ) : (
+                            <span className={`px-4 py-2 rounded-xl font-bold text-sm border ${
                                 isRegOpen
-                                ? 'bg-amber-500 hover:bg-amber-600 text-white'
-                                : 'bg-blue-600 hover:bg-blue-700 text-white shadow-blue-200 dark:shadow-none'
-                            }`}
-                        >
-                            {isRegOpen ? 'إغلاق التسجيل 🔒' : 'فتح التسجيل 🔓'}
-                        </button>
+                                ? 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800'
+                                : 'bg-rose-50 dark:bg-rose-950/30 text-rose-600 dark:text-rose-400 border-rose-200 dark:border-rose-800'
+                            }`}>
+                                {isRegOpen ? 'التسجيل متاح حالياً 🔓' : 'التسجيل مغلق حالياً 🔒'}
+                            </span>
+                        )}
                     </div>
 
                     {/* Pending Requests List */}
                     <div>
                         <h3 className="text-xl font-black text-slate-800 dark:text-slate-100 mb-6 flex items-center gap-2">
                             <span>طلبات التسجيل المعلقة</span>
-                            <span className="text-sm bg-slate-100 dark:bg-slate-850 text-slate-500 dark:text-slate-400 px-2.5 py-1 rounded-lg font-bold">
+                            <span className="text-sm bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 px-2.5 py-1 rounded-lg font-bold">
                                 {pendingServants.length} طلب
                             </span>
                         </h3>
@@ -2079,7 +2407,7 @@ export default function AdminServants() {
                                                 <RoleBadge role={req.role} />
                                             </div>
 
-                                            <div className="grid grid-cols-2 gap-4 text-sm bg-slate-50 dark:bg-slate-900/50 p-4 rounded-2xl border border-slate-100 dark:border-slate-850">
+                                            <div className="grid grid-cols-2 gap-4 text-sm bg-slate-50 dark:bg-slate-900/50 p-4 rounded-2xl border border-slate-100 dark:border-slate-800">
                                                 <div>
                                                     <p className="text-[10px] font-bold text-slate-400 dark:text-slate-500 mb-1">المرحلة المطلوبة</p>
                                                     <p className="font-black text-slate-700 dark:text-slate-200">{req.assignedStage || '—'}</p>
@@ -2099,7 +2427,7 @@ export default function AdminServants() {
                                                 </div>
                                                 <div className="col-span-2">
                                                     <p className="text-[10px] font-bold text-slate-400 dark:text-slate-500 mb-1">الكود المقترح / الإيميل</p>
-                                                    <p className="font-bold text-slate-600 dark:text-slate-350">{req.code} / {req.email}</p>
+                                                    <p className="font-bold text-slate-600 dark:text-slate-300">{req.code} / {req.email}</p>
                                                 </div>
                                             </div>
                                         </div>
@@ -2147,15 +2475,17 @@ const FormInput = ({ icon, label, className = '', ...props }) => (
 
 const RoleBadge = ({ role }) => {
     const norm = role ? role.replace(/[أإآا]/g, 'ا').replace(/[ىي]/g, 'ي').replace(/[ةه]/g, 'ه').trim() : '';
+    const displayRole = (norm === 'امين فصل' || norm === 'خادم فصل') ? 'خادم فصل' : role;
     const colors = {
         'امين مرحله': 'bg-purple-100 text-purple-700 border-purple-200 dark:bg-purple-950/30 dark:text-purple-400 dark:border-purple-900/50',
-        'امين فصل': 'bg-orange-100 text-orange-700 border-orange-200 dark:bg-orange-955/30 dark:text-orange-400 dark:border-orange-900/50',
+        'خادم فصل': 'bg-orange-100 text-orange-700 border-orange-200 dark:bg-orange-950/30 dark:text-orange-400 dark:border-orange-900/50',
+        'امين فصل': 'bg-orange-100 text-orange-700 border-orange-200 dark:bg-orange-950/30 dark:text-orange-400 dark:border-orange-900/50',
         'default': 'bg-blue-100 text-blue-700 border-blue-200 dark:bg-blue-900/30 dark:text-blue-400 dark:border-blue-900/50'
     };
     const style = colors[norm] || colors.default;
     return (
         <span className={`py-1 px-3 rounded-lg text-xs font-black border ${style} shadow-sm inline-block`}>
-            {role}
+            {displayRole}
         </span>
     );
 };

@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { collection, addDoc, updateDoc, doc, deleteDoc, onSnapshot, query, orderBy, setDoc, db } from '../firebase';
 import { 
     Plus, 
@@ -10,26 +10,60 @@ import {
     Save, 
     ToggleLeft, 
     ToggleRight,
-    EyeOff,
+    Star, 
     Package,
+    RefreshCw,
+    CheckCircle,
     Camera,
     Printer
 } from 'lucide-react';
 import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { initOfflineQueueListener, addPendingImageTask, createThumbnailDataURL, processOfflineQueue } from '../services/offlineQueue';
+import { initOfflineQueueListener, addPendingImageTask, fileToDataURL, createThumbnailDataURL, processOfflineQueue } from '../services/offlineQueue';
 import ProductPrintModal from '../components/ProductPrintModal';
 import { logAuditEvent, AUDIT_CATEGORIES } from '../services/auditLogger';
-import { STAGE_CLASS_MAP } from '../constants';
-import { normalizeArabic } from '../utils/dashboardHelpers';
-import { getSafeClassId } from '../utils/storeConfig';
+
+const STAGE_CLASS_MAP = {
+    'ابتدائي': ['حضانة/ملائكة', 'أولى ابتدائى', 'ثانية ابتدائى', 'ثالع فصول ابتدائي', 'ثالثة ابتدائى', 'رابعة ابتدائى', 'خامسة ابتدائى', 'سادسة ابتدائي'],
+    'اعدادي': ['اولي اعدادي', 'تانيه اعدادي', 'تالته اعدادي'],
+    'ثانوي': ['اولي ثانوي', 'تانيه ثانوي', 'تالته ثانوي'],
+};
+
+// Override map for consistency with standard map
+STAGE_CLASS_MAP['ابتدائي'] = ['حضانة/ملائكة', 'أولى ابتدائى', 'ثانية ابتدائى', 'ثالثة ابتدائى', 'رابعة ابتدائى', 'خامسة ابتدائى', 'سادسة ابتدائي'];
+
+const normalizeArabic = (str) => {
+    if (!str) return '';
+    return str
+        .replace(/[أإآا]/g, 'ا')
+        .replace(/[ىي]/g, 'ي')
+        .replace(/[ةه]/g, 'ه')
+        .trim();
+};
 
 const cleanArabicStr = (str) => {
     if (!str) return '';
-    return normalizeArabic(String(str)).replace(/\s+/g, ' ');
+    return str.toString().trim()
+        .replace(/[ى]/g, 'ي')
+        .replace(/[إأآ]/g, 'ا')
+        .replace(/\s+/g, ' ');
 };
 
-function SelectedFilePreview({ previewUrl, onRemove }) {
+const getSafeClassId = (className) => {
+    if (!className) return '';
+    return className.replace(/\//g, '-');
+};
+
+function SelectedFilePreview({ file, onRemove }) {
+    const [previewUrl, setPreviewUrl] = useState('');
+
+    useEffect(() => {
+        if (!file) return;
+        const url = URL.createObjectURL(file);
+        setPreviewUrl(url);
+        return () => URL.revokeObjectURL(url);
+    }, [file]);
+
     return (
         <div className="relative w-24 h-24 sm:w-28 sm:h-28 rounded-2xl border-2 border-blue-500/40 dark:border-blue-400/30 overflow-hidden group shadow-sm bg-slate-100 dark:bg-slate-800 flex-shrink-0">
             {previewUrl ? (
@@ -56,12 +90,16 @@ function SelectedFilePreview({ previewUrl, onRemove }) {
 
 function StoreSchedulePanel({ 
     isGeneralAdmin, 
-    isStageServant,
+    isServant, 
     servant, 
-    allAuthorizedClasses,
+    myStage, 
+    myClass, 
+    myClasses, 
+    roleNorm,
     storeFilterStage,
     storeFilterClass
 }) {
+    const { authorizedClasses } = useAuth();
     const [isManualOpen, setIsManualOpen] = useState(false);
     const [storeVisible, setStoreVisible] = useState(true);
     const [durationMode, setDurationMode] = useState('always');
@@ -70,56 +108,24 @@ function StoreSchedulePanel({
     const [loading, setLoading] = useState(false);
     const [message, setMessage] = useState('');
 
-    const normAuthorized = useMemo(
-        () => new Set((allAuthorizedClasses || []).map(c => normalizeArabic(c))),
-        [allAuthorizedClasses]
-    );
-
-    const scopedClasses = useMemo(() => {
-        const baseClasses = storeFilterStage === 'الكل'
-            ? Object.values(STAGE_CLASS_MAP).flat()
-            : (STAGE_CLASS_MAP[storeFilterStage] || []);
-        if (isGeneralAdmin) return baseClasses;
-        return baseClasses.filter(c => normAuthorized.has(normalizeArabic(c)));
-    }, [isGeneralAdmin, storeFilterStage, normAuthorized]);
-
-    const canManageGlobal = isGeneralAdmin;
-    const canManageFullStage = useMemo(() => {
-        if (isGeneralAdmin) return storeFilterStage !== 'الكل';
-        if (!isStageServant || storeFilterStage === 'الكل') return false;
-        const stageClasses = STAGE_CLASS_MAP[storeFilterStage] || [];
-        return stageClasses.length > 0 && stageClasses.every(c => normAuthorized.has(normalizeArabic(c)));
-    }, [isGeneralAdmin, isStageServant, storeFilterStage, normAuthorized]);
-
     const targetDocId = useMemo(() => {
-        if (storeFilterClass) {
-            if (!isGeneralAdmin && !normAuthorized.has(normalizeArabic(storeFilterClass))) return '';
-            return getSafeClassId(storeFilterClass);
-        }
-        if (storeFilterStage === 'الكل') {
-            if (canManageGlobal) return 'global';
-            return scopedClasses[0] ? getSafeClassId(scopedClasses[0]) : '';
-        }
-        if (canManageFullStage) return `stage-${storeFilterStage}`;
-        return scopedClasses[0] ? getSafeClassId(scopedClasses[0]) : '';
-    }, [storeFilterStage, storeFilterClass, canManageGlobal, canManageFullStage, scopedClasses, isGeneralAdmin, normAuthorized]);
+        if (storeFilterStage === 'الكل') return 'global';
+        if (!storeFilterClass) return `stage-${storeFilterStage}`;
+        return getSafeClassId(storeFilterClass);
+    }, [storeFilterStage, storeFilterClass]);
 
     const subtitle = useMemo(() => {
-        if (storeFilterClass) {
-            return `تعديل إعدادات: فصل ${storeFilterClass} 📌`;
-        }
         if (storeFilterStage === 'الكل') {
-            if (canManageGlobal) return 'تعديل إعدادات: كل المراحل والفصول في الكنيسة 🌍';
-            return `تعديل إعدادات: فصولك المسندة فقط (${scopedClasses.join(' ، ')}) 📌`;
+            return 'تعديل إعدادات: كل المراحل والفصول في الكنيسة 🌍';
         }
-        if (canManageFullStage) {
+        if (!storeFilterClass) {
             return `تعديل إعدادات: مرحلة ${storeFilterStage} بالكامل 🏫`;
         }
-        return `تعديل إعدادات: فصولك في مرحلة ${storeFilterStage} (${scopedClasses.join(' ، ')}) 📌`;
-    }, [storeFilterStage, storeFilterClass, canManageGlobal, canManageFullStage, scopedClasses]);
+        return `تعديل إعدادات: فصل ${storeFilterClass} 📌`;
+    }, [storeFilterStage, storeFilterClass]);
 
     useEffect(() => {
-        if (!targetDocId) return undefined;
+        if (!targetDocId) return;
 
         const docRef = doc(db, 'store_config', targetDocId);
         const unsub = onSnapshot(docRef, (docSnap) => {
@@ -137,70 +143,62 @@ function StoreSchedulePanel({
         return () => unsub();
     }, [targetDocId]);
 
-    const writeScopeConfigs = async (configFields, legacyFields = null) => {
-        const shouldWriteAggregate =
-            !storeFilterClass &&
-            ((storeFilterStage === 'الكل' && canManageGlobal) ||
-                (storeFilterStage !== 'الكل' && canManageFullStage));
-
-        if (storeFilterClass) {
-            const classId = getSafeClassId(storeFilterClass);
-            if (!classId || (!isGeneralAdmin && !normAuthorized.has(normalizeArabic(storeFilterClass)))) {
-                return;
-            }
-            await setDoc(doc(db, 'store_config', classId), configFields, { merge: true });
-            if (legacyFields) {
-                await setDoc(doc(db, 'store_status_config', classId), legacyFields, { merge: true });
-            }
-            return;
-        }
-
-        const tasks = [];
-        if (shouldWriteAggregate && targetDocId) {
-            tasks.push(setDoc(doc(db, 'store_config', targetDocId), configFields, { merge: true }));
-        }
-
-        scopedClasses.forEach((className) => {
-            const classId = getSafeClassId(className);
-            if (!classId) return;
-            tasks.push(setDoc(doc(db, 'store_config', classId), configFields, { merge: true }));
-            if (legacyFields) {
-                tasks.push(setDoc(doc(db, 'store_status_config', classId), legacyFields, { merge: true }));
-            }
-        });
-
-        await Promise.all(tasks);
-    };
-
     const toggleManualStatus = async () => {
         if (!targetDocId) return;
         try {
             const newState = !isManualOpen;
             setIsManualOpen(newState);
-            const nowIso = new Date().toISOString();
-            const updater = servant?.name || 'admin';
+            const docRef = doc(db, 'store_config', targetDocId);
+            await setDoc(docRef, {
+                storeEnabled: newState,
+                isOpen: newState, 
+                lastUpdatedBy: servant?.name || 'admin',
+                updatedAt: new Date().toISOString()
+            }, { merge: true });
 
-            await writeScopeConfigs(
-                {
-                    storeEnabled: newState,
+            if (storeFilterStage !== 'الكل' && storeFilterClass) {
+                const legacyRef = doc(db, 'store_status_config', targetDocId);
+                await setDoc(legacyRef, {
                     isOpen: newState,
-                    lastUpdatedBy: updater,
-                    updatedAt: nowIso
-                },
-                {
-                    isOpen: newState,
-                    lastUpdatedBy: updater,
-                    updatedAt: nowIso
+                    lastUpdatedBy: servant?.name || 'admin',
+                    updatedAt: new Date().toISOString()
+                }, { merge: true });
+            }
+
+            // Cascade to all classes if "All Classes" (empty class filter) is selected
+            if (!storeFilterClass) {
+                let classesToUpdate = [];
+                if (isGeneralAdmin) {
+                    if (storeFilterStage === 'الكل') {
+                        classesToUpdate = Object.values(STAGE_CLASS_MAP).flat();
+                    } else {
+                        classesToUpdate = STAGE_CLASS_MAP[storeFilterStage] || [];
+                    }
+                } else {
+                    classesToUpdate = (storeFilterStage === 'الكل' ? Object.values(STAGE_CLASS_MAP).flat() : (STAGE_CLASS_MAP[storeFilterStage] || []));
                 }
-            );
 
-            logAuditEvent({
-                action: newState ? 'تفعيل معرض الصفات' : 'إغلاق معرض الصفات يدوياً',
-                category: AUDIT_CATEGORIES.STORE,
-                details: `${subtitle} - الحالة الجديدة: ${newState ? 'مفتوح' : 'مغلق'}`,
-                targetName: storeFilterClass || storeFilterStage,
-                targetId: targetDocId
-            });
+                const promises = classesToUpdate.map(async (className) => {
+                    const classId = getSafeClassId(className);
+                    if (!classId) return;
+                    
+                    const classDocRef = doc(db, 'store_config', classId);
+                    await setDoc(classDocRef, {
+                        storeEnabled: newState,
+                        isOpen: newState,
+                        lastUpdatedBy: servant?.name || 'admin',
+                        updatedAt: new Date().toISOString()
+                    }, { merge: true });
+
+                    const classLegacyRef = doc(db, 'store_status_config', classId);
+                    await setDoc(classLegacyRef, {
+                        isOpen: newState,
+                        lastUpdatedBy: servant?.name || 'admin',
+                        updatedAt: new Date().toISOString()
+                    }, { merge: true });
+                });
+                await Promise.all(promises);
+            }
 
             setMessage(newState ? 'تم تفعيل معرض الصفات 🔓' : 'تم إغلاق معرض الصفات يدوياً 🔒');
             setTimeout(() => setMessage(''), 3000);
@@ -215,22 +213,39 @@ function StoreSchedulePanel({
         try {
             const newState = !storeVisible;
             setStoreVisible(newState);
-            const nowIso = new Date().toISOString();
-            const updater = servant?.name || 'admin';
-
-            await writeScopeConfigs({
+            const docRef = doc(db, 'store_config', targetDocId);
+            await setDoc(docRef, {
                 storeVisible: newState,
-                lastUpdatedBy: updater,
-                updatedAt: nowIso
-            });
+                lastUpdatedBy: servant?.name || 'admin',
+                updatedAt: new Date().toISOString()
+            }, { merge: true });
 
-            logAuditEvent({
-                action: newState ? 'إظهار معرض الصفات للمخدومين' : 'إخفاء معرض الصفات للمخدومين',
-                category: AUDIT_CATEGORIES.STORE,
-                details: `${subtitle} - الظهور: ${newState ? 'مرئي' : 'مخفي'}`,
-                targetName: storeFilterClass || storeFilterStage,
-                targetId: targetDocId
-            });
+            // Cascade to all classes if "All Classes" (empty class filter) is selected
+            if (!storeFilterClass) {
+                let classesToUpdate = [];
+                if (isGeneralAdmin) {
+                    if (storeFilterStage === 'الكل') {
+                        classesToUpdate = Object.values(STAGE_CLASS_MAP).flat();
+                    } else {
+                        classesToUpdate = STAGE_CLASS_MAP[storeFilterStage] || [];
+                    }
+                } else {
+                    classesToUpdate = (storeFilterStage === 'الكل' ? Object.values(STAGE_CLASS_MAP).flat() : (STAGE_CLASS_MAP[storeFilterStage] || []));
+                }
+
+                const promises = classesToUpdate.map(async (className) => {
+                    const classId = getSafeClassId(className);
+                    if (!classId) return;
+                    
+                    const classDocRef = doc(db, 'store_config', classId);
+                    await setDoc(classDocRef, {
+                        storeVisible: newState,
+                        lastUpdatedBy: servant?.name || 'admin',
+                        updatedAt: new Date().toISOString()
+                    }, { merge: true });
+                });
+                await Promise.all(promises);
+            }
 
             setMessage(newState ? 'تم إظهار معرض الصفات للمخدومين ✅' : 'تم إخفاء معرض الصفات للمخدومين تماماً 🔒');
             setTimeout(() => setMessage(''), 3000);
@@ -260,33 +275,63 @@ function StoreSchedulePanel({
 
         setLoading(true);
         try {
-            const nowIso = new Date().toISOString();
-            const updater = servant?.name || 'admin';
+            const docRef = doc(db, 'store_config', targetDocId);
+            await setDoc(docRef, {
+                expiryDate: newExpiry,
+                storeEnabled: true,
+                isOpen: true, 
+                storeVisible: storeVisible,
+                lastUpdatedBy: servant?.name || 'admin',
+                updatedAt: new Date().toISOString()
+            }, { merge: true });
 
-            await writeScopeConfigs(
-                {
-                    expiryDate: newExpiry,
-                    storeEnabled: true,
-                    isOpen: true,
-                    storeVisible: storeVisible,
-                    lastUpdatedBy: updater,
-                    updatedAt: nowIso
-                },
-                {
+            if (storeFilterStage !== 'الكل' && storeFilterClass) {
+                const legacyRef = doc(db, 'store_status_config', targetDocId);
+                await setDoc(legacyRef, {
                     expiryDate: newExpiry,
                     isOpen: true,
-                    lastUpdatedBy: updater,
-                    updatedAt: nowIso
+                    lastUpdatedBy: servant?.name || 'admin',
+                    updatedAt: new Date().toISOString()
+                }, { merge: true });
+            }
+
+            // Cascade to all classes if "All Classes" (empty class filter) is selected
+            if (!storeFilterClass) {
+                let classesToUpdate = [];
+                if (isGeneralAdmin) {
+                    if (storeFilterStage === 'الكل') {
+                        classesToUpdate = Object.values(STAGE_CLASS_MAP).flat();
+                    } else {
+                        classesToUpdate = STAGE_CLASS_MAP[storeFilterStage] || [];
+                    }
+                } else {
+                    classesToUpdate = (storeFilterStage === 'الكل' ? Object.values(STAGE_CLASS_MAP).flat() : (STAGE_CLASS_MAP[storeFilterStage] || []));
                 }
-            );
 
-            logAuditEvent({
-                action: 'تحديث جدولة ومدة تشغيل المعرض',
-                category: AUDIT_CATEGORIES.STORE,
-                details: `${subtitle} - انتهاء الصلاحية: ${newExpiry || 'مفتوح دائماً'}`,
-                targetName: storeFilterClass || storeFilterStage,
-                targetId: targetDocId
-            });
+                const promises = classesToUpdate.map(async (className) => {
+                    const classId = getSafeClassId(className);
+                    if (!classId) return;
+
+                    const classDocRef = doc(db, 'store_config', classId);
+                    await setDoc(classDocRef, {
+                        expiryDate: newExpiry,
+                        storeEnabled: true,
+                        isOpen: true, 
+                        storeVisible: storeVisible,
+                        lastUpdatedBy: servant?.name || 'admin',
+                        updatedAt: new Date().toISOString()
+                    }, { merge: true });
+
+                    const classLegacyRef = doc(db, 'store_status_config', classId);
+                    await setDoc(classLegacyRef, {
+                        expiryDate: newExpiry,
+                        isOpen: true,
+                        lastUpdatedBy: servant?.name || 'admin',
+                        updatedAt: new Date().toISOString()
+                    }, { merge: true });
+                });
+                await Promise.all(promises);
+            }
 
             setMessage('تم حفظ الإعدادات بنجاح ✅');
         } catch (error) {
@@ -308,7 +353,7 @@ function StoreSchedulePanel({
                     <Clock size={24} className="text-blue-600 dark:text-blue-400" />
                     <div>
                         <h4 className="text-lg font-bold text-slate-800 dark:text-slate-100">حالة التفعيل اليدوي للنطاق المختار</h4>
-                        <p className="text-xs text-slate-500 dark:text-slate-400">تفعيل أو تعطيل معرض الصفات لطلاب النطاق المختار فورياً</p>
+                        <p className="text-xs text-slate-450">تفعيل أو تعطيل معرض الصفات لطلاب النطاق المختار فورياً</p>
                     </div>
                 </div>
                 
@@ -324,10 +369,10 @@ function StoreSchedulePanel({
 
             <div className="flex flex-col md:flex-row justify-between items-center gap-6 mb-8 pb-6 border-b border-slate-100 dark:border-slate-800">
                 <div className="flex items-center gap-3">
-                    <EyeOff size={24} className="text-rose-500 dark:text-rose-400 shrink-0" />
+                    <span className="text-2xl">👁️‍عون</span>
                     <div>
                         <h4 className="text-lg font-bold text-slate-800 dark:text-slate-100">إخفاء تبويب معرض الصفات والصفات تماماً من حساب المخدوم</h4>
-                        <p className="text-xs text-slate-500 dark:text-slate-400">يقوم بإخفاء المتجر مؤقتاً من شاشة الولد دون مسح أي نقاط أو هدايا ممتلكة (تجميد البيانات)</p>
+                        <p className="text-xs text-slate-450">يقوم بإخفاء المتجر مؤقتاً من شاشة الولد دون مسح أي نقاط أو هدايا ممتلكة (تجميد البيانات)</p>
                     </div>
                 </div>
                 
@@ -374,14 +419,14 @@ function StoreSchedulePanel({
                 <button 
                     onClick={handleSaveSchedule} 
                     disabled={loading || !targetDocId} 
-                    className="bg-blue-600 text-white py-3 px-8 rounded-lg font-bold hover:bg-blue-700 shadow-md flex items-center justify-center gap-2 cursor-pointer"
+                    className="bg-blue-600 text-white py-3 px-8 rounded-lg font-bold hover:bg-blue-700 shadow-md flex items-center justify-center gap-2"
                 >
                     <Save size={20} /> حفظ الإعدادات
                 </button>
             </div>
             
             {currentExpiry && (
-                <p className="mt-6 text-sm font-bold text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/20 p-3 rounded-lg border border-amber-100 dark:border-amber-900/50">
+                <p className="mt-6 text-sm font-bold text-amber-655 dark:text-amber-400 bg-amber-50 dark:bg-amber-955/20 p-3 rounded-lg border border-amber-100 dark:border-amber-900/50">
                     ⚠️ سينتهي التفعيل التلقائي في: {new Date(currentExpiry).toLocaleDateString('ar-EG')} - {new Date(currentExpiry).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })}
                 </p>
             )}
@@ -395,11 +440,21 @@ function StoreSchedulePanel({
 
 export default function AdminStore() {
     const { user, servant, isGeneralAdmin, isStageServant, isServant, loading: authLoading, authorizedClasses } = useAuth();
+    
+    const hasAssignedClasses = 
+        (Array.isArray(servant?.myClasses) && servant.myClasses.length > 0) || 
+        (Array.isArray(servant?.managedClasses) && servant.managedClasses.length > 0) ||
+        (Array.isArray(servant?.assignedClasses) && servant.assignedClasses.length > 0) ||
+        Boolean(servant?.assignedClass) || 
+        Boolean(servant?.assignment);
+    const isOpeningOnly = Boolean(servant?.openingService) && !hasAssignedClasses && !isGeneralAdmin && !isStageServant;
+    if (isOpeningOnly) {
+        return <Navigate to="/servant/profile" replace />;
+    }
     const location = useLocation();
-    const galleryInputRef = useRef(null);
-    const cameraInputRef = useRef(null);
-    const previewUrlsRef = useRef(new Set());
-
+    const isInitialized = useRef(false);
+    const prevUserIdRef = useRef(null);
+    
     const roleNorm = servant?.role ? normalizeArabic(servant.role) : '';
     const isClassServant = !!servant && (roleNorm.includes('فصل') || roleNorm.includes('خادم')) && !isStageServant;
 
@@ -432,18 +487,58 @@ export default function AdminStore() {
         return stages.length > 0 ? stages : Object.keys(STAGE_CLASS_MAP);
     }, [isGeneralAdmin, servant, authorizedClasses]);
 
-    const myStage = allowedStages[0] || 'الكل';
+    let myStage = allowedStages[0] || 'الكل';
+
+    const hasExplicitManagedClasses = useMemo(() => {
+        if (!servant || !isStageServant) return false;
+        const parseField = (field) => {
+            if (!field) return [];
+            if (Array.isArray(field)) {
+                return field.flatMap(item => typeof item === 'string' ? item.split(',').map(c => c.trim()) : [item]);
+            }
+            if (typeof field === 'string') {
+                return field.split(',').map(c => c.trim());
+            }
+            return [field];
+        };
+        const explicit = [
+            ...parseField(servant.managedClasses),
+            ...parseField(servant.myClasses),
+            ...parseField(servant.assignedClasses),
+            ...(servant.assignedClass ? [servant.assignedClass] : []),
+            ...(servant.assignment ? [servant.assignment] : [])
+        ].filter(Boolean);
+        return explicit.length > 0;
+    }, [servant, isStageServant]);
 
     const allAuthorizedClasses = useMemo(() => {
         if (isGeneralAdmin) return Object.values(STAGE_CLASS_MAP).flat();
         if (!servant) return [];
+
+        const parseField = (field) => {
+            if (!field) return [];
+            if (Array.isArray(field)) {
+                return field.flatMap(item => typeof item === 'string' ? item.split(',').map(c => c.trim()) : [item]);
+            }
+            if (typeof field === 'string') {
+                return field.split(',').map(c => c.trim());
+            }
+            return [field];
+        };
+
         if (isStageServant) {
-            const managed = Array.isArray(servant.managedClasses) && servant.managedClasses.length > 0
-                ? servant.managedClasses
-                : [];
-            if (managed.length > 0) return managed;
+            const explicit = [
+                ...parseField(servant.managedClasses),
+                ...parseField(servant.myClasses),
+                ...parseField(servant.assignedClasses),
+                ...(servant.assignedClass ? [servant.assignedClass] : []),
+                ...(servant.assignment ? [servant.assignment] : [])
+            ].filter(Boolean);
+            const uniqueExplicit = [...new Set(explicit)];
+            if (uniqueExplicit.length > 0) return uniqueExplicit;
             return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
         }
+
         const myClassesList = authorizedClasses && authorizedClasses.length > 0
             ? authorizedClasses
             : (servant.myClasses && servant.myClasses.length > 0
@@ -453,24 +548,84 @@ export default function AdminStore() {
         return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
     }, [isGeneralAdmin, servant, isStageServant, allowedStages, authorizedClasses]);
 
+    const myClass = servant ? (servant.assignedClass || servant.assignment || '') : '';
     const myClasses = allAuthorizedClasses;
-    const normAuthorizedSet = useMemo(
-        () => new Set(allAuthorizedClasses.map(c => cleanArabicStr(c))),
-        [allAuthorizedClasses]
-    );
 
     const [products, setProducts] = useState([]);
     const [productsLoading, setProductsLoading] = useState(true);
     const [showForm, setShowForm] = useState(false);
+    const [uploading, setUploading] = useState(false);
     const [formData, setFormData] = useState({ id: null, name: '', description: '', price: '', stock: '', images: [], assignedClass: '', assignedClasses: [], stage: 'الكل', visible: true });
     const [selectedFiles, setSelectedFiles] = useState([]);
     const [showImageSourceModal, setShowImageSourceModal] = useState(false);
     const [showPrintModal, setShowPrintModal] = useState(false);
-    const [filterOverrides, setFilterOverrides] = useState({ forUserId: null, stage: undefined, className: undefined });
+    const [storeFilterStage, setStoreFilterStage] = useState('الكل');
+    const [storeFilterClass, setStoreFilterClass] = useState('');
 
-    const currentUserId = (isGeneralAdmin && user?.uid) || servant?.id || 'guest';
+    const selectableClasses = useMemo(() => {
+        if (isGeneralAdmin) {
+            return storeFilterStage === 'الكل'
+                ? Object.values(STAGE_CLASS_MAP).flat()
+                : (STAGE_CLASS_MAP[storeFilterStage] || []);
+        }
+        if (storeFilterStage !== 'الكل') {
+            const stageClasses = STAGE_CLASS_MAP[storeFilterStage] || [];
+            return stageClasses.filter(cls => allAuthorizedClasses.includes(cls));
+        }
+        return allAuthorizedClasses;
+    }, [isGeneralAdmin, storeFilterStage, allAuthorizedClasses]);
 
-    const defaultFilters = useMemo(() => {
+    const resetForm = () => {
+        setFormData({ 
+            id: null, 
+            name: '', 
+            description: '', 
+            price: '', 
+            stock: '', 
+            images: [], 
+            assignedClass: '', 
+            assignedClasses: (!isGeneralAdmin && isClassServant) ? myClasses : [], 
+            stage: isGeneralAdmin ? 'الكل' : myStage, 
+            visible: true 
+        });
+        setSelectedFiles([]);
+        setShowImageSourceModal(false);
+    };
+
+    const handleToggleForm = () => {
+        resetForm();
+        setShowForm(prev => !prev);
+    };
+
+    const isAuthorized = isGeneralAdmin || isServant;
+
+    useEffect(() => {
+        return initOfflineQueueListener();
+    }, []);
+    
+    // حساب الفصول المتاحة للنظام بشكل معزول ومستقر برمجياً
+    const availableClasses = useMemo(() => {
+        if (isGeneralAdmin) {
+            return formData.stage === 'الكل' 
+                ? Object.values(STAGE_CLASS_MAP).flat() 
+                : (STAGE_CLASS_MAP[formData.stage] || []);
+        }
+        return allAuthorizedClasses;
+    }, [isGeneralAdmin, formData.stage, allAuthorizedClasses]);
+
+    const availableClassesKey = useMemo(() => availableClasses.join(','), [availableClasses]);
+
+    useEffect(() => {
+        if (authLoading) return;
+
+        const currentUserId = (isGeneralAdmin && user?.uid) || servant?.id || 'guest';
+        if (prevUserIdRef.current !== currentUserId) {
+            isInitialized.current = false;
+            prevUserIdRef.current = currentUserId;
+        }
+
+        if (isInitialized.current) return;
+
         const prefilledStage = location.state?.prefilledStage;
         const prefilledClass = location.state?.prefilledClass;
         const storedStage = localStorage.getItem('selectedStageFilter');
@@ -490,101 +645,49 @@ export default function AdminStore() {
             classToUse = prefilledClass;
         } else if (storedClass && (storedClass === '' || validClasses.includes(storedClass))) {
             classToUse = storedClass;
-        } else if (validClasses.length === 1 && !isGeneralAdmin && !isStageServant) {
+        } else if (validClasses.length === 1 && !isGeneralAdmin) {
             classToUse = validClasses[0];
         }
 
-        return { stage: stageToUse, className: classToUse };
-    }, [location.state?.prefilledStage, location.state?.prefilledClass, allowedStages, allAuthorizedClasses, isGeneralAdmin, isStageServant]);
+        setStoreFilterStage(stageToUse);
+        setStoreFilterClass(classToUse);
+        isInitialized.current = true;
+    }, [isGeneralAdmin, isServant, servant, authLoading, allowedStages, allAuthorizedClasses, isStageServant, hasExplicitManagedClasses, location]);
 
-    const storeFilterStage = filterOverrides.forUserId === currentUserId && filterOverrides.stage !== undefined
-        ? filterOverrides.stage
-        : defaultFilters.stage;
 
-    const storeFilterClass = filterOverrides.forUserId === currentUserId && filterOverrides.className !== undefined
-        ? filterOverrides.className
-        : defaultFilters.className;
-
-    const revokeSelectedPreviews = useCallback((items) => {
-        items.forEach(item => {
-            if (item?.previewUrl) {
-                URL.revokeObjectURL(item.previewUrl);
-                previewUrlsRef.current.delete(item.previewUrl);
-            }
-        });
-    }, []);
 
     useEffect(() => {
-        const activeUrls = previewUrlsRef.current;
-        return () => {
-            activeUrls.forEach(url => URL.revokeObjectURL(url));
-            activeUrls.clear();
-        };
-    }, []);
-
-    const resetForm = () => {
-        setSelectedFiles(prev => {
-            revokeSelectedPreviews(prev);
-            return [];
-        });
-        setFormData({ 
-            id: null, 
-            name: '', 
-            description: '', 
-            price: '', 
-            stock: '', 
-            images: [], 
-            assignedClass: '', 
-            assignedClasses: (!isGeneralAdmin && isClassServant) ? myClasses : [], 
-            stage: isGeneralAdmin ? 'الكل' : myStage, 
-            visible: true 
-        });
-        setShowImageSourceModal(false);
-    };
-
-    const handleToggleForm = () => {
-        resetForm();
-        setShowForm(prev => !prev);
-    };
-
-    const isAuthorized = isGeneralAdmin || isServant;
-
-    useEffect(() => {
-        return initOfflineQueueListener();
-    }, []);
-
-    // حساب الفصول المتاحة للنظام بشكل معزول ومستقر برمجياً
-    const availableClasses = useMemo(() => {
-        if (isGeneralAdmin) {
-            return formData.stage === 'الكل' 
-                ? Object.values(STAGE_CLASS_MAP).flat() 
-                : (STAGE_CLASS_MAP[formData.stage] || []);
+        if (authLoading) return;
+        if (isServant && servant && !isGeneralAdmin && !formData.id && showForm) {
+            setFormData(prev => ({
+                ...prev,
+                stage: myStage,
+                assignedClasses: isClassServant ? myClasses : (prev.assignedClasses.length > 0 ? prev.assignedClasses : [])
+            }));
         }
-        return allAuthorizedClasses;
-    }, [isGeneralAdmin, formData.stage, allAuthorizedClasses]);
+    }, [isServant, servant, isGeneralAdmin, authLoading, formData.id, showForm, myStage, myClasses, isClassServant]);
 
     useEffect(() => {
-        if (!isAuthorized || authLoading) return undefined;
+        if (!isAuthorized || authLoading) return;
         const q = query(collection(db, 'products'), orderBy('createdAt', 'desc'));
         const unsub = onSnapshot(q, (snapshot) => {
-            const list = snapshot.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() }));
-
-            const normAllowedStages = allowedStages.map(s => cleanArabicStr(s));
-            const normAvailableClasses = availableClasses.map(c => cleanArabicStr(c));
-
-            const filteredList = isGeneralAdmin 
+            const list = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            
+        const filteredList = isGeneralAdmin 
                 ? list 
                 : list.filter(p => {
                     const productStage = cleanArabicStr(p.stage || 'الكل');
-                    if (productStage === cleanArabicStr('الكل') || normAllowedStages.includes(productStage)) {
+                    const normAllowedStages = allowedStages.map(s => cleanArabicStr(s));
+                    if (productStage === 'الكل' || normAllowedStages.includes(productStage)) {
                         return true;
                     }
-
+                    
                     const classes = p.assignedClasses || (p.assignedClass ? [p.assignedClass] : []);
                     const normClasses = classes.map(c => cleanArabicStr(c));
+                    const normAvailableClasses = availableClasses.map(c => cleanArabicStr(c));
                     return normClasses.some(c => normAvailableClasses.includes(c));
                 });
-
+                
             setProducts(filteredList);
             setProductsLoading(false);
         }, (error) => {
@@ -592,106 +695,24 @@ export default function AdminStore() {
             setProductsLoading(false);
         });
         return () => unsub();
-    }, [authLoading, isAuthorized, isGeneralAdmin, allowedStages, availableClasses]);
-
-    const canManageProduct = useCallback((p) => {
-        if (!p) return false;
-        if (isGeneralAdmin) return true;
-
-        const normProdStage = cleanArabicStr(p.stage || 'الكل');
-        if (normProdStage === cleanArabicStr('الكل') || normProdStage === 'all' || normProdStage === '') {
-            return false;
-        }
-
-        const rawClasses = Array.isArray(p.assignedClasses) && p.assignedClasses.length > 0
-            ? p.assignedClasses
-            : (p.assignedClass ? [p.assignedClass] : []);
-        const normClasses = rawClasses.map(c => cleanArabicStr(c)).filter(Boolean);
-
-        const isWildcardClass =
-            normClasses.length === 0 ||
-            normClasses.includes(cleanArabicStr('كل الفصول')) ||
-            normClasses.includes(cleanArabicStr('كل فصول المرحلة'));
-
-        if (isWildcardClass) {
-            if (!isStageServant) return false;
-            const stageClasses = STAGE_CLASS_MAP[p.stage] || [];
-            return stageClasses.length > 0 && stageClasses.every(c => normAuthorizedSet.has(cleanArabicStr(c)));
-        }
-
-        return normClasses.every(c => normAuthorizedSet.has(c));
-    }, [isGeneralAdmin, isStageServant, normAuthorizedSet]);
-
-    const displayedProducts = useMemo(() => {
-        const uniqueProductsMap = new Map();
-        (products || []).forEach(p => {
-            if (p && p.id && !uniqueProductsMap.has(p.id)) {
-                uniqueProductsMap.set(p.id, p);
-            }
-        });
-        const list = Array.from(uniqueProductsMap.values());
-
-        return list.filter(p => {
-            const normProductStage = cleanArabicStr(p.stage || 'الكل');
-            const normFilterStage = cleanArabicStr(storeFilterStage || 'الكل');
-
-            if (storeFilterStage !== 'الكل' && normProductStage !== cleanArabicStr('الكل') && normProductStage !== normFilterStage) {
-                return false;
-            }
-
-            const classes = p.assignedClasses || (p.assignedClass ? [p.assignedClass] : []);
-            const normClasses = classes.map(c => cleanArabicStr(c));
-            const normFilterClass = cleanArabicStr(storeFilterClass);
-
-            const isAvailableToAllClasses = normClasses.includes(cleanArabicStr('كل الفصول')) || 
-                                            normClasses.includes(cleanArabicStr('كل فصول المرحلة')) || 
-                                            classes.length === 0;
-
-            if (storeFilterClass && storeFilterClass !== 'الكل' && storeFilterClass !== 'كل فصولي') {
-                if (!normClasses.includes(normFilterClass) && !isAvailableToAllClasses) {
-                    return false;
-                }
-            }
-
-            if (isStageServant || isClassServant) {
-                const myNormClasses = myClasses.map(c => cleanArabicStr(c));
-                if (!isAvailableToAllClasses && !normClasses.some(c => myNormClasses.includes(c))) {
-                    return false;
-                }
-            }
-
-            return true;
-        });
-    }, [products, storeFilterStage, storeFilterClass, isStageServant, isClassServant, myClasses]);
+    }, [authLoading, isAuthorized, isGeneralAdmin, myStage, availableClassesKey]);
 
     if (authLoading) return <div className="p-20 text-center font-bold">جاري التحقق بأمان...</div>;
     if (!isAuthorized) return <Navigate to="/admin/login" replace />;
 
+    const galleryInputRef = useRef(null);
+    const cameraInputRef = useRef(null);
+
     const handleFileChange = (e) => {
         if (e.target.files && e.target.files.length > 0) {
-            const newEntries = Array.from(e.target.files).map((file, idx) => {
-                const previewUrl = URL.createObjectURL(file);
-                previewUrlsRef.current.add(previewUrl);
-                return {
-                    id: `${Date.now()}-${idx}-${file.name}`,
-                    file,
-                    previewUrl
-                };
-            });
-            setSelectedFiles(prev => [...prev, ...newEntries]);
+            const newFiles = Array.from(e.target.files);
+            setSelectedFiles(prev => [...prev, ...newFiles]);
             e.target.value = '';
         }
     };
 
     const handleRemoveNewFile = (indexToRemove) => {
-        setSelectedFiles(prev => {
-            const target = prev[indexToRemove];
-            if (target?.previewUrl) {
-                URL.revokeObjectURL(target.previewUrl);
-                previewUrlsRef.current.delete(target.previewUrl);
-            }
-            return prev.filter((_, idx) => idx !== indexToRemove);
-        });
+        setSelectedFiles(prev => prev.filter((_, idx) => idx !== indexToRemove));
     };
 
     const handleRemoveExistingImage = (indexToRemove) => {
@@ -703,79 +724,12 @@ export default function AdminStore() {
 
     const handleSaveProduct = async (e) => {
         e.preventDefault();
-
-        const trimmedName = (formData.name || '').trim();
-        const parsedPrice = parseInt(formData.price, 10);
-        const parsedStock = parseInt(formData.stock, 10);
-
-        if (!trimmedName) {
-            alert('الرجاء إدخال اسم المنتج');
-            return;
-        }
-        if (Number.isNaN(parsedPrice) || parsedPrice < 0) {
-            alert('الرجاء إدخال سعر صحيح (0 أو أكثر)');
-            return;
-        }
-        if (Number.isNaN(parsedStock) || parsedStock < 0) {
-            alert('الرجاء إدخال كمية مخزون صحيحة');
-            return;
-        }
-
-        // Resolve stage & authorized class targets synchronously before closing modal
-        let productStage = 'الكل';
-        if (isGeneralAdmin) {
-            productStage = formData.stage || 'الكل';
-        } else if (isServant && servant) {
-            productStage = allowedStages.includes(formData.stage) ? formData.stage : myStage;
-        }
-
-        const currentStageClasses = STAGE_CLASS_MAP[productStage] || [];
-        const authorizedStageClasses = isGeneralAdmin
-            ? currentStageClasses
-            : currentStageClasses.filter(cls => normAuthorizedSet.has(cleanArabicStr(cls)));
-
-        let targetClass = '';
-        let selectedClasses = [];
-
-        if (!isGeneralAdmin && isClassServant) {
-            selectedClasses = (formData.assignedClasses || []).filter(cls => normAuthorizedSet.has(cleanArabicStr(cls)));
-            if (selectedClasses.length === 0) {
-                alert('الرجاء تحديد فصل واحد على الأقل من فصولك');
-                return;
-            }
-            targetClass = selectedClasses[0] || '';
-        } else if (productStage !== 'الكل') {
-            const picked = (formData.assignedClasses || []).filter(cls => authorizedStageClasses.includes(cls));
-            const hasFullStageSelection =
-                (isGeneralAdmin || (isStageServant && authorizedStageClasses.length === currentStageClasses.length)) &&
-                currentStageClasses.length > 0 &&
-                currentStageClasses.every(cls => picked.includes(cls));
-
-            if (hasFullStageSelection) {
-                selectedClasses = [];
-                targetClass = '';
-            } else {
-                if (!isGeneralAdmin && picked.length === 0) {
-                    alert('الرجاء تحديد فصل واحد على الأقل للمنتج');
-                    return;
-                }
-                selectedClasses = picked;
-                if (selectedClasses.length === 1) targetClass = selectedClasses[0];
-            }
-        }
-
-        if (formData.id) {
-            const existingProd = products.find(pr => pr.id === formData.id);
-            if (existingProd && !canManageProduct(existingProd)) {
-                alert('عذراً، لا تملك صلاحية تعديل هذا المنتج العام أو الخاص بفصول أخرى.');
-                return;
-            }
-        }
+        if (uploading) return;
 
         // ── Step 1: Snapshot ALL form state & files into locals ────────────────
-        const snapFormData = { ...formData, name: trimmedName };
-        const snapFiles = selectedFiles.map(entry => entry.file);
-        const isEditing = !!snapFormData.id;
+        const snapFormData = { ...formData };
+        const snapFiles    = [...selectedFiles];
+        const isEditing    = !!snapFormData.id;
 
         // ── Step 2: Close modal INSTANTLY (<50ms) ─────────────────────────────
         setShowForm(false);
@@ -795,13 +749,37 @@ export default function AdminStore() {
                     tempUrlIndex: snapFormData.images.length + i
                 }));
 
+                // 3b. Resolve stage / class info from snapshot
+                let productStage = 'الكل';
+                if (isGeneralAdmin) {
+                    productStage = snapFormData.stage || 'الكل';
+                } else if (isServant && servant) {
+                    productStage = myStage;
+                }
+
+                const currentStageClasses = STAGE_CLASS_MAP[productStage] || [];
+                const isAllSelected =
+                    currentStageClasses.length > 0 &&
+                    currentStageClasses.every(cls => snapFormData.assignedClasses?.includes(cls));
+
+                let targetClass = '';
+                let selectedClasses = [];
+
+                if (isClassServant) {
+                    selectedClasses = (snapFormData.assignedClasses || []).filter(cls => myClasses.includes(cls));
+                    targetClass = selectedClasses[0] || '';
+                } else if (productStage !== 'الكل' && !isAllSelected) {
+                    selectedClasses = (snapFormData.assignedClasses || []).filter(cls => currentStageClasses.includes(cls));
+                    if (selectedClasses.length === 1) targetClass = selectedClasses[0];
+                }
+
                 const isPending = pendingFilesToQueue.length > 0 || (snapFormData.id && snapFormData.pendingUpload);
 
                 const pData = {
-                    name: trimmedName,
+                    name: snapFormData.name,
                     description: snapFormData.description || '',
-                    price: parsedPrice,
-                    stock: Math.max(0, parsedStock),
+                    price: parseInt(snapFormData.price, 10),
+                    stock: Math.max(0, parseInt(snapFormData.stock, 10) || 0),
                     images: uploadedUrls,
                     assignedClass: targetClass,
                     assignedClasses: selectedClasses,
@@ -855,11 +833,8 @@ export default function AdminStore() {
         })();
     };
 
+
     const handleEdit = (p) => {
-        if (!canManageProduct(p)) {
-            alert('عذراً، هذا المنتج عام أو مشترك مع فصول أخرى ولا يمكنك تعديله.');
-            return;
-        }
         const stage = p.stage || 'الكل';
         let classes = p.assignedClasses || [];
         if (classes.length === 0 && p.assignedClass) {
@@ -869,10 +844,6 @@ export default function AdminStore() {
             classes = STAGE_CLASS_MAP[stage] || [];
         }
 
-        setSelectedFiles(prev => {
-            revokeSelectedPreviews(prev);
-            return [];
-        });
         setFormData({ 
             id: p.id, 
             name: p.name, 
@@ -890,10 +861,6 @@ export default function AdminStore() {
 
     const handleDelete = async (id) => {
         const prod = products.find(p => p.id === id);
-        if (!canManageProduct(prod)) {
-            alert('عذراً، لا تملك صلاحية حذف هذا المنتج.');
-            return;
-        }
         if (window.confirm('هل أنت متأكد من حذف هذا المنتج؟')) {
             await deleteDoc(doc(db, 'products', id));
             logAuditEvent({
@@ -905,6 +872,55 @@ export default function AdminStore() {
             });
         }
     };
+
+    const displayedProducts = useMemo(() => {
+        const uniqueProductsMap = new Map();
+        (products || []).forEach(p => {
+            if (p && p.id && !uniqueProductsMap.has(p.id)) {
+                uniqueProductsMap.set(p.id, p);
+            }
+        });
+        const list = Array.from(uniqueProductsMap.values());
+
+        return list.filter(p => {
+            const normProductStage = cleanArabicStr(p.stage || 'الكل');
+            const normFilterStage = cleanArabicStr(storeFilterStage || 'الكل');
+
+            if (storeFilterStage !== 'الكل' && normProductStage !== 'الكل' && normProductStage !== normFilterStage) {
+                return false;
+            }
+
+            const classes = p.assignedClasses || (p.assignedClass ? [p.assignedClass] : []);
+            const normClasses = classes.map(c => cleanArabicStr(c));
+            const normFilterClass = cleanArabicStr(storeFilterClass);
+
+            const isAvailableToAllClasses = normClasses.includes(cleanArabicStr('كل الفصول')) || 
+                                            normClasses.includes(cleanArabicStr('كل فصول المرحلة')) || 
+                                            classes.length === 0;
+
+            if (storeFilterClass && storeFilterClass !== 'الكل' && storeFilterClass !== 'كل فصولي') {
+                if (!normClasses.includes(normFilterClass) && !isAvailableToAllClasses) {
+                    return false;
+                }
+            }
+
+            if (isStageServant) {
+                const managed = (hasExplicitManagedClasses
+                    ? allAuthorizedClasses
+                    : allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || [])).map(c => cleanArabicStr(c));
+                if (!isAvailableToAllClasses && !normClasses.some(c => managed.includes(c))) {
+                    return false;
+                }
+            } else if (isClassServant) {
+                const myNormClasses = myClasses.map(c => cleanArabicStr(c));
+                if (!isAvailableToAllClasses && !normClasses.some(c => myNormClasses.includes(c))) {
+                    return false;
+                }
+            }
+
+            return true;
+        });
+    }, [products, storeFilterStage, storeFilterClass, isStageServant, hasExplicitManagedClasses, isClassServant, allAuthorizedClasses, allowedStages, myStage, myClasses]);
 
     return (
         <div className="max-w-6xl mx-auto px-4 py-6 sm:py-8 min-h-[75vh] print:hidden" dir="rtl">
@@ -918,9 +934,13 @@ export default function AdminStore() {
                                 value={storeFilterStage}
                                 onChange={(e) => {
                                     const nextStage = e.target.value;
-                                    setFilterOverrides({ forUserId: currentUserId, stage: nextStage, className: '' });
+                                    setStoreFilterStage(nextStage);
                                     localStorage.setItem('selectedStageFilter', nextStage);
-                                    localStorage.setItem('selectedClassFilter', '');
+                                    const stageCls = nextStage !== 'الكل' ? (STAGE_CLASS_MAP[nextStage] || []) : allAuthorizedClasses;
+                                    const nextValidClasses = allAuthorizedClasses.filter(c => nextStage === 'الكل' || stageCls.includes(c));
+                                    const nextClass = (nextValidClasses.length === 1 && !isGeneralAdmin) ? nextValidClasses[0] : '';
+                                    setStoreFilterClass(nextClass);
+                                    localStorage.setItem('selectedClassFilter', nextClass);
                                 }}
                                 disabled={!isGeneralAdmin && allowedStages.length <= 1}
                             >
@@ -935,20 +955,17 @@ export default function AdminStore() {
                                 value={storeFilterClass}
                                 onChange={(e) => {
                                     const nextClass = e.target.value;
-                                    setFilterOverrides(prev => ({
-                                        forUserId: currentUserId,
-                                        stage: prev.forUserId === currentUserId ? prev.stage : storeFilterStage,
-                                        className: nextClass
-                                    }));
+                                    setStoreFilterClass(nextClass);
                                     localStorage.setItem('selectedClassFilter', nextClass);
                                 }}
+                                disabled={!isGeneralAdmin && selectableClasses.length <= 1}
                             >
-                                <option value="" className="bg-white dark:bg-[#0f172a] text-slate-900 dark:text-white">{storeFilterStage === 'الكل' ? 'كل الفصول' : 'كل فصول المرحلة'}</option>
-                                {(
-                                    storeFilterStage === 'الكل'
-                                        ? (isGeneralAdmin ? Object.values(STAGE_CLASS_MAP).flat() : allAuthorizedClasses)
-                                        : (STAGE_CLASS_MAP[storeFilterStage] || []).filter(cls => isGeneralAdmin || normAuthorizedSet.has(cleanArabicStr(cls)))
-                                ).map(cls => (
+                                <option value="" className="bg-white dark:bg-[#0f172a] text-slate-900 dark:text-white">
+                                    {hasExplicitManagedClasses 
+                                        ? 'كل الفصول المصرح بها' 
+                                        : (storeFilterStage === 'الكل' ? 'كل الفصول' : 'كل فصول المرحلة')}
+                                </option>
+                                {selectableClasses.map(cls => (
                                     <option key={cls} value={cls} className="bg-white dark:bg-[#0f172a] text-slate-900 dark:text-white">{cls}</option>
                                 ))}
                             </select>
@@ -978,9 +995,12 @@ export default function AdminStore() {
 
             <StoreSchedulePanel 
                 isGeneralAdmin={isGeneralAdmin}
-                isStageServant={isStageServant}
+                isServant={isServant}
                 servant={servant}
-                allAuthorizedClasses={allAuthorizedClasses}
+                myStage={myStage}
+                myClass={myClass}
+                myClasses={myClasses}
+                roleNorm={roleNorm}
                 storeFilterStage={storeFilterStage}
                 storeFilterClass={storeFilterClass}
             />
@@ -1029,11 +1049,11 @@ export default function AdminStore() {
                                 </div>
                                 <div className="space-y-1.5">
                                     <label className="block text-xs font-bold text-slate-600 dark:text-slate-400">السعر بالصفات *</label>
-                                    <input className="w-full p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-900 dark:text-white placeholder-slate-400 focus:ring-2 focus:ring-blue-500 outline-none" type="number" min="0" placeholder="مثلاً: 20" value={formData.price} onChange={e => setFormData({...formData, price: e.target.value})} required />
+                                    <input className="w-full p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-900 dark:text-white placeholder-slate-400 focus:ring-2 focus:ring-blue-500 outline-none" type="number" placeholder="مثلاً: 20" value={formData.price} onChange={e => setFormData({...formData, price: e.target.value})} required />
                                 </div>
                                 <div className="space-y-1.5">
                                     <label className="block text-xs font-bold text-slate-600 dark:text-slate-400">المخزون المتوفر *</label>
-                                    <input className="w-full p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-900 dark:text-white placeholder-slate-400 focus:ring-2 focus:ring-blue-500 outline-none" type="number" min="0" placeholder="مثلاً: 5" value={formData.stock} onChange={e => setFormData({...formData, stock: e.target.value})} required />
+                                    <input className="w-full p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-900 dark:text-white placeholder-slate-400 focus:ring-2 focus:ring-blue-500 outline-none" type="number" placeholder="مثلاً: 5" value={formData.stock} onChange={e => setFormData({...formData, stock: e.target.value})} required />
                                 </div>
                             </div>
                             
@@ -1045,19 +1065,18 @@ export default function AdminStore() {
                                         value={formData.stage || 'الكل'}
                                         onChange={e => {
                                             const nextStage = e.target.value;
-                                            const stageList = STAGE_CLASS_MAP[nextStage] || [];
-                                            const filteredList = isGeneralAdmin
-                                                ? stageList
-                                                : stageList.filter(c => normAuthorizedSet.has(cleanArabicStr(c)));
+                                            const stageClassesForUser = isGeneralAdmin
+                                                ? (STAGE_CLASS_MAP[nextStage] || [])
+                                                : (STAGE_CLASS_MAP[nextStage] || []).filter(c => allAuthorizedClasses.includes(c));
                                             setFormData({ 
                                                 ...formData, 
                                                 stage: nextStage, 
-                                                assignedClasses: nextStage === 'الكل' ? [] : filteredList 
+                                                assignedClasses: nextStage === 'الكل' ? [] : stageClassesForUser 
                                             });
                                         }}
                                         disabled={!isGeneralAdmin && allowedStages.length <= 1}
                                     >
-                                        {isGeneralAdmin && (
+                                        {(isGeneralAdmin || allowedStages.length > 1) && (
                                             <option value="الكل">الكل (عام لكل المراحل)</option>
                                         )}
                                         {allowedStages.map(stage => (
@@ -1074,14 +1093,14 @@ export default function AdminStore() {
                                         </div>
                                     ) : (() => {
                                         const currentStageClasses = STAGE_CLASS_MAP[formData.stage] || [];
-                                        const selectableStageClasses = isGeneralAdmin
-                                            ? currentStageClasses
-                                            : currentStageClasses.filter(cls => normAuthorizedSet.has(cleanArabicStr(cls)));
+                                        const selectableStageClasses = isGeneralAdmin 
+                                            ? currentStageClasses 
+                                            : currentStageClasses.filter(c => allAuthorizedClasses.includes(c));
                                         const isAllSelected = selectableStageClasses.length > 0 && selectableStageClasses.every(cls => formData.assignedClasses?.includes(cls));
                                         
                                         return (
                                             <div className="space-y-4">
-                                                {(isGeneralAdmin || isStageServant) && selectableStageClasses.length > 1 && (
+                                                {(isGeneralAdmin || (isStageServant && !hasExplicitManagedClasses)) && (
                                                     <label className="flex items-center gap-3 p-3 bg-slate-100 dark:bg-[#1e293b] border border-slate-300 dark:border-slate-700 rounded-xl cursor-pointer hover:bg-slate-200 dark:hover:bg-slate-800/80 transition-colors font-bold text-slate-800 dark:text-slate-200">
                                                         <input 
                                                             type="checkbox"
@@ -1100,14 +1119,14 @@ export default function AdminStore() {
                                                                 setFormData({ ...formData, assignedClasses: updated });
                                                             }}
                                                         />
-                                                        <span>كل فصول المرحلة المتاحة (تحديد الكل)</span>
+                                                        <span>كل فصول المرحلة (تحديد الكل)</span>
                                                     </label>
                                                 )}
 
                                                 <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
                                                     {currentStageClasses.map(cls => {
                                                         const isChecked = formData.assignedClasses?.includes(cls) || false;
-                                                        const checkboxDisabled = isGeneralAdmin ? false : !normAuthorizedSet.has(cleanArabicStr(cls));
+                                                        const checkboxDisabled = isGeneralAdmin ? false : !allAuthorizedClasses.includes(cls);
                                                         const checkboxChecked = checkboxDisabled ? false : isChecked;
                                                         
                                                         return (
@@ -1174,10 +1193,10 @@ export default function AdminStore() {
                                     ))}
 
                                     {/* الصور المختارة حديثاً قبل الحفظ */}
-                                    {selectedFiles.map((entry, idx) => (
+                                    {selectedFiles.map((file, idx) => (
                                         <SelectedFilePreview
-                                            key={entry.id}
-                                            previewUrl={entry.previewUrl}
+                                            key={`new-${idx}-${file.name}-${file.lastModified || idx}`}
+                                            file={file}
                                             onRemove={() => handleRemoveNewFile(idx)}
                                         />
                                     ))}
@@ -1289,8 +1308,8 @@ export default function AdminStore() {
                             )}
 
                             <div className="flex gap-4 pt-2">
-                                <button type="submit" className="flex-1 bg-blue-600 text-white py-3.5 rounded-xl font-bold shadow-md hover:bg-blue-700 cursor-pointer disabled:opacity-50 transition-all active:scale-[0.99]">
-                                    {formData.id ? 'حفظ التعديلات ✅' : 'إضافة المنتج للمعرض ✅'}
+                                <button type="submit" className="flex-1 bg-blue-600 text-white py-3.5 rounded-xl font-bold shadow-md hover:bg-blue-700 cursor-pointer disabled:opacity-50 transition-all active:scale-[0.99]" disabled={uploading}>
+                                    {uploading ? 'جاري الحفظ...' : (formData.id ? 'حفظ التعديلات ✅' : 'إضافة المنتج للمعرض ✅')}
                                 </button>
                                 <button type="button" onClick={handleToggleForm} className="px-6 py-3.5 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-bold rounded-xl hover:bg-slate-200 dark:hover:bg-slate-700 transition-all cursor-pointer">
                                     إلغاء
@@ -1308,43 +1327,36 @@ export default function AdminStore() {
                     {displayedProducts.length === 0 ? (
                         <div className="col-span-full text-center py-20 font-bold text-slate-400 dark:text-slate-500">لا توجد منتجات معروضة لهذا الفصل.</div>
                     ) : (
-                        displayedProducts.map(p => {
-                            const canManage = canManageProduct(p);
-                            return (
-                                <div key={p.id} className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 shadow-sm rounded-2xl overflow-hidden flex flex-col relative">
-                                    <div className="h-40 bg-slate-50 dark:bg-[#0f172a] border-b border-slate-200 dark:border-slate-800 p-2 flex items-center justify-center">
-                                        {p.images?.[0] ? (
-                                            <img src={p.images[0]} alt={p.name} className="max-w-full max-h-full object-contain rounded-lg" />
-                                        ) : (
-                                            <div className="text-slate-400 dark:text-slate-700 flex items-center justify-center w-full h-full"><ImageIcon size={32} /></div>
-                                        )}
+                        displayedProducts.map(p => (
+                            <div key={p.id} className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 shadow-sm rounded-2xl overflow-hidden flex flex-col relative">
+                                <div className="h-40 bg-slate-50 dark:bg-[#0f172a] border-b border-slate-200 dark:border-slate-800 p-2 flex items-center justify-center">
+                                    {p.images?.[0] ? (
+                                        <img src={p.images[0]} alt={p.name} className="max-w-full max-h-full object-contain rounded-lg" />
+                                    ) : (
+                                        <div className="text-slate-350 dark:text-slate-700 flex items-center justify-center w-full h-full"><ImageIcon size={32} /></div>
+                                    )}
+                                </div>
+                                <div className="p-4 flex-1 flex flex-col justify-between">
+                                    <div>
+                                        <h3 className="font-bold text-lg mb-1 text-slate-800 dark:text-slate-100">{p.name}</h3>
+                                        <p className="text-slate-500 dark:text-slate-400 text-sm font-medium mb-4">
+                                            <span>المخزون: </span>
+                                            <span className="font-bold text-slate-700 dark:text-slate-200" dir="ltr">{p.stock}</span>
+                                            <span className="mx-2 opacity-50">|</span>
+                                            <span>الفصول: </span>
+                                            <span className="dark:text-blue-400 font-semibold text-blue-600">{(p.assignedClasses || (p.assignedClass ? [p.assignedClass] : [])).join(', ') || 'كل الفصول'}</span>
+                                        </p>
                                     </div>
-                                    <div className="p-4 flex-1 flex flex-col justify-between">
-                                        <div>
-                                            <h3 className="font-bold text-lg mb-1 text-slate-800 dark:text-slate-100">{p.name}</h3>
-                                            <p className="text-slate-500 dark:text-slate-400 text-sm font-medium mb-4">
-                                                <span>المخزون: </span>
-                                                <span className="font-bold text-slate-700 dark:text-slate-200" dir="ltr">{p.stock}</span>
-                                                <span className="mx-2 opacity-50">|</span>
-                                                <span>الفصول: </span>
-                                                <span className="dark:text-blue-400 font-semibold text-blue-600">{(p.assignedClasses || (p.assignedClass ? [p.assignedClass] : [])).join(', ') || 'كل الفصول'}</span>
-                                            </p>
-                                        </div>
-                                        <div className="flex justify-between items-center mt-2">
-                                            <span className="font-bold text-amber-600 dark:text-amber-400"><span dir="ltr">{p.price}</span> صفة</span>
-                                            {canManage ? (
-                                                <div className="flex gap-2">
-                                                    <button onClick={() => handleEdit(p)} className="bg-amber-50 text-amber-600 dark:bg-amber-500/10 dark:text-amber-400 border border-transparent dark:border-amber-500/20 hover:dark:bg-amber-500/20 rounded-lg p-2 transition-colors cursor-pointer"><Edit2 size={16}/></button>
-                                                    <button onClick={() => handleDelete(p.id)} className="bg-rose-50 text-rose-600 dark:bg-rose-500/10 dark:text-rose-400 border border-transparent dark:border-rose-500/20 hover:dark:bg-rose-500/20 rounded-lg p-2 transition-colors cursor-pointer"><Trash2 size={16}/></button>
-                                                </div>
-                                            ) : (
-                                                <span className="text-[11px] font-bold text-slate-400 dark:text-slate-500 bg-slate-100 dark:bg-slate-800 px-2.5 py-1 rounded-lg">عام للعرض فقط</span>
-                                            )}
+                                    <div className="flex justify-between items-center mt-2">
+                                        <span className="font-bold text-amber-600 dark:text-amber-400"><span dir="ltr">{p.price}</span> صفة</span>
+                                        <div className="flex gap-2">
+                                            <button onClick={() => handleEdit(p)} className="bg-amber-50 text-amber-600 dark:bg-amber-500/10 dark:text-amber-400 border border-transparent dark:border-amber-500/20 hover:dark:bg-amber-500/20 rounded-lg p-2 transition-colors cursor-pointer"><Edit2 size={16}/></button>
+                                            <button onClick={() => handleDelete(p.id)} className="bg-rose-50 text-rose-600 dark:bg-rose-500/10 dark:text-rose-450 border border-transparent dark:border-rose-500/20 hover:dark:bg-rose-500/20 rounded-lg p-2 transition-colors cursor-pointer"><Trash2 size={16}/></button>
                                         </div>
                                     </div>
                                 </div>
-                            );
-                        })
+                            </div>
+                        ))
                     )}
                 </div>
             )}
