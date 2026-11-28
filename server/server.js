@@ -3,7 +3,6 @@ import cors from 'cors';
 import { initializeApp, cert } from 'firebase-admin/app';
 import { getMessaging } from 'firebase-admin/messaging';
 import { getFirestore, Timestamp, FieldValue } from 'firebase-admin/firestore';
-import { getAuth } from 'firebase-admin/auth';
 import { readFileSync } from 'fs';
 import dotenv from 'dotenv';
 
@@ -214,6 +213,8 @@ const verifyActiveServantSender = async (senderId) => {
   }
 };
 
+let cachedGetAuth = null;
+
 const verifyFirebaseAuthBearer = async (req) => {
   const authHeader = String(req.headers.authorization || '');
   if (!authHeader.startsWith('Bearer ')) return { ok: false };
@@ -221,7 +222,11 @@ const verifyFirebaseAuthBearer = async (req) => {
   // Firebase ID tokens are 3-segment JWTs; avoid colliding with plain static secrets
   if (!idToken || idToken.split('.').length !== 3) return { ok: false };
   try {
-    const decoded = await getAuth().verifyIdToken(idToken);
+    if (!cachedGetAuth) {
+      const authMod = await import('firebase-admin/auth');
+      cachedGetAuth = authMod.getAuth;
+    }
+    const decoded = await cachedGetAuth().verifyIdToken(idToken);
     if (!decoded?.uid) return { ok: false };
 
     if (decoded.uid === ROOT_ADMIN_UID || decoded.email?.toLowerCase() === ROOT_ADMIN_EMAIL) {
