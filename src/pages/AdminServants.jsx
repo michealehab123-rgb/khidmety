@@ -1,19 +1,24 @@
 import { useState, useEffect, useMemo } from 'react';
-import { collection, addDoc, onSnapshot, query, where, getDocs, db, doc, deleteDoc, setDoc, updateDoc } from '../firebase';
-import { UserPlus, Search, Users, Shield, MapPin, Phone, Hash, Lock, Briefcase, Mail, Trash2, Calendar, Check, ClipboardList, FileSpreadsheet } from 'lucide-react';
-import { Navigate, Link, useLocation } from 'react-router-dom';
+import { collection, onSnapshot, query, where, runTransaction, db, doc, deleteDoc, setDoc, updateDoc } from '../firebase';
+import { UserPlus, Search, Users, Shield, MapPin, Phone, Lock, Mail, Trash2, Calendar, Check, ClipboardList, FileSpreadsheet } from 'lucide-react';
+import { Link, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { exportServantsToExcel, exportToExcelGeneric } from '../utils/excelExport';
+import { exportToExcelGeneric } from '../utils/excelExport';
 import { matchArabicText } from '../utils/arabicSearch';
+import { STAGE_CLASS_MAP } from '../constants';
+import { normalizeArabic } from '../utils/dashboardHelpers';
+import { logAuditEvent, AUDIT_CATEGORIES } from '../services/auditLogger';
+import { getLastFridayDate } from '../utils/dateHelpers';
 
-const generateWeeks = (count = 12) => {
+const generateWeeks = () => {
     const weeks = [];
     const today = new Date();
     
     // Find the Friday at the end of the current week (from Saturday to Friday)
-    const currentFriday = new Date();
-    const daysToFriday = (5 - today.getDay() + 7) % 7;
-    currentFriday.setDate(today.getDate() + daysToFriday);
+    const lastFridayStr = getLastFridayDate(today);
+    const [y, m, d] = lastFridayStr.split('-').map(Number);
+    const currentFriday = new Date(y, m - 1, d);
+    currentFriday.setHours(23, 59, 59, 999);
     
     const minFriday = new Date(2026, 5, 19); // Friday June 19, 2026
     minFriday.setHours(0, 0, 0, 0);
@@ -78,7 +83,7 @@ const getFridaysInMonth = (year, month) => {
     return fridays;
 };
 
-const weeksList = generateWeeks(12);
+const weeksList = generateWeeks();
 
 const getCleanCreatedAtTime = (s) => {
     if (!s || !s.createdAt) return 0;
@@ -102,41 +107,9 @@ const isServantActiveInWeek = (s, fridayStr) => {
     
     const parts = fridayStr.split('-');
     const friday = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
-    // Set to the end of Friday (23:59:59.999)
     friday.setHours(23, 59, 59, 999);
     
     return createdTime <= friday.getTime();
-};
-
-const STAGE_CLASS_MAP = {
-  'ابتدائي': [
-    'حضانة/ملائكة',
-    'أولى ابتدائى',
-    'ثانية ابتدائى',
-    'ثالثة ابتدائى',
-    'رابعة ابتدائى',
-    'خامسة ابتدائى',
-    'سادسة ابتدائي'
-  ],
-  'اعدادي': [
-    'اولي اعدادي',
-    'تانيه اعدادي',
-    'تالته اعدادي'
-  ],
-  'ثانوي': [
-    'اولي ثانوي',
-    'تانيه ثانوي',
-    'تالته ثانوي'
-  ]
-};
-
-const normalizeArabic = (str) => {
-    if (!str) return '';
-    return str
-        .replace(/[أإآا]/g, 'ا')
-        .replace(/[ىي]/g, 'ي')
-        .replace(/[ةه]/g, 'ه')
-        .trim();
 };
 
 const calculateFirstAvailableCode = (servantsList) => {
@@ -149,6 +122,21 @@ const calculateFirstAvailableCode = (servantsList) => {
         newCode++;
     }
     return String(newCode);
+};
+
+const getServantAssignedLabel = (sv) => {
+    if (!sv) return '—';
+    const roleNorm = normalizeArabic(sv.role || '');
+    if (roleNorm.includes('مرحله')) {
+        if (Array.isArray(sv.managedClasses) && sv.managedClasses.length > 0) {
+            return sv.managedClasses.join('، ');
+        }
+        return sv.assignedStage ? `كل فصول (${sv.assignedStage})` : 'أمين مرحلة';
+    }
+    if (Array.isArray(sv.myClasses) && sv.myClasses.length > 0) {
+        return sv.myClasses.join('، ');
+    }
+    return sv.assignedClass || sv.assignment || '—';
 };
 
 export default function AdminServants() {
@@ -172,9 +160,26 @@ export default function AdminServants() {
     const [pendingLoading, setPendingLoading] = useState(true);
     const [isRegOpen, setIsRegOpen] = useState(true);
 
+    const nextAvailableCode = useMemo(() => calculateFirstAvailableCode(allServants), [allServants]);
+    const actorName = typeof servant?.name === 'object' ? servant?.name?.name : servant?.name;
+    const performerName = actorName || user?.email || 'مسؤول';
+    const performerId = servant?.id || user?.uid || 'system';
+    const performerRole = servant?.role || (isGeneralAdmin ? 'أمين عام' : 'خادم');
+
     const handleApprove = async (id) => {
         try {
+            const target = pendingServants.find(p => p.id === id);
             await updateDoc(doc(db, 'servants', id), { status: 'approved' });
+            logAuditEvent({
+                action: 'قبول طلب تسجيل خادم',
+                category: AUDIT_CATEGORIES.SERVANTS,
+                details: `تمت الموافقة على انضمام الخادم "${target?.name || id}" (كود: ${target?.code || id})`,
+                targetName: target?.name || id,
+                targetId: id,
+                performerName,
+                performerId,
+                performerRole
+            });
             alert('تم قبول الخادم وتفعيل الحساب بنجاح ✅');
         } catch (error) {
             console.error("Error approving servant:", error);
@@ -186,7 +191,18 @@ export default function AdminServants() {
         const confirmReject = window.confirm("هل أنت متأكد من رفض هذا الطلب وحذفه نهائياً؟");
         if (!confirmReject) return;
         try {
+            const target = pendingServants.find(p => p.id === id);
             await deleteDoc(doc(db, 'servants', id));
+            logAuditEvent({
+                action: 'رفض طلب تسجيل خادم',
+                category: AUDIT_CATEGORIES.SERVANTS,
+                details: `تم رفض وحذف طلب تسجيل الخادم "${target?.name || id}" (كود: ${target?.code || id})`,
+                targetName: target?.name || id,
+                targetId: id,
+                performerName,
+                performerId,
+                performerRole
+            });
             alert('تم رفض وحذف طلب تسجيل الخادم نهائياً ❌');
         } catch (error) {
             console.error("Error rejecting servant:", error);
@@ -196,9 +212,20 @@ export default function AdminServants() {
 
     const handleToggleRegistration = async () => {
         try {
+            const nextState = !isRegOpen;
             await setDoc(doc(db, 'settings', 'registration'), {
-                isRegistrationOpen: !isRegOpen
+                isRegistrationOpen: nextState
             }, { merge: true });
+            logAuditEvent({
+                action: nextState ? 'فتح تسجيل الخدام الجدد' : 'إغلاق تسجيل الخدام الجدد',
+                category: AUDIT_CATEGORIES.SETTINGS,
+                details: `تم ${nextState ? 'فتح' : 'إغلاق'} رابط تسجيل الخدام الجدد`,
+                targetName: 'إعدادات التسجيل',
+                targetId: 'registration',
+                performerName,
+                performerId,
+                performerRole
+            });
         } catch (error) {
             console.error("Error toggling registration:", error);
             alert("حدث خطأ أثناء تعديل إعدادات التسجيل");
@@ -208,12 +235,7 @@ export default function AdminServants() {
     // Resolve Stage Admin / Class Servant
     const roleNorm = servant?.role ? normalizeArabic(servant.role) : '';
     const isStageServant = roleNorm === 'امين مرحله';
-    const isClassServant = roleNorm === 'امين فصل' || roleNorm === 'خادم فصل' || roleNorm === 'خادم';
     const isAuthorized = isGeneralAdmin || isStageServant;
-
-    // Resolve Stage Admin's stage scope
-    const rawStage = servant ? (servant.assignedStage || servant.grade || '') : '';
-    const normalizedRawStage = normalizeArabic(rawStage);
 
     const allowedStages = useMemo(() => {
         if (isGeneralAdmin) return Object.keys(STAGE_CLASS_MAP);
@@ -223,10 +245,11 @@ export default function AdminServants() {
             if (stages.length > 0) return stages;
         }
         const rawStage = servant.assignedStage || servant.grade || '';
+        const normRawStage = normalizeArabic(rawStage);
         const stages = [];
-        if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) stages.push('ابتدائي');
-        if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) stages.push('اعدادي');
-        if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) stages.push('ثانوي');
+        if (normRawStage.includes('ابتدائي')) stages.push('ابتدائي');
+        if (normRawStage.includes('اعدادي')) stages.push('اعدادي');
+        if (normRawStage.includes('ثانوي')) stages.push('ثانوي');
         
         const allClasses = [
             ...(Array.isArray(servant.managedClasses) ? servant.managedClasses : []),
@@ -244,7 +267,7 @@ export default function AdminServants() {
         return stages.length > 0 ? stages : Object.keys(STAGE_CLASS_MAP);
     }, [isGeneralAdmin, servant, authorizedClasses]);
 
-    let myStage = allowedStages[0] || 'الكل';
+    const myStage = allowedStages[0] || 'الكل';
 
     const allAuthorizedClasses = useMemo(() => {
         if (isGeneralAdmin) return Object.values(STAGE_CLASS_MAP).flat();
@@ -280,17 +303,18 @@ export default function AdminServants() {
         myClasses: []
     });
 
-    // Auto-populate stage for Stage Servant
+    // Auto-populate stage for Stage Servant on initial scope resolution
     useEffect(() => {
         if (isStageServant && allowedStages.length > 0) {
-            setFormData(prev => ({
-                ...prev,
-                assignedStage: allowedStages.join(' - '),
-                assignedStages: allowedStages
-            }));
-            if (!selectedStage) {
-                setSelectedStage(allowedStages.length === 1 ? allowedStages[0] : '');
-            }
+            setFormData(prev => {
+                if (prev.assignedStages && prev.assignedStages.length > 0) return prev;
+                return {
+                    ...prev,
+                    assignedStage: allowedStages.join(' - '),
+                    assignedStages: allowedStages
+                };
+            });
+            setSelectedStage(prev => prev || (allowedStages.length === 1 ? allowedStages[0] : ''));
         }
     }, [isStageServant, allowedStages]);
 
@@ -305,41 +329,21 @@ export default function AdminServants() {
         }
     }, [location]);
 
-    const authorizedClassesStr = (authorizedClasses || []).join(',');
-    
-
+    const authorizedClassesKey = useMemo(() => allAuthorizedClasses.join(','), [allAuthorizedClasses]);
+    const allowedStagesKey = useMemo(() => allowedStages.join(','), [allowedStages]);
 
     useEffect(() => {
-        // Gate 1: Check Auth loading
-        if (loading) {
-            console.log("AdminServants Fetch -> Auth is still loading, bypassing listener setup.");
-            return;
-        }
-
-        // Gate 2: If we are not General Admin, servant must be resolved
-        if (!isGeneralAdmin && !servant) {
-            console.log("AdminServants Fetch -> Servant data is undefined, bypassing listener setup.");
-            return;
-        }
-
-        // Gate 3: Check authorization
-        if (!isAuthorized) {
-            console.log("AdminServants Fetch -> User is not authorized, bypassing listener setup.");
-            return;
-        }
-
-        console.log("AdminServants Fetch -> Subscribing to 'servants' collection. Admin Stage:", myStage);
+        if (loading) return;
+        if (!isGeneralAdmin && !servant) return;
+        if (!isAuthorized) return;
 
         const servantsRef = collection(db, 'servants');
 
         const unsub = onSnapshot(servantsRef, (snapshot) => {
-            console.log("AdminServants Fetch -> Total fetched from Firestore:", snapshot.size, "Admin Stage:", myStage);
-
-            const allList = snapshot.docs.map(doc => {
-                const data = doc.data();
-                // Sanitize name if it's an object
+            const allList = snapshot.docs.map(d => {
+                const data = d.data();
                 const sanitizedName = typeof data.name === 'object' ? data.name.name : data.name;
-                return { id: doc.id, ...data, name: sanitizedName || '' };
+                return { id: d.id, ...data, name: sanitizedName || '' };
             });
 
             setAllServants(allList);
@@ -348,19 +352,19 @@ export default function AdminServants() {
 
             // Client-Side Scoped Filtering for Stage/Class Admins
             if (!isGeneralAdmin) {
-                const myAuthorizedNorm = allAuthorizedClasses.map(c => normalizeArabic(c));
-                const allowedStagesNorm = allowedStages.map(s => normalizeArabic(s));
+                const myAuthorizedNorm = allAuthorizedClasses.map(normalizeArabic);
+                const allowedStagesNorm = allowedStages.map(normalizeArabic);
                 list = list.filter(s => {
                     const sRoleNorm = normalizeArabic(s.role || '');
-                    if (sRoleNorm.includes('مرحله')) return false;
+                    if (sRoleNorm.includes('مرحله') || sRoleNorm.includes('امين عام')) return false;
 
                     const sStage = s.assignedStage || s.grade || '';
                     const sStages = Array.isArray(s.assignedStages) ? s.assignedStages : (sStage ? sStage.split(/[-–—,،]/).map(x => x.trim()) : []);
                     const stageMatch = sStages.some(st => allowedStagesNorm.includes(normalizeArabic(st)));
 
                     const sClasses = s.myClasses || (s.assignedClass ? [s.assignedClass] : []);
-                    const sClassesNorm = sClasses.map(c => normalizeArabic(c));
-                    const sManagedNorm = (s.managedClasses || []).map(c => normalizeArabic(c));
+                    const sClassesNorm = sClasses.map(normalizeArabic);
+                    const sManagedNorm = (s.managedClasses || []).map(normalizeArabic);
                     const allServantClassesNorm = [...sClassesNorm, ...sManagedNorm];
                     
                     return stageMatch || allServantClassesNorm.some(cls => myAuthorizedNorm.includes(cls));
@@ -368,17 +372,6 @@ export default function AdminServants() {
             }
 
             setServants(list);
-            
-            // Auto code assignment
-            const nextCode = calculateFirstAvailableCode(allList);
-            setFormData(prev => ({ 
-                ...prev, 
-                code: nextCode, 
-                password: nextCode,
-                assignedStage: isStageServant && myStage !== 'الكل' ? myStage : prev.assignedStage,
-                assignedStages: isStageServant && myStage !== 'الكل' ? [myStage] : (prev.assignedStages || (prev.assignedStage ? [prev.assignedStage] : []))
-            }));
-
             setServantsLoading(false);
         }, (error) => {
             console.error("Error fetching servants:", error);
@@ -386,7 +379,21 @@ export default function AdminServants() {
         });
 
         return () => unsub();
-    }, [servant, isGeneralAdmin, isAuthorized, loading, myStage, authorizedClassesStr]);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [servant?.id, isGeneralAdmin, isAuthorized, loading, myStage, authorizedClassesKey, allowedStagesKey]);
+
+    // Keep add-form code synced only when user hasn't customized password
+    useEffect(() => {
+        setFormData(prev => {
+            const wasDefaultPassword = !prev.password || prev.password === prev.code;
+            if (prev.code === nextAvailableCode && !wasDefaultPassword) return prev;
+            return {
+                ...prev,
+                code: nextAvailableCode,
+                password: wasDefaultPassword ? nextAvailableCode : prev.password
+            };
+        });
+    }, [nextAvailableCode]);
 
     // 1. Listen to registration settings
     useEffect(() => {
@@ -406,15 +413,15 @@ export default function AdminServants() {
         if (!isAuthorized) return;
         const q = query(collection(db, 'servants'), where('status', '==', 'pending'));
         const unsub = onSnapshot(q, (snapshot) => {
-            let list = snapshot.docs.map(doc => {
-                const data = doc.data();
+            let list = snapshot.docs.map(d => {
+                const data = d.data();
                 const sanitizedName = typeof data.name === 'object' ? data.name.name : data.name;
-                return { id: doc.id, ...data, name: sanitizedName || '' };
+                return { id: d.id, ...data, name: sanitizedName || '' };
             });
             // Client-Side Scoped Filtering for Stage Admins
             if (!isGeneralAdmin) {
-                const myAuthorizedNorm = allAuthorizedClasses.map(c => normalizeArabic(c));
-                const allowedStagesNorm = allowedStages.map(s => normalizeArabic(s));
+                const myAuthorizedNorm = allAuthorizedClasses.map(normalizeArabic);
+                const allowedStagesNorm = allowedStages.map(normalizeArabic);
                 list = list.filter(s => {
                     const sRoleNorm = normalizeArabic(s.role || '');
                     if (sRoleNorm.includes('مرحله')) return false;
@@ -424,8 +431,8 @@ export default function AdminServants() {
                     const stageMatch = sStages.some(st => allowedStagesNorm.includes(normalizeArabic(st)));
 
                     const sClasses = s.myClasses || (s.assignedClass ? [s.assignedClass] : []);
-                    const sClassesNorm = sClasses.map(c => normalizeArabic(c));
-                    const sManagedNorm = (s.managedClasses || []).map(c => normalizeArabic(c));
+                    const sClassesNorm = sClasses.map(normalizeArabic);
+                    const sManagedNorm = (s.managedClasses || []).map(normalizeArabic);
                     const allServantClassesNorm = [...sClassesNorm, ...sManagedNorm];
                     
                     return stageMatch || allServantClassesNorm.some(cls => myAuthorizedNorm.includes(cls));
@@ -438,7 +445,180 @@ export default function AdminServants() {
             setPendingLoading(false);
         });
         return () => unsub();
-    }, [isAuthorized, isGeneralAdmin, authorizedClassesStr]);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [isAuthorized, isGeneralAdmin, authorizedClassesKey, allowedStagesKey]);
+
+    // Move ALL useMemo hooks BEFORE early returns (Rules of Hooks!)
+    const filteredServants = useMemo(() => servants.filter(s => {
+        if (searchTerm && searchTerm.trim()) {
+            const combinedText = [s.name, s.code, s.phone, ...(s.phones || [])].filter(Boolean).join(' ');
+            if (!matchArabicText(searchTerm, combinedText)) return false;
+        }
+
+        if (selectedStage) {
+            const sStage = s.assignedStage || s.grade || '';
+            const sStages = Array.isArray(s.assignedStages) ? s.assignedStages : (sStage ? sStage.split(/[-–—,،]/).map(x => x.trim()) : []);
+            const match = sStages.some(st => normalizeArabic(st).includes(normalizeArabic(selectedStage))) || normalizeArabic(sStage).includes(normalizeArabic(selectedStage));
+            if (!match) return false;
+        }
+        if (selectedClass) {
+            const sClasses = s.myClasses || (s.assignedClass ? [s.assignedClass] : []);
+            const isManaged = s.managedClasses?.includes(selectedClass);
+            const isAssigned = sClasses.includes(selectedClass);
+            if (!isManaged && !isAssigned) return false;
+        }
+
+        return true;
+    }), [servants, searchTerm, selectedStage, selectedClass]);
+
+    const currentFridaysOfMonth = useMemo(() => {
+        return getFridaysInMonth(selectedYear, selectedMonth);
+    }, [selectedYear, selectedMonth]);
+
+    const followUpActiveServants = useMemo(() => {
+        if (activeTab !== 'followup') return [];
+
+        return filteredServants.filter(s => {
+            if (reportType === 'weekly') {
+                return isServantActiveInWeek(s, selectedWeekKey);
+            }
+            return currentFridaysOfMonth.some(fKey => isServantActiveInWeek(s, fKey));
+        });
+    }, [filteredServants, activeTab, reportType, selectedWeekKey, currentFridaysOfMonth]);
+
+    const followUpFilteredServants = useMemo(() => {
+        if (followUpFilter === 'all') return followUpActiveServants;
+
+        return followUpActiveServants.filter(s => {
+            if (reportType === 'weekly') {
+                const fData = s.weeklyFollowUp?.[selectedWeekKey] || {};
+                switch (followUpFilter) {
+                    case 'liturgy_attended': return fData.attendanceLiturgy === true;
+                    case 'liturgy_absent': return fData.attendanceLiturgy !== true;
+                    case 'service_attended': return fData.attendanceService === true;
+                    case 'service_absent': return fData.attendanceService !== true;
+                    case 'meeting_attended': return fData.attendanceMeeting === true;
+                    case 'meeting_absent': return fData.attendanceMeeting !== true;
+                    case 'prep_completed': return fData.preparation === true;
+                    case 'prep_absent': return fData.preparation !== true;
+                    default: return true;
+                }
+            }
+            const servantActiveFridays = currentFridaysOfMonth.filter(fKey => isServantActiveInWeek(s, fKey));
+            let attService = 0;
+            let attLiturgy = 0;
+            let attMeeting = 0;
+            let prepLesson = 0;
+
+            servantActiveFridays.forEach(fKey => {
+                const fData = s.weeklyFollowUp?.[fKey] || {};
+                if (fData.attendanceService) attService++;
+                if (fData.attendanceLiturgy) attLiturgy++;
+                if (fData.attendanceMeeting) attMeeting++;
+                if (fData.preparation) prepLesson++;
+            });
+
+            switch (followUpFilter) {
+                case 'liturgy_attended': return attLiturgy > 0;
+                case 'liturgy_absent': return attLiturgy === 0;
+                case 'service_attended': return attService > 0;
+                case 'service_absent': return attService === 0;
+                case 'meeting_attended': return attMeeting > 0;
+                case 'meeting_absent': return attMeeting === 0;
+                case 'prep_completed': return prepLesson > 0;
+                case 'prep_absent': return prepLesson === 0;
+                default: return true;
+            }
+        });
+    }, [followUpActiveServants, reportType, selectedWeekKey, currentFridaysOfMonth, followUpFilter]);
+
+    const followUpStats = useMemo(() => {
+        const totalServants = followUpActiveServants.length;
+        if (totalServants === 0) {
+            return { service: 0, liturgy: 0, meeting: 0, prep: 0, details: {} };
+        }
+
+        if (reportType === 'weekly') {
+            let serviceCount = 0;
+            let liturgyCount = 0;
+            let meetingCount = 0;
+            let prepCount = 0;
+            
+            followUpActiveServants.forEach(s => {
+                const data = s.weeklyFollowUp?.[selectedWeekKey] || {};
+                if (data.attendanceService) serviceCount++;
+                if (data.attendanceLiturgy) liturgyCount++;
+                if (data.attendanceMeeting) meetingCount++;
+                if (data.preparation) prepCount++;
+            });
+            
+            return {
+                service: Math.round((serviceCount / totalServants) * 100),
+                liturgy: Math.round((liturgyCount / totalServants) * 100),
+                meeting: Math.round((meetingCount / totalServants) * 100),
+                prep: Math.round((prepCount / totalServants) * 100),
+                details: {
+                    service: `${serviceCount} من ${totalServants}`,
+                    liturgy: `${liturgyCount} من ${totalServants}`,
+                    meeting: `${meetingCount} من ${totalServants}`,
+                    prep: `${prepCount} من ${totalServants}`
+                }
+            };
+        }
+        const fridaysCount = currentFridaysOfMonth.length;
+        if (fridaysCount === 0) {
+            return { service: 0, liturgy: 0, meeting: 0, prep: 0, details: {} };
+        }
+        
+        let serviceCount = 0;
+        let liturgyCount = 0;
+        let meetingCount = 0;
+        let prepCount = 0;
+        let totalPossible = 0;
+        
+        followUpActiveServants.forEach(s => {
+            const servantActiveFridays = currentFridaysOfMonth.filter(fKey => isServantActiveInWeek(s, fKey));
+            totalPossible += servantActiveFridays.length;
+            
+            servantActiveFridays.forEach(fKey => {
+                const data = s.weeklyFollowUp?.[fKey] || {};
+                if (data.attendanceService) serviceCount++;
+                if (data.attendanceLiturgy) liturgyCount++;
+                if (data.attendanceMeeting) meetingCount++;
+                if (data.preparation) prepCount++;
+            });
+        });
+        
+        if (totalPossible === 0) {
+            return { service: 0, liturgy: 0, meeting: 0, prep: 0, details: {} };
+        }
+
+        return {
+            service: Math.round((serviceCount / totalPossible) * 100),
+            liturgy: Math.round((liturgyCount / totalPossible) * 100),
+            meeting: Math.round((meetingCount / totalPossible) * 100),
+            prep: Math.round((prepCount / totalPossible) * 100),
+            details: {
+                service: `${serviceCount} من ${totalPossible}`,
+                liturgy: `${liturgyCount} من ${totalPossible}`,
+                meeting: `${meetingCount} من ${totalPossible}`,
+                prep: `${prepCount} من ${totalPossible}`
+            }
+        };
+    }, [followUpActiveServants, selectedWeekKey, reportType, currentFridaysOfMonth]);
+
+    const availableClasses = useMemo(() => {
+        const formStages = (formData.assignedStages && formData.assignedStages.length > 0)
+            ? formData.assignedStages
+            : (formData.assignedStage ? [formData.assignedStage] : (isGeneralAdmin ? [] : allowedStages));
+        
+        if (formStages.length > 0) {
+            const stageClasses = formStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+            if (isGeneralAdmin) return stageClasses;
+            return stageClasses.filter(c => allAuthorizedClasses.includes(c));
+        }
+        return isGeneralAdmin ? Object.values(STAGE_CLASS_MAP).flat() : allAuthorizedClasses;
+    }, [isGeneralAdmin, formData.assignedStages, formData.assignedStage, allowedStages, allAuthorizedClasses]);
 
     if (loading) {
         return (
@@ -542,12 +722,13 @@ export default function AdminServants() {
     const handleAddServant = async (e) => {
         e.preventDefault();
         
-        // Basic Validation
         const selectedStagesList = isGeneralAdmin 
             ? ((formData.assignedStages && formData.assignedStages.length > 0) 
                 ? formData.assignedStages 
                 : (formData.assignedStage ? [formData.assignedStage] : []))
-            : (myStage && myStage !== 'الكل' ? [myStage] : []);
+            : ((formData.assignedStages && formData.assignedStages.length > 0)
+                ? formData.assignedStages.filter(st => allowedStages.includes(st))
+                : allowedStages);
 
         if (!formData.name || !formData.password || selectedStagesList.length === 0) {
             alert('برجاء ملء الحقول الأساسية وتحديد المرحلة الدراسية بشكل صحيح (الاسم، كلمة المرور، المرحلة)');
@@ -557,63 +738,80 @@ export default function AdminServants() {
         const finalStage = selectedStagesList.join(' - ');
 
         try {
-            // Fetch all existing servants to guarantee fresh gap check
-            const servantsSnap = await getDocs(collection(db, 'servants'));
-            const servantsList = servantsSnap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            let candidateNum = Number(nextAvailableCode) || 4001;
+            let assignedCode = '';
 
-            // Dynamically calculate the first available code
-            const finalCode = calculateFirstAvailableCode(servantsList);
+            const isPasswordDefault = formData.password === formData.code;
 
-            // Check if there is an existing rejected or deleted servant with this code
-            const rejectedServant = servantsList.find(s => 
-                String(s.code || s.servantCode) === String(finalCode) && 
-                (s.status === 'rejected' || s.status === 'deleted')
-            );
+            for (let attempt = 0; attempt < 25; attempt++) {
+                const tryCode = String(candidateNum);
+                const finalPassword = isPasswordDefault ? tryCode : formData.password;
 
-            if (rejectedServant) {
-                console.log("Found rejected servant in firestore with code", finalCode, ". Deleting document to avoid duplicate...");
+                const payload = {
+                    name: formData.name.trim(),
+                    phone: formData.phone,
+                    address: formData.address,
+                    birthDate: formData.birthDate || '',
+                    code: tryCode,
+                    email: `${tryCode}@church.com`,
+                    password: finalPassword,
+                    role: formData.role,
+                    assignedStage: finalStage,
+                    assignedStages: selectedStagesList,
+                    grade: finalStage,
+                    status: 'approved',
+                    createdAt: new Date().toISOString()
+                };
+
+                if (formData.role === 'امين مرحله') {
+                    payload.managedClasses = formData.managedClasses || [];
+                    payload.assignedClass = '';
+                    payload.assignment = '';
+                    payload.myClasses = [];
+                } else {
+                    payload.myClasses = formData.myClasses || [];
+                    payload.assignedClass = formData.myClasses?.[0] || '';
+                    payload.assignment = formData.myClasses?.[0] || '';
+                    payload.managedClasses = [];
+                }
+
                 try {
-                    await deleteDoc(doc(db, 'servants', rejectedServant.id));
-                } catch (err) {
-                    console.error("Error deleting rejected servant document:", err);
+                    await runTransaction(db, async (transaction) => {
+                        const targetRef = doc(db, 'servants', tryCode);
+                        const existingSnap = await transaction.get(targetRef);
+                        if (existingSnap.exists()) {
+                            const existingStatus = existingSnap.data().status;
+                            if (existingStatus !== 'rejected' && existingStatus !== 'deleted') {
+                                throw new Error('CODE_TAKEN');
+                            }
+                        }
+                        transaction.set(targetRef, payload);
+                    });
+                    assignedCode = tryCode;
+                    break;
+                } catch (txErr) {
+                    if (txErr.message === 'CODE_TAKEN') {
+                        candidateNum++;
+                        continue;
+                    }
+                    throw txErr;
                 }
             }
 
-            const autoGeneratedEmail = `${finalCode}@church.com`;
-
-            // If they didn't customize the password, update it to match the new code
-            const isPasswordDefault = formData.password === formData.code;
-            const finalPassword = isPasswordDefault ? finalCode : formData.password;
-
-            const payload = {
-                name: formData.name,
-                phone: formData.phone,
-                address: formData.address,
-                birthDate: formData.birthDate || '',
-                code: finalCode,
-                email: autoGeneratedEmail,
-                password: finalPassword,
-                role: formData.role,
-                assignedStage: finalStage,
-                assignedStages: selectedStagesList,
-                grade: finalStage, // Backward compatibility
-                status: 'approved',
-                createdAt: new Date().toISOString()
-            };
-
-            if (formData.role === 'امين مرحله') {
-                payload.managedClasses = formData.managedClasses || [];
-                payload.assignedClass = '';
-                payload.assignment = '';
-                payload.myClasses = [];
-            } else {
-                payload.myClasses = formData.myClasses || [];
-                payload.assignedClass = formData.myClasses?.[0] || '';
-                payload.assignment = formData.myClasses?.[0] || ''; // Backward compatibility
-                payload.managedClasses = [];
+            if (!assignedCode) {
+                throw new Error('تعذر العثور على كود متاح في النظام');
             }
 
-            await setDoc(doc(db, 'servants', String(finalCode)), payload);
+            logAuditEvent({
+                action: 'إضافة خادم جديد',
+                category: AUDIT_CATEGORIES.SERVANTS,
+                details: `تمت إضافة الخادم "${formData.name}" بكود ${assignedCode} (${finalStage})`,
+                targetName: formData.name,
+                targetId: assignedCode,
+                performerName,
+                performerId,
+                performerRole
+            });
 
             setFormData({
                 name: '',
@@ -623,14 +821,14 @@ export default function AdminServants() {
                 code: '',
                 password: '',
                 role: 'امين فصل',
-                assignedStage: isStageServant && myStage !== 'الكل' ? myStage : '',
-                assignedStages: isStageServant && myStage !== 'الكل' ? [myStage] : [],
+                assignedStage: isStageServant ? allowedStages.join(' - ') : '',
+                assignedStages: isStageServant ? allowedStages : [],
                 assignedClass: '',
                 managedClasses: [],
                 myClasses: []
             });
             setShowAddForm(false);
-            alert(`تم إضافة الخادم بنجاح بكود: ${finalCode}`);
+            alert(`تم إضافة الخادم بنجاح بكود: ${assignedCode}`);
         } catch (error) {
             console.error("Error adding servant:", error);
             alert('حدث خطأ أثناء الإضافة');
@@ -648,10 +846,21 @@ export default function AdminServants() {
         }
 
         if (isStageServant) {
-            const targetStageNorm = normalizeArabic(targetServant.assignedStage || targetServant.grade || '');
-            const myStageNorm = normalizeArabic(myStage);
-            if (targetStageNorm !== myStageNorm) {
-                alert('خطأ أمني: لا تملك صلاحية حذف خادم خارج نطاق مرحلتك الدراسية.');
+            const targetRoleNorm = normalizeArabic(targetServant.role || '');
+            if (targetRoleNorm.includes('مرحله') || targetRoleNorm.includes('امين عام')) {
+                alert('خطأ أمني: لا تملك صلاحية حذف أمين مرحلة أو أمين عام.');
+                return;
+            }
+            const targetStages = Array.isArray(targetServant.assignedStages) && targetServant.assignedStages.length > 0
+                ? targetServant.assignedStages
+                : String(targetServant.assignedStage || targetServant.grade || '')
+                    .split(/[-–—,،]/)
+                    .map(x => x.trim())
+                    .filter(Boolean);
+            const normAllowedStages = allowedStages.map(normalizeArabic);
+            const isWithinScope = targetStages.length > 0 && targetStages.every(st => normAllowedStages.includes(normalizeArabic(st)));
+            if (!isWithinScope) {
+                alert('خطأ أمني: لا تملك صلاحية حذف خادم يتبع مرحلة أخرى خارج نطاق صلاحياتك.');
                 return;
             }
         }
@@ -659,6 +868,16 @@ export default function AdminServants() {
         try {
             await deleteDoc(doc(db, 'servants', servantId));
             setServants(prev => prev.filter(s => s.id !== servantId));
+            logAuditEvent({
+                action: 'حذف حساب خادم',
+                category: AUDIT_CATEGORIES.SERVANTS,
+                details: `تم حذف الخادم "${targetServant.name || servantId}" (كود: ${targetServant.code || servantId})`,
+                targetName: targetServant.name || servantId,
+                targetId: servantId,
+                performerName,
+                performerId,
+                performerRole
+            });
             alert("تم حذف حساب الخادم نهائياً 🗑️");
         } catch (error) {
             console.error("Error deleting servant:", error);
@@ -689,7 +908,7 @@ export default function AdminServants() {
                 s.address || '',
                 s.role || '',
                 s.assignedStage || '',
-                s.myClasses && s.myClasses.length > 0 ? s.myClasses.join('، ') : (s.assignedClass || ''),
+                getServantAssignedLabel(s),
                 s.birthDate || ''
             ];
         });
@@ -722,7 +941,7 @@ export default function AdminServants() {
                     idx + 1,
                     nameStr || '',
                     s.code || s.servantCode || '',
-                    s.myClasses && s.myClasses.length > 0 ? s.myClasses.join('، ') : (s.assignedClass || ''),
+                    getServantAssignedLabel(s),
                     fData.attendanceService ? 'حاضر ✅' : 'غائب ❌',
                     fData.attendanceLiturgy ? 'حاضر ✅' : 'غائب ❌',
                     fData.attendanceMeeting ? 'حاضر ✅' : 'غائب ❌',
@@ -743,29 +962,28 @@ export default function AdminServants() {
             rows = followUpFilteredServants.map((s, idx) => {
                 const nameStr = typeof s.name === 'object' ? s.name.name : s.name;
                 
-                // Calculate percentages for this month
-                const fridays = currentFridaysOfMonth;
+                const servantActiveFridays = currentFridaysOfMonth.filter(fKey => isServantActiveInWeek(s, fKey));
                 let serviceCount = 0;
                 let liturgyCount = 0;
                 let meetingCount = 0;
                 let prepCount = 0;
                 
-                fridays.forEach(fri => {
-                    const fData = s.weeklyFollowUp?.[fri.key] || {};
+                servantActiveFridays.forEach(fKey => {
+                    const fData = s.weeklyFollowUp?.[fKey] || {};
                     if (fData.attendanceService) serviceCount++;
                     if (fData.attendanceLiturgy) liturgyCount++;
                     if (fData.attendanceMeeting) meetingCount++;
                     if (fData.preparation) prepCount++;
                 });
                 
-                const total = fridays.length || 1;
-                const getPct = count => `${Math.round((count / total) * 100)}% (${count}/${total})`;
+                const total = servantActiveFridays.length;
+                const getPct = count => total > 0 ? `${Math.round((count / total) * 100)}% (${count}/${total})` : '0% (0/0)';
 
                 return [
                     idx + 1,
                     nameStr || '',
                     s.code || s.servantCode || '',
-                    s.myClasses && s.myClasses.length > 0 ? s.myClasses.join('، ') : (s.assignedClass || ''),
+                    getServantAssignedLabel(s),
                     getPct(serviceCount),
                     getPct(liturgyCount),
                     getPct(meetingCount),
@@ -794,185 +1012,43 @@ export default function AdminServants() {
             await updateDoc(doc(db, 'servants', servantId), {
                 weeklyFollowUp: updatedWeeklyFollowUp
             });
+
+            // مزامنة مع سجل توثيق نشاط الخادم (servantActivityLogs)
+            const targetData = updatedWeeklyFollowUp[weekKey] || {};
+            const activities = [];
+            if (targetData.attendanceService) activities.push('حضور الخدمة');
+            if (targetData.attendanceLiturgy) activities.push('حضور القداس');
+            if (targetData.attendanceMeeting) activities.push('حضور اجتماع الخدام');
+            if (targetData.preparation) activities.push('التحضير للدرس');
+
+            setDoc(doc(db, 'servantActivityLogs', `${servantId}_${weekKey}`), {
+                servantId: String(s?.id || s?.code || servantId),
+                servantName: typeof s?.name === 'object' ? s?.name?.name : (s?.name || ''),
+                servantPhone: s?.phone || '',
+                stage: s?.assignedStage || s?.stage || '',
+                className: s?.assignedClass || s?.myClass || '',
+                fridayDate: weekKey,
+                status: activities.length > 0 ? 'attended' : 'absent',
+                activities,
+                submittedAt: new Date().toISOString()
+            }, { merge: true }).catch(() => {});
         } catch (error) {
             console.error("Error updating weekly follow-up by admin:", error);
             alert('حدث خطأ أثناء حفظ التحديث');
         }
     };
 
-    const filteredServants = servants.filter(s => {
-        if (searchTerm && searchTerm.trim()) {
-            const combinedText = [s.name, s.code, s.phone, ...(s.phones || [])].filter(Boolean).join(' ');
-            if (!matchArabicText(searchTerm, combinedText)) return false;
-        }
-
-        if (selectedStage) {
-            const sStage = s.assignedStage || s.grade || '';
-            const sStages = Array.isArray(s.assignedStages) ? s.assignedStages : (sStage ? sStage.split(/[-–—,،]/).map(x => x.trim()) : []);
-            const match = sStages.some(st => normalizeArabic(st).includes(normalizeArabic(selectedStage))) || normalizeArabic(sStage).includes(normalizeArabic(selectedStage));
-            if (!match) return false;
-        }
-        if (selectedClass) {
-            const sClasses = s.myClasses || (s.assignedClass ? [s.assignedClass] : []);
-            const isManaged = s.managedClasses?.includes(selectedClass);
-            const isAssigned = sClasses.includes(selectedClass);
-            if (!isManaged && !isAssigned) return false;
-        }
-
-        return true;
-    });
-
-    const currentFridaysOfMonth = useMemo(() => {
-        return getFridaysInMonth(selectedYear, selectedMonth);
-    }, [selectedYear, selectedMonth]);
-
-    const followUpActiveServants = useMemo(() => {
-        if (activeTab !== 'followup') return [];
-
-        return filteredServants.filter(s => {
-            if (reportType === 'weekly') {
-                return isServantActiveInWeek(s, selectedWeekKey);
-            } else {
-                return currentFridaysOfMonth.some(fKey => isServantActiveInWeek(s, fKey));
-            }
-        });
-    }, [filteredServants, activeTab, reportType, selectedWeekKey, currentFridaysOfMonth]);
-
-    const followUpFilteredServants = useMemo(() => {
-        if (followUpFilter === 'all') return followUpActiveServants;
-
-        return followUpActiveServants.filter(s => {
-            if (reportType === 'weekly') {
-                const fData = s.weeklyFollowUp?.[selectedWeekKey] || {};
-                switch (followUpFilter) {
-                    case 'liturgy_attended': return fData.attendanceLiturgy === true;
-                    case 'liturgy_absent': return fData.attendanceLiturgy !== true;
-                    case 'service_attended': return fData.attendanceService === true;
-                    case 'service_absent': return fData.attendanceService !== true;
-                    case 'meeting_attended': return fData.attendanceMeeting === true;
-                    case 'meeting_absent': return fData.attendanceMeeting !== true;
-                    case 'prep_completed': return fData.preparation === true;
-                    case 'prep_absent': return fData.preparation !== true;
-                    default: return true;
-                }
-            } else {
-                const servantActiveFridays = currentFridaysOfMonth.filter(fKey => isServantActiveInWeek(s, fKey));
-                let attService = 0;
-                let attLiturgy = 0;
-                let attMeeting = 0;
-                let prepLesson = 0;
-
-                servantActiveFridays.forEach(fKey => {
-                    const fData = s.weeklyFollowUp?.[fKey] || {};
-                    if (fData.attendanceService) attService++;
-                    if (fData.attendanceLiturgy) attLiturgy++;
-                    if (fData.attendanceMeeting) attMeeting++;
-                    if (fData.preparation) prepLesson++;
-                });
-
-                switch (followUpFilter) {
-                    case 'liturgy_attended': return attLiturgy > 0;
-                    case 'liturgy_absent': return attLiturgy === 0;
-                    case 'service_attended': return attService > 0;
-                    case 'service_absent': return attService === 0;
-                    case 'meeting_attended': return attMeeting > 0;
-                    case 'meeting_absent': return attMeeting === 0;
-                    case 'prep_completed': return prepLesson > 0;
-                    case 'prep_absent': return prepLesson === 0;
-                    default: return true;
-                }
-            }
-        });
-    }, [followUpActiveServants, reportType, selectedWeekKey, currentFridaysOfMonth, followUpFilter]);
-
-    const followUpStats = useMemo(() => {
-        const totalServants = followUpActiveServants.length;
-        if (totalServants === 0) {
-            return { service: 0, liturgy: 0, meeting: 0, prep: 0, details: {} };
-        }
-
-        if (reportType === 'weekly') {
-            let serviceCount = 0;
-            let liturgyCount = 0;
-            let meetingCount = 0;
-            let prepCount = 0;
-            
-            followUpActiveServants.forEach(s => {
-                const data = s.weeklyFollowUp?.[selectedWeekKey] || {};
-                if (data.attendanceService) serviceCount++;
-                if (data.attendanceLiturgy) liturgyCount++;
-                if (data.attendanceMeeting) meetingCount++;
-                if (data.preparation) prepCount++;
+    const handleToggleSelfFollowUp = async (servantId, currentAllowed) => {
+        const nextAllowed = !currentAllowed;
+        try {
+            await updateDoc(doc(db, 'servants', servantId), {
+                allowSelfFollowUp: nextAllowed
             });
-            
-            return {
-                service: Math.round((serviceCount / totalServants) * 100),
-                liturgy: Math.round((liturgyCount / totalServants) * 100),
-                meeting: Math.round((meetingCount / totalServants) * 100),
-                prep: Math.round((prepCount / totalServants) * 100),
-                details: {
-                    service: `${serviceCount} من ${totalServants}`,
-                    liturgy: `${liturgyCount} من ${totalServants}`,
-                    meeting: `${meetingCount} من ${totalServants}`,
-                    prep: `${prepCount} من ${totalServants}`
-                }
-            };
-        } else {
-            const fridaysCount = currentFridaysOfMonth.length;
-            if (fridaysCount === 0) {
-                return { service: 0, liturgy: 0, meeting: 0, prep: 0, details: {} };
-            }
-            
-            let serviceCount = 0;
-            let liturgyCount = 0;
-            let meetingCount = 0;
-            let prepCount = 0;
-            let totalPossible = 0;
-            
-            followUpActiveServants.forEach(s => {
-                const servantActiveFridays = currentFridaysOfMonth.filter(fKey => isServantActiveInWeek(s, fKey));
-                totalPossible += servantActiveFridays.length;
-                
-                servantActiveFridays.forEach(fKey => {
-                    const data = s.weeklyFollowUp?.[fKey] || {};
-                    if (data.attendanceService) serviceCount++;
-                    if (data.attendanceLiturgy) liturgyCount++;
-                    if (data.attendanceMeeting) meetingCount++;
-                    if (data.preparation) prepCount++;
-                });
-            });
-            
-            if (totalPossible === 0) {
-                return { service: 0, liturgy: 0, meeting: 0, prep: 0, details: {} };
-            }
-
-            return {
-                service: Math.round((serviceCount / totalPossible) * 100),
-                liturgy: Math.round((liturgyCount / totalPossible) * 100),
-                meeting: Math.round((meetingCount / totalPossible) * 100),
-                prep: Math.round((prepCount / totalPossible) * 100),
-                details: {
-                    service: `${serviceCount} من ${totalPossible}`,
-                    liturgy: `${liturgyCount} من ${totalPossible}`,
-                    meeting: `${meetingCount} من ${totalPossible}`,
-                    prep: `${prepCount} من ${totalPossible}`
-                }
-            };
+        } catch (error) {
+            console.error("Error toggling allowSelfFollowUp:", error);
+            alert('حدث خطأ أثناء تحديث حالة التسجيل الذاتي للخادم');
         }
-    }, [followUpActiveServants, selectedWeekKey, reportType, currentFridaysOfMonth]);
-
-    const availableClasses = useMemo(() => {
-        const formStages = (formData.assignedStages && formData.assignedStages.length > 0)
-            ? formData.assignedStages
-            : (formData.assignedStage ? [formData.assignedStage] : (isGeneralAdmin ? [] : allowedStages));
-        
-        if (formStages.length > 0) {
-            const stageClasses = formStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
-            if (isGeneralAdmin) return stageClasses;
-            return stageClasses.filter(c => allAuthorizedClasses.includes(c));
-        }
-        return isGeneralAdmin ? Object.values(STAGE_CLASS_MAP).flat() : allAuthorizedClasses;
-    }, [isGeneralAdmin, formData.assignedStages, formData.assignedStage, allowedStages, allAuthorizedClasses]);
+    };
 
     return (
         <div className="w-full max-w-7xl mx-auto p-4 md:p-8" dir="rtl">
@@ -1174,7 +1250,7 @@ export default function AdminServants() {
                                         onChange={e => setSelectedYear(Number(e.target.value))}
                                         className="p-2.5 bg-slate-50 dark:bg-[#0f172a] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-800 rounded-xl font-bold outline-none focus:ring-2 focus:ring-blue-500 transition-colors duration-300 cursor-pointer text-sm"
                                     >
-                                        {[2025, 2026, 2027].map(year => (
+                                        {Array.from({ length: 4 }, (_, i) => new Date().getFullYear() - 2 + i).map(year => (
                                             <option key={year} value={year}>{year}</option>
                                         ))}
                                     </select>
@@ -1383,6 +1459,7 @@ export default function AdminServants() {
                                     <th className="py-5 px-8 border-b border-slate-100 dark:border-slate-800">رقم التليفون</th>
                                     <th className="py-5 px-8 border-b border-slate-100 dark:border-slate-800">المسؤولية</th>
                                     <th className="py-5 px-8 border-b border-slate-100 dark:border-slate-800">الفصول المسؤول عنها</th>
+                                    <th className="py-5 px-6 border-b border-slate-100 dark:border-slate-800 text-center">أنا رايح فين؟</th>
                                     <th className="py-5 px-8 border-b border-slate-100 dark:border-slate-800 text-center">حذف</th>
                                 </tr>
                             </thead>
@@ -1415,9 +1492,22 @@ export default function AdminServants() {
                                             </div>
                                         </td>
                                         <td className="py-5 px-8 font-black text-blue-600 dark:text-blue-400">
-                                            {servant.myClasses && servant.myClasses.length > 0
-                                                ? servant.myClasses.join('، ')
-                                                : (servant.assignedClass || servant.assignment || '—')}
+                                            {getServantAssignedLabel(servant)}
+                                        </td>
+                                        <td className="py-5 px-6 text-center">
+                                            <button
+                                                type="button"
+                                                onClick={() => handleToggleSelfFollowUp(servant.id, servant.allowSelfFollowUp !== false)}
+                                                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-black text-xs transition-all cursor-pointer border shadow-sm active:scale-95 ${
+                                                    servant.allowSelfFollowUp !== false
+                                                        ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/60 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-900/40'
+                                                        : 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800/60 text-amber-700 dark:text-amber-400 hover:bg-amber-100 dark:hover:bg-amber-900/40'
+                                                }`}
+                                                title={servant.allowSelfFollowUp !== false ? 'اضغط لإيقاف التسجيل الذاتي للخادم' : 'اضغط لتفعيل التسجيل الذاتي للخادم'}
+                                            >
+                                                <span>{servant.allowSelfFollowUp !== false ? '🔓' : '🔒'}</span>
+                                                <span>{servant.allowSelfFollowUp !== false ? 'مفعّل' : 'متوقف'}</span>
+                                            </button>
                                         </td>
                                         <td className="py-5 px-8 text-center">
                                             <button
@@ -1469,9 +1559,7 @@ export default function AdminServants() {
                                     <div>
                                         <p className="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase mb-1">المسؤولية / المرحلة</p>
                                         <p className="text-sm font-black text-blue-600 dark:text-blue-400">
-                                            {servant.myClasses && servant.myClasses.length > 0
-                                                ? servant.myClasses.join('، ')
-                                                : (servant.assignedClass || servant.assignment || '—')}
+                                            {getServantAssignedLabel(servant)}
                                         </p>
                                     </div>
                                     <div>
@@ -1479,6 +1567,20 @@ export default function AdminServants() {
                                         <p className="text-sm font-bold text-slate-700 dark:text-slate-300" dir="ltr">
                                             {servant.phone || '—'}
                                         </p>
+                                    </div>
+                                    <div className="col-span-2 flex items-center justify-between pt-2 border-t border-slate-50 dark:border-slate-800/60">
+                                        <span className="text-xs font-bold text-slate-500 dark:text-slate-400">أنا رايح فين؟ (تسجيل ذاتي):</span>
+                                        <button
+                                            type="button"
+                                            onClick={() => handleToggleSelfFollowUp(servant.id, servant.allowSelfFollowUp !== false)}
+                                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-black text-xs transition-all cursor-pointer border shadow-sm active:scale-95 ${
+                                                servant.allowSelfFollowUp !== false
+                                                    ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/60 text-emerald-700 dark:text-emerald-400'
+                                                    : 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800/60 text-amber-700 dark:text-amber-400'
+                                            }`}
+                                        >
+                                            <span>{servant.allowSelfFollowUp !== false ? '🔓 مفعّل' : '🔒 متوقف'}</span>
+                                        </button>
                                     </div>
                                 </div>
                             </div>
@@ -1599,9 +1701,7 @@ export default function AdminServants() {
                                                     </div>
                                                 </td>
                                                 <td className="py-5 px-8 font-black text-blue-600 dark:text-blue-400">
-                                                    {s.myClasses && s.myClasses.length > 0
-                                                        ? s.myClasses.join('، ')
-                                                        : (s.assignedClass || s.assignment || '—')}
+                                                    {getServantAssignedLabel(s)}
                                                 </td>
                                                 <td className="py-5 px-6 text-center">
                                                     <button
@@ -1689,9 +1789,7 @@ export default function AdminServants() {
                                                     </div>
                                                 </td>
                                                 <td className="py-5 px-8 font-black text-blue-600 dark:text-blue-400">
-                                                    {s.myClasses && s.myClasses.length > 0
-                                                        ? s.myClasses.join('، ')
-                                                        : (s.assignedClass || s.assignment || '—')}
+                                                    {getServantAssignedLabel(s)}
                                                 </td>
                                                 <td className="py-5 px-6 text-center font-bold">
                                                     <span className={`inline-flex items-center justify-center px-3 py-1 rounded-full text-sm font-black ${

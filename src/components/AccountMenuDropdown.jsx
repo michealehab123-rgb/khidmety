@@ -11,9 +11,9 @@ export default function AccountMenuDropdown({ isOpen, onClose, onOpenAvatarViewe
     savedAccounts, 
     switchAccount, 
     removeSavedAccount, 
-    performPurge,
     logout 
   } = useAuth();
+  const accountsList = Array.isArray(savedAccounts) ? savedAccounts : [];
 
   // Close dropdown on outside click
   useEffect(() => {
@@ -35,10 +35,9 @@ export default function AccountMenuDropdown({ isOpen, onClose, onOpenAvatarViewe
     await switchAccount(account);
   };
 
-  const handleAddAccount = async () => {
+  const handleAddAccount = () => {
     onClose();
-    if (performPurge) await performPurge();
-    window.location.href = '/login?addAccount=true';
+    navigate('/login?addAccount=true');
   };
 
   const handleLogoutCurrent = async () => {
@@ -118,20 +117,20 @@ export default function AccountMenuDropdown({ isOpen, onClose, onOpenAvatarViewe
       <div className="p-4 max-h-60 overflow-y-auto">
         <div className="flex items-center justify-between px-1 mb-2">
           <span className="text-xs font-extrabold text-slate-400 dark:text-slate-500 uppercase tracking-wider">
-            الحسابات المحفوظة ({savedAccounts.length})
+            الحسابات المحفوظة ({accountsList.length})
           </span>
           <span className="text-[10px] font-bold text-slate-400">
             ميزة التبديل السريع
           </span>
         </div>
 
-        {savedAccounts.length === 0 ? (
+        {accountsList.length === 0 ? (
           <div className="p-4 text-center text-xs font-medium text-slate-400 bg-slate-50 dark:bg-slate-800/40 rounded-2xl border border-dashed border-slate-200 dark:border-slate-700">
             لا توجد حسابات أخرى محفوظة على هذا الجهاز. اختر "تذكرني" عند تسجيل الدخول لحفظ الحسابات هنا.
           </div>
         ) : (
           <div className="flex flex-col gap-2">
-            {savedAccounts.map((acc) => {
+            {accountsList.map((acc) => {
               const isActive = String(acc.id) === String(currentAccount?.id);
               return (
                 <div
@@ -177,7 +176,7 @@ export default function AccountMenuDropdown({ isOpen, onClose, onOpenAvatarViewe
                           removeSavedAccount(acc.id);
                         }
                       }}
-                      className="p-2 text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-955/40 rounded-xl transition-all shrink-0 mr-2"
+                      className="p-2 text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-xl transition-all shrink-0 mr-2"
                       title="إزالة الحساب من الجهاز"
                     >
                       <Trash2 size={16} />
@@ -207,7 +206,7 @@ export default function AccountMenuDropdown({ isOpen, onClose, onOpenAvatarViewe
         {/* Logout button */}
         <button
           onClick={handleLogoutCurrent}
-          className="w-full py-2 px-4 text-rose-500 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-955/35 font-bold text-xs rounded-xl flex items-center justify-center gap-2 transition-colors mt-1"
+          className="w-full py-2 px-4 text-rose-500 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 font-bold text-xs rounded-xl flex items-center justify-center gap-2 transition-colors mt-1"
         >
           <LogOut size={16} />
           <span>تسجيل الخروج من الحساب الحالي</span>

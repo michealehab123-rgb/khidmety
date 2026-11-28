@@ -1,18 +1,16 @@
-import { useState, useEffect, useMemo } from 'react';
-import { db, collection, query, where, onSnapshot, doc, updateDoc, setDoc, getDoc, deleteDoc, addDoc, orderBy, limit, getDocs } from '../firebase';
+import { useState, useEffect, useMemo, useCallback } from 'react';
+import { db, auth, collection, query, where, onSnapshot, doc, updateDoc, setDoc, deleteDoc, orderBy, limit, getDocs } from '../firebase';
 import { useAuth } from '../context/AuthContext';
+import { STAGE_CLASSES } from '../constants';
 import { 
     Users, Filter, MessageSquare, Copy, ExternalLink, RefreshCw, 
     Search, Check, AlertCircle, Sparkles, X, Info, Smartphone,
     Clock, Calendar, Bell, List, Trash2
 } from 'lucide-react';
-import { matchArabicText } from '../utils/arabicSearch';
+import { matchArabicText, normalizeArabic } from '../utils/arabicSearch';
+import { getStudentStage } from '../utils/storeConfig';
 
-const STAGE_CLASS_MAP = {
-    'ابتدائي': ['حضانة/ملائكة', 'أولى ابتدائى', 'ثانية ابتدائى', 'ثالثة ابتدائى', 'رابعة ابتدائى', 'خامسة ابتدائى', 'سادسة ابتدائي'],
-    'اعدادي': ['اولي اعدادي', 'تانيه اعدادي', 'تالته اعدادي'],
-    'ثانوي': ['اولي ثانوي', 'تانيه ثانوي', 'تالته ثانوي'],
-};
+const STAGE_CLASS_MAP = STAGE_CLASSES;
 
 // Guess gender from student name to determine default greeting
 const guessGender = (fullName) => {
@@ -43,16 +41,6 @@ const guessGender = (fullName) => {
     }
     
     return 'boy';
-};
-
-// Normalize arabic characters for search
-const normalizeArabic = (str) => {
-    if (!str) return '';
-    return str
-        .replace(/[أإآا]/g, 'ا')
-        .replace(/[ىي]/g, 'ي')
-        .replace(/[ةه]/g, 'ه')
-        .trim();
 };
 
 const generateWeeks = () => {
@@ -181,7 +169,7 @@ const DEFAULT_WEBHOOK_TEMPLATE = `"فَرِحْتُ بِالْقَائِلِين
 صلوا لأجل الخدمة دائماً.`;
 
 export default function SendReports() {
-    const { servant, isGeneralAdmin, isServant, loading: authLoading, authorizedClasses } = useAuth();
+    const { user, servant, isGeneralAdmin, isServant, loading: authLoading, authorizedClasses } = useAuth();
     
     const roleNorm = servant?.role ? normalizeArabic(servant.role) : '';
     const isStageAdmin = roleNorm.includes('مرحله');
@@ -214,7 +202,7 @@ export default function SendReports() {
                 if (classes.some(c => allClasses.includes(c))) stages.push(st);
             });
         }
-        return stages.length > 0 ? stages : ['ابتدائي', 'اعدادي', 'ثانوي'];
+        return stages;
     }, [isGeneralAdmin, servant, authorizedClasses]);
 
     const allAuthorizedClasses = useMemo(() => {
@@ -240,14 +228,14 @@ export default function SendReports() {
     const [selectedStagesTab1, setSelectedStagesTab1] = useState(() => {
         const saved = localStorage.getItem('reports_filter_stages_t1');
         if (saved) {
-            try { return JSON.parse(saved); } catch (e) {}
+            try { return JSON.parse(saved); } catch { /* ignore */ }
         }
         return allowedStages;
     });
     const [selectedClassesTab1, setSelectedClassesTab1] = useState(() => {
         const saved = localStorage.getItem('reports_filter_classes_t1');
         if (saved) {
-            try { return JSON.parse(saved); } catch (e) {}
+            try { return JSON.parse(saved); } catch { /* ignore */ }
         }
         if (isClassServant && servant?.assignedClass) return [servant.assignedClass];
         return [];
@@ -291,7 +279,7 @@ export default function SendReports() {
         try {
             const saved = localStorage.getItem('reports_selected_phones');
             return saved ? JSON.parse(saved) : {};
-        } catch (e) {
+        } catch {
             return {};
         }
     }); // { studentId: phoneNum }
@@ -317,10 +305,7 @@ export default function SendReports() {
     const [webhookBotEnabled, setWebhookBotEnabled] = useState(true);
     const [webhookLogs, setWebhookLogs] = useState([]);
     const [webhookLogsLoading, setWebhookLogsLoading] = useState(true);
-    const [aiQueryLogs, setAiQueryLogs] = useState([]);
-    const [aiQueryLogsLoading, setAiQueryLogsLoading] = useState(true);
     const [webhookFilterStatus, setWebhookFilterStatus] = useState('all'); // 'all' | 'sent' | 'failed'
-    const [servantsLoading, setServantsLoading] = useState(true);
     const [editedAdminMessage, setEditedAdminMessage] = useState('');
     const [adminReportPeriod, setAdminReportPeriod] = useState('weekly'); // 'weekly' | 'monthly'
 
@@ -337,13 +322,6 @@ export default function SendReports() {
     // Periodic Scheduling list
     const [schedulesList, setSchedulesList] = useState([]);
     const [schedulesLoading, setSchedulesLoading] = useState(true);
-
-    // AI Dynamic Learning States
-    const [unansweredQuestions, setUnansweredQuestions] = useState([]);
-    const [kbItems, setKbItems] = useState([]);
-    const [aiAnswers, setAiAnswers] = useState({}); // { questionId: text }
-    const [loadingQuestions, setLoadingQuestions] = useState(true);
-    const [loadingKB, setLoadingKB] = useState(true);
 
     // States for input forms in the tabs
     const [studentsSchedule, setStudentsSchedule] = useState({
@@ -368,8 +346,13 @@ export default function SendReports() {
     const [editingScheduleId, setEditingScheduleId] = useState(null);
     const [editFormData, setEditFormData] = useState(null);
 
-    // Fetch periodic schedules from Firestore
+    // Fetch periodic schedules from Firestore (General Admin Only)
     useEffect(() => {
+        if (!isGenAdmin) {
+            setSchedulesList([]);
+            setSchedulesLoading(false);
+            return;
+        }
         const q = collection(db, 'periodicSchedules');
         const unsub = onSnapshot(q, (snap) => {
             const list = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
@@ -380,7 +363,7 @@ export default function SendReports() {
             setSchedulesLoading(false);
         });
         return () => unsub();
-    }, []);
+    }, [isGenAdmin]);
 
     // Logs for API rate limit tracking
     const [sendingLogs, setSendingLogs] = useState([]);
@@ -388,6 +371,11 @@ export default function SendReports() {
     const [sendingLogsFilterStatus, setSendingLogsFilterStatus] = useState('all'); // 'all' | 'sent' | 'failed'
 
     useEffect(() => {
+        if (!isGenAdmin) {
+            setSendingLogs([]);
+            setLogsLoading(false);
+            return;
+        }
         const q = query(collection(db, 'reportSendingLogs'), orderBy('timestamp', 'desc'), limit(50));
         const unsub = onSnapshot(q, (snap) => {
             const list = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
@@ -398,27 +386,34 @@ export default function SendReports() {
             setLogsLoading(false);
         });
         return () => unsub();
-    }, []);
+    }, [isGenAdmin]);
 
     // Quota tracking calculations
-    const getScheduleMessageCount = (sch) => {
+    const getScheduleMessageCount = useCallback((sch) => {
         if (!sch.enabled) return 0;
         if (sch.type === 'admin') return 1;
-        const { selectedStage, selectedClass } = sch.filters || {};
+        const { selectedStage, selectedStages: schStages, selectedClass, selectedClasses: schClasses } = sch.filters || {};
+        const targetStages = Array.isArray(schStages) && schStages.length > 0
+            ? schStages.filter(st => st && st !== 'all')
+            : (selectedStage && selectedStage !== 'all' ? [selectedStage] : []);
+        const targetClasses = Array.isArray(schClasses) && schClasses.length > 0
+            ? schClasses.filter(cls => cls && cls !== 'all')
+            : (selectedClass && selectedClass !== 'all' ? [selectedClass] : []);
+
         let count = 0;
         students.forEach(st => {
-            const stageMatch = !selectedStage || selectedStage === 'all' || st.schoolGrade === selectedStage;
-            const classMatch = !selectedClass || selectedClass === 'all' || st.assignedClass === selectedClass;
+            const stageMatch = targetStages.length === 0 || targetStages.includes(getStudentStage(st));
+            const classMatch = targetClasses.length === 0 || targetClasses.includes(st.assignedClass);
             if (stageMatch && classMatch) {
                 count++;
             }
         });
         return count;
-    };
+    }, [students]);
 
     const totalActiveScheduledMessages = useMemo(() => {
         return schedulesList.reduce((acc, sch) => acc + getScheduleMessageCount(sch), 0);
-    }, [schedulesList, students]);
+    }, [schedulesList, getScheduleMessageCount]);
 
     const sentMessagesCount = useMemo(() => {
         const oneDayAgo = Date.now() - 24 * 60 * 60 * 1000;
@@ -470,19 +465,32 @@ export default function SendReports() {
         }
     };
 
+    const backendBaseUrl = import.meta.env.VITE_BACKEND_URL || 'https://server-ochre-one-17.vercel.app';
+
     const resendMessageApi = async (log) => {
         try {
             showToast(`جاري إعادة إرسال الرسالة إلى ${log.recipientName} عبر API...`, "info");
-            const logDocRef = doc(db, 'reportSendingLogs', log.id);
-            await updateDoc(logDocRef, {
-                status: 'sent',
-                updatedAt: new Date().toISOString(),
-                errorMessage: null
+            const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '';
+            const res = await fetch(`${backendBaseUrl}/api/resend-whatsapp-log`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(idToken ? { Authorization: `Bearer ${idToken}` } : {})
+                },
+                body: JSON.stringify({
+                    logId: log.id,
+                    senderId: servant?.id || user?.uid || ''
+                })
             });
-            showToast(`تم إعادة إرسال الرسالة بنجاح وتحديث السجل! 🚀`, "success");
+            const data = await res.json().catch(() => ({}));
+            if (res.ok && data.success) {
+                showToast(`تم إعادة إرسال الرسالة بنجاح وتحديث السجل! 🚀`, "success");
+            } else {
+                showToast(data.error || "فشل إعادة الإرسال عبر API", "error");
+            }
         } catch (err) {
             console.error(err);
-            showToast("حدث خطأ أثناء إعادة الإرسال", "error");
+            showToast("حدث خطأ أثناء الاتصال بسيرفر الإرسال", "error");
         }
     };
 
@@ -686,14 +694,13 @@ export default function SendReports() {
     }, []);
 
     // Helper to compile weekly/monthly admin summary
-    const compileAdminSummary = () => {
-        const targetStage = selectedStages[0] || servant?.assignedStage || '';
+    const compileAdminSummary = useCallback(() => {
         const targetClasses = selectedClassesList;
         const includeStudents = reportContentScope === 'both' || reportContentScope === 'students';
         const includeServants = reportContentScope === 'both' || reportContentScope === 'servants';
         
         // Filter students by selected stages and classes
-        let stageStudents = students.filter(s => selectedStages.includes(s.schoolGrade));
+        let stageStudents = students.filter(s => selectedStages.includes(getStudentStage(s)));
         if (selectedClassesList.length > 0) {
             stageStudents = stageStudents.filter(s => selectedClassesList.includes(s.assignedClass));
         }
@@ -1078,19 +1085,32 @@ export default function SendReports() {
             msg += `صلوا لأجل الخدمة دائماً.`;
             return msg;
         }
-    };
+    }, [
+        selectedClassesList,
+        reportContentScope,
+        students,
+        selectedStages,
+        servants,
+        servantsScope,
+        adminReportPeriod,
+        selectedMonth,
+        selectedYear,
+        includeServantsDetails,
+        includeServantsSummary,
+        weeksList,
+        selectedWeekKey
+    ]);
 
     // Fetch servants for admin summary
     useEffect(() => {
         if (!isGenAdmin && !isStageAdmin) return;
-        setServantsLoading(true);
         const unsub = onSnapshot(collection(db, 'servants'), (snap) => {
-            const list = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            const list = snap.docs
+                .map(doc => ({ id: doc.id, ...doc.data() }))
+                .filter(s => s.isDeleted !== true);
             setServants(list);
-            setServantsLoading(false);
         }, (error) => {
             console.error("Error loading servants:", error);
-            setServantsLoading(false);
         });
         return () => unsub();
     }, [isGenAdmin, isStageAdmin]);
@@ -1101,7 +1121,7 @@ export default function SendReports() {
             const msg = compileAdminSummary();
             setEditedAdminMessage(msg);
         }
-    }, [activeTab, selectedWeekKey, selectedStages, selectedClassesList, reportContentScope, includeServantsDetails, includeServantsSummary, servantsScope, adminReportPeriod, selectedMonth, selectedYear, students, servants]);
+    }, [activeTab, compileAdminSummary]);
 
     // Enforce role restrictions
     useEffect(() => {
@@ -1119,22 +1139,24 @@ export default function SendReports() {
                 setSelectedStagesTab1(allowedStages);
             }
         }
-    }, [authLoading, servant, isClassServant, isStageAdmin, allowedStages]);
+    }, [authLoading, servant, isClassServant, isStageAdmin, allowedStages, selectedStagesTab1, selectedClassesTab1]);
 
     // Fetch students (one-time fetch to reduce Firebase reads)
-    const loadStudents = async () => {
+    const loadStudents = useCallback(async () => {
         setStudentsLoading(true);
         try {
             const snap = await getDocs(collection(db, 'students'));
-            let list = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            let list = snap.docs
+                .map(doc => ({ id: doc.id, ...doc.data() }))
+                .filter(s => s.isDeleted !== true);
             if (!isGeneralAdmin) {
                 const normAllowedStages = allowedStages.map(normalizeArabic);
                 const normAuthClasses = allAuthorizedClasses.map(normalizeArabic);
                 list = list.filter(st => {
                     const studentClass = normalizeArabic(st.assignedClass || '');
-                    const studentGrade = normalizeArabic(st.schoolGrade || '');
+                    const studentStage = normalizeArabic(getStudentStage(st) || '');
                     if (isStageAdmin) {
-                        return normAllowedStages.includes(studentGrade) || normAuthClasses.includes(studentClass);
+                        return normAllowedStages.includes(studentStage) || normAuthClasses.includes(studentClass);
                     } else {
                         return normAuthClasses.includes(studentClass);
                     }
@@ -1147,10 +1169,10 @@ export default function SendReports() {
         } finally {
             setStudentsLoading(false);
         }
-    };
+    }, [isGeneralAdmin, isStageAdmin, allowedStages, allAuthorizedClasses]);
 
     // Fetch points history (one-time fetch to reduce Firebase reads)
-    const loadPointsHistory = async () => {
+    const loadPointsHistory = useCallback(async () => {
         let start, end;
         if (reportType === 'monthly') {
             start = new Date(selectedYear, selectedMonth - 1, 1, 0, 0, 0);
@@ -1183,17 +1205,17 @@ export default function SendReports() {
         } finally {
             setPointsLoading(false);
         }
-    };
+    }, [reportType, selectedMonth, selectedYear, selectedWeekKey, weeksList]);
 
     // Load students on mount/role change
     useEffect(() => {
         loadStudents();
-    }, [isStageAdmin, isGenAdmin, servant]);
+    }, [loadStudents]);
 
     // Load points history on report scope/timeframe changes
     useEffect(() => {
         loadPointsHistory();
-    }, [reportType, selectedMonth, selectedYear, selectedWeekKey, weeksList]);
+    }, [loadPointsHistory]);
 
     // Manual Refresh trigger
     const handleManualRefresh = async () => {
@@ -1213,43 +1235,9 @@ export default function SendReports() {
         return () => unsub();
     }, []);
 
-    // Sync AI Tab Data (unanswered questions and knowledge base)
-    useEffect(() => {
-        if (activeTab !== 'ai') return;
-        
-        setLoadingQuestions(true);
-        const unsubUnanswered = onSnapshot(collection(db, 'unansweredQuestions'), (snap) => {
-            const list = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-            const pendingList = list
-                .filter(item => item.status === 'pending')
-                .sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
-            setUnansweredQuestions(pendingList);
-            setLoadingQuestions(false);
-        }, (err) => {
-            console.error("Error loading unanswered questions:", err);
-            setLoadingQuestions(false);
-        });
-
-        setLoadingKB(true);
-        const unsubKB = onSnapshot(collection(db, 'botKnowledgeBase'), (snap) => {
-            const list = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-            const sortedList = list.sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
-            setKbItems(sortedList);
-            setLoadingKB(false);
-        }, (err) => {
-            console.error("Error loading knowledge base:", err);
-            setLoadingKB(false);
-        });
-
-        return () => {
-            unsubUnanswered();
-            unsubKB();
-        };
-    }, [activeTab]);
-
     // Sync Webhook Query Logs
     useEffect(() => {
-        if (activeTab !== 'webhook_bot' && activeTab !== 'ai') return;
+        if (activeTab !== 'webhook_bot' || !isGenAdmin) return;
         
         setWebhookLogsLoading(true);
         const q = query(
@@ -1268,41 +1256,7 @@ export default function SendReports() {
         });
         
         return () => unsub();
-    }, [activeTab]);
-
-    // Sync AI Query Logs
-    useEffect(() => {
-        if (activeTab !== 'ai') return;
-        
-        setAiQueryLogsLoading(true);
-        const q = query(
-            collection(db, 'webhookQueryLogs'),
-            where('isAIQuery', '==', true),
-            limit(100)
-        );
-        
-        const unsub = onSnapshot(q, (snap) => {
-            const list = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-            
-            // Merge with general webhookLogs that have questionText (for backward compatibility)
-            const mergedMap = new Map();
-            list.forEach(log => mergedMap.set(log.id, log));
-            webhookLogs.forEach(log => {
-                if (log.questionText) {
-                    mergedMap.set(log.id, log);
-                }
-            });
-            
-            const sortedList = Array.from(mergedMap.values()).sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
-            setAiQueryLogs(sortedList);
-            setAiQueryLogsLoading(false);
-        }, (error) => {
-            console.error("Error loading AI query logs:", error);
-            setAiQueryLogsLoading(false);
-        });
-        
-        return () => unsub();
-    }, [activeTab, webhookLogs]);
+    }, [activeTab, isGenAdmin]);
 
     const toggleWebhookBot = async () => {
         try {
@@ -1327,10 +1281,6 @@ export default function SendReports() {
         if (webhookFilterStatus === 'all') return webhookLogs;
         return webhookLogs.filter(log => log.status === webhookFilterStatus);
     }, [webhookLogs, webhookFilterStatus]);
-
-    const aiAnsweredQueries = useMemo(() => {
-        return aiQueryLogs;
-    }, [aiQueryLogs]);
 
     const handleDeleteWebhookLog = async (logId) => {
         try {
@@ -1360,87 +1310,6 @@ export default function SendReports() {
         }
     };
 
-    const handleFeedBot = async (questionId, questionText, senderPhone, senderInfo) => {
-        const answerText = aiAnswers[questionId]?.trim();
-        if (!answerText) {
-            showToast("برجاء كتابة الإجابة أولاً لتغذية البوت! ⚠️", "error");
-            return;
-        }
-
-        try {
-            await addDoc(collection(db, 'botKnowledgeBase'), {
-                question: questionText,
-                answer: answerText,
-                addedBy: servant?.name || 'خادم',
-                timestamp: new Date().toISOString()
-            });
-
-            await updateDoc(doc(db, 'unansweredQuestions', questionId), {
-                status: 'answered',
-                answer: answerText,
-                answeredBy: servant?.name || 'خادم',
-                answeredAt: new Date().toISOString()
-            });
-
-            setAiAnswers(prev => {
-                const copy = { ...prev };
-                delete copy[questionId];
-                return copy;
-            });
-
-            showToast("تمت تغذية البوت وتدريبه على السؤال بنجاح! 🤖✨", "success");
-        } catch (err) {
-            console.error("Error feeding bot:", err);
-            showToast("حدث خطأ أثناء حفظ الإجابة سحابياً", "error");
-        }
-    };
-
-    const handleDeleteKBItem = async (itemId) => {
-        if (!window.confirm("هل أنت متأكد من حذف هذه المعلومة من قاعدة معرفة البوت؟")) return;
-        try {
-            await deleteDoc(doc(db, 'botKnowledgeBase', itemId));
-            showToast("تم حذف المعلومة بنجاح من قاعدة المعرفة 🗑️", "success");
-        } catch (err) {
-            console.error("Error deleting KB item:", err);
-            showToast("حدث خطأ أثناء حذف المعلومة", "error");
-        }
-    };
-
-    const handleCorrectAnswer = async (logId, questionText, senderPhone, senderInfo) => {
-        const correctedText = aiAnswers[logId]?.trim();
-        if (!correctedText) {
-            showToast("برجاء كتابة الإجابة المصححة أولاً! ⚠️", "error");
-            return;
-        }
-
-        try {
-            await addDoc(collection(db, 'botKnowledgeBase'), {
-                question: questionText,
-                answer: correctedText,
-                addedBy: servant?.name || 'خادم',
-                timestamp: new Date().toISOString()
-            });
-
-            await updateDoc(doc(db, 'webhookQueryLogs', logId), {
-                replyText: correctedText,
-                reason: 'تم تصحيح الإجابة وتعديلها يدوياً بواسطة الخادم'
-            });
-
-            setAiAnswers(prev => {
-                const copy = { ...prev };
-                delete copy[logId];
-                return copy;
-            });
-
-            showToast("تم حفظ التصحيح في قاعدة المعرفة بنجاح وتدريب البوت! 🤖✨", "success");
-        } catch (err) {
-            console.error("Error saving correction:", err);
-            showToast("حدث خطأ أثناء حفظ التصحيح سحابياً", "error");
-        }
-    };
-
-
-
     // Helper to get available classes for selected stages in Tab 1
     const allAvailableClassesTab1 = useMemo(() => {
         return selectedStagesTab1.flatMap(st => STAGE_CLASS_MAP[st] || []);
@@ -1457,7 +1326,7 @@ export default function SendReports() {
         
         // Filter by stage (multi-select)
         if (selectedStagesTab1.length > 0) {
-            list = list.filter(s => selectedStagesTab1.includes(s.schoolGrade));
+            list = list.filter(s => selectedStagesTab1.includes(getStudentStage(s)));
         } else {
             return []; // No stages selected, show empty
         }
@@ -1479,7 +1348,7 @@ export default function SendReports() {
         
         // Sort alphabetically
         return list.sort((a, b) => (a.name || '').localeCompare(b.name || '', 'ar'));
-    }, [students, selectedStagesTab1, selectedClassesTab1, searchQuery, isClassServant, servant, authorizedClasses]);
+    }, [students, selectedStagesTab1, selectedClassesTab1, searchQuery, isGeneralAdmin, allAuthorizedClasses]);
 
     // Helper to get formatted traits for a student in this month/week
     const getStudentTraits = (studentId) => {
@@ -1676,7 +1545,7 @@ export default function SendReports() {
         if (options.length === 0) return '';
 
         // For secondary (ثانوي) stage, try to default to student's phone
-        const isSecondary = student.schoolGrade === 'ثانوي';
+        const isSecondary = getStudentStage(student) === 'ثانوي';
         if (isSecondary) {
             const studentPhone = options.find(o => o.type === 'student');
             if (studentPhone) return studentPhone.value;
@@ -1749,14 +1618,14 @@ export default function SendReports() {
         <div className="max-w-7xl mx-auto px-4 py-8" dir="rtl">
             
             {/* Header section with styling */}
-            <header className="mb-8 space-y-3 relative overflow-hidden bg-gradient-to-r from-blue-600 to-indigo-650 dark:from-blue-900/60 dark:to-indigo-950/60 p-8 rounded-3xl border border-blue-100 dark:border-blue-900/30 shadow-xl transition-all">
+            <header className="mb-8 space-y-3 relative overflow-hidden bg-gradient-to-r from-blue-600 to-indigo-600 dark:from-blue-900/60 dark:to-indigo-950/60 p-8 rounded-3xl border border-blue-100 dark:border-blue-900/30 shadow-xl transition-all">
                 <div className="absolute -top-10 -left-10 w-40 h-40 bg-white/5 rounded-full blur-2xl"></div>
                 <div className="absolute -bottom-10 -right-10 w-40 h-40 bg-white/5 rounded-full blur-2xl"></div>
                 
                 <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 relative z-10">
                     <div className="space-y-1">
                         <div className="inline-flex items-center gap-2 bg-blue-500/20 text-blue-100 px-3.5 py-1.5 rounded-full font-black text-xs border border-white/10">
-                            <Sparkles size={14} className="text-yellow-350 animate-pulse" /> لوحة المشرفين والخدام
+                            <Sparkles size={14} className="text-yellow-300 animate-pulse" /> لوحة المشرفين والخدام
                         </div>
                         <h1 className="text-3xl font-black text-white tracking-tight">إرسال التقارير المخصصة</h1>
                         <p className="text-blue-100/80 font-semibold text-sm">
@@ -1794,7 +1663,7 @@ export default function SendReports() {
                         className={`py-3 px-6 font-bold text-sm border-b-2 transition-all cursor-pointer bg-transparent border-none flex-shrink-0 ${
                             activeTab === 'students'
                             ? 'border-blue-600 text-blue-600 dark:text-blue-400 border-b-solid font-black'
-                            : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-350'
+                            : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
                         }`}
                     >
                         👥 إرسال تقارير المخدومين
@@ -1804,7 +1673,7 @@ export default function SendReports() {
                         className={`py-3 px-6 font-bold text-sm border-b-2 transition-all cursor-pointer bg-transparent border-none flex-shrink-0 ${
                             activeTab === 'admin_summary'
                             ? 'border-blue-600 text-blue-600 dark:text-blue-400 border-b-solid font-black'
-                            : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-350'
+                            : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
                         }`}
                     >
                         📊 تقرير ملخص الإدارة الأسبوعي
@@ -1814,7 +1683,7 @@ export default function SendReports() {
                         className={`py-3 px-6 font-bold text-sm border-b-2 transition-all cursor-pointer bg-transparent border-none flex-shrink-0 ${
                             activeTab === 'periodic_schedule'
                             ? 'border-blue-600 text-blue-600 dark:text-blue-400 border-b-solid font-black'
-                            : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-350'
+                            : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
                         }`}
                     >
                         📅 الإرسال الدوري والجدولة
@@ -1824,7 +1693,7 @@ export default function SendReports() {
                         className={`py-3 px-6 font-bold text-sm border-b-2 transition-all cursor-pointer bg-transparent border-none flex-shrink-0 ${
                             activeTab === 'webhook_bot'
                             ? 'border-blue-600 text-blue-600 dark:text-blue-400 border-b-solid font-black'
-                            : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-350'
+                            : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
                         }`}
                     >
                         💬 الاستعلام التفاعلي
@@ -1841,7 +1710,7 @@ export default function SendReports() {
                     
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                         <div className="space-y-2">
-                            <label className="block text-sm font-black text-slate-600 dark:text-slate-350">قالب التقرير الشهري:</label>
+                            <label className="block text-sm font-black text-slate-600 dark:text-slate-300">قالب التقرير الشهري:</label>
                             <textarea
                                 value={monthlyTemplate}
                                 onChange={(e) => setMonthlyTemplate(e.target.value)}
@@ -1850,7 +1719,7 @@ export default function SendReports() {
                             />
                         </div>
                         <div className="space-y-2">
-                            <label className="block text-sm font-black text-slate-600 dark:text-slate-350">قالب التقرير الأسبوعي:</label>
+                            <label className="block text-sm font-black text-slate-600 dark:text-slate-300">قالب التقرير الأسبوعي:</label>
                             <textarea
                                 value={weeklyTemplate}
                                 onChange={(e) => setWeeklyTemplate(e.target.value)}
@@ -1860,17 +1729,17 @@ export default function SendReports() {
                         </div>
                     </div>
 
-                    <div className="mt-4 bg-blue-50 dark:bg-blue-950/20 border border-blue-150 dark:border-blue-900/30 p-4 rounded-2xl text-xs font-semibold text-blue-800 dark:text-blue-300 leading-relaxed">
+                    <div className="mt-4 bg-blue-50 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-900/30 p-4 rounded-2xl text-xs font-semibold text-blue-800 dark:text-blue-300 leading-relaxed">
                         <div className="font-black mb-1.5 flex items-center gap-1.5"><Info size={14}/> العلامات المتاحة للملء التلقائي:</div>
                         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                             <div><code className="bg-white dark:bg-slate-800 px-1.5 py-0.5 rounded font-black text-blue-600 dark:text-blue-400">&#123;stageClass&#125;</code>: اسم الفصل/المرحلة</div>
                             <div><code className="bg-white dark:bg-slate-800 px-1.5 py-0.5 rounded font-black text-blue-600 dark:text-blue-400">&#123;genderLabel&#125;</code>: ابننا البطل / بنتنا الجميلة</div>
-                            <div><code className="bg-white dark:bg-slate-800 px-1.5 py-0.5 rounded font-black text-blue-650 dark:text-blue-400">&#123;firstName&#125;</code>: الاسم الأول للمخدوم</div>
+                            <div><code className="bg-white dark:bg-slate-800 px-1.5 py-0.5 rounded font-black text-blue-600 dark:text-blue-400">&#123;firstName&#125;</code>: الاسم الأول للمخدوم</div>
                             <div><code className="bg-white dark:bg-slate-800 px-1.5 py-0.5 rounded font-black text-blue-600 dark:text-blue-400">&#123;massCount&#125;</code>: مرات حضور القداس</div>
-                            <div><code className="bg-white dark:bg-slate-800 px-1.5 py-0.5 rounded font-black text-blue-650 dark:text-blue-400">&#123;serviceCount&#125;</code>: مرات حضور الخدمة</div>
-                            <div><code className="bg-white dark:bg-slate-800 px-1.5 py-0.5 rounded font-black text-blue-650 dark:text-blue-400">&#123;traits&#125;</code>: الصفات المميزة من الفايربيز</div>
-                            <div><code className="bg-white dark:bg-slate-800 px-1.5 py-0.5 rounded font-black text-blue-650 dark:text-blue-400">&#123;confessionStatus&#125;</code>: حالة الاعتراف</div>
-                            <div><code className="bg-white dark:bg-slate-800 px-1.5 py-0.5 rounded font-black text-blue-650 dark:text-blue-400">&#123;notes&#125;</code>: ملاحظات الخدمة للمخدوم</div>
+                            <div><code className="bg-white dark:bg-slate-800 px-1.5 py-0.5 rounded font-black text-blue-600 dark:text-blue-400">&#123;serviceCount&#125;</code>: مرات حضور الخدمة</div>
+                            <div><code className="bg-white dark:bg-slate-800 px-1.5 py-0.5 rounded font-black text-blue-600 dark:text-blue-400">&#123;traits&#125;</code>: الصفات المميزة من الفايربيز</div>
+                            <div><code className="bg-white dark:bg-slate-800 px-1.5 py-0.5 rounded font-black text-blue-600 dark:text-blue-400">&#123;confessionStatus&#125;</code>: حالة الاعتراف</div>
+                            <div><code className="bg-white dark:bg-slate-800 px-1.5 py-0.5 rounded font-black text-blue-600 dark:text-blue-400">&#123;notes&#125;</code>: ملاحظات الخدمة للمخدوم</div>
                         </div>
                     </div>
 
@@ -1883,7 +1752,7 @@ export default function SendReports() {
                         </button>
                         <button
                             onClick={saveTemplates}
-                            className="px-5 py-2.5 bg-blue-650 hover:bg-blue-750 text-white font-black rounded-xl border-none cursor-pointer text-xs shadow-md"
+                            className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-black rounded-xl border-none cursor-pointer text-xs shadow-md"
                         >
                             حفظ التعديلات
                         </button>
@@ -1895,7 +1764,7 @@ export default function SendReports() {
                 <>
 
             {/* Smart Filter Card */}
-            <section className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl shadow-md border border-slate-150 dark:border-slate-800/80 mb-8 space-y-6">
+            <section className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl shadow-md border border-slate-200 dark:border-slate-800/80 mb-8 space-y-6">
                 <h2 className="text-lg font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
                     <Filter className="text-blue-600" size={20} /> فرز وتحديد الفئة المستهدفة
                 </h2>
@@ -1924,7 +1793,7 @@ export default function SendReports() {
                                         className={`px-3.5 py-2 rounded-xl text-xs font-black cursor-pointer transition-all border ${
                                             isSelected 
                                             ? 'bg-blue-600 border-blue-600 text-white shadow-sm' 
-                                            : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-850'
+                                            : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800'
                                         } disabled:opacity-60 disabled:cursor-not-allowed`}
                                     >
                                         {isSelected ? "✅ " : "⬜ "} {stage}
@@ -1939,7 +1808,7 @@ export default function SendReports() {
                         <label className="block text-xs font-bold text-slate-500 dark:text-slate-400">اختر الفصول المطلوبة (Class Selection)</label>
                         <div className="flex flex-wrap gap-2 pt-1 max-h-28 overflow-y-auto pr-1 font-bold">
                             {allowedClassesTab1.length === 0 ? (
-                                <span className="text-xs font-bold text-slate-450 dark:text-slate-550 pt-2">يرجى تحديد مرحلة أولاً لمشاهدة فصولها</span>
+                                <span className="text-xs font-bold text-slate-400 dark:text-slate-500 pt-2">يرجى تحديد مرحلة أولاً لمشاهدة فصولها</span>
                             ) : (
                                 <>
                                     <button
@@ -1954,7 +1823,7 @@ export default function SendReports() {
                                         className={`px-3 py-1.5 rounded-xl text-xs font-black cursor-pointer transition-all border ${
                                             selectedClassesTab1.length === allowedClassesTab1.length
                                             ? 'bg-blue-600 border-blue-600 text-white shadow-sm'
-                                            : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-850'
+                                            : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800'
                                         }`}
                                     >
                                         {selectedClassesTab1.length === allowedClassesTab1.length ? "✅ الكل" : "⬜ تحديد الكل"}
@@ -1975,7 +1844,7 @@ export default function SendReports() {
                                                 className={`px-3 py-1.5 rounded-xl text-xs font-black cursor-pointer transition-all border ${
                                                     isSelected
                                                     ? 'bg-blue-600 border-blue-600 text-white shadow-sm'
-                                                    : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-850'
+                                                    : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800'
                                                 }`}
                                             >
                                                 {isSelected ? "✅ " : "⬜ "} {cls}
@@ -1995,8 +1864,8 @@ export default function SendReports() {
                                 onClick={() => setReportType('monthly')}
                                 className={`flex-1 py-3 px-2 rounded-xl font-bold text-xs cursor-pointer border transition-all ${
                                     reportType === 'monthly'
-                                    ? 'bg-blue-600 border-blue-650 text-white shadow-sm'
-                                    : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-655 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-850'
+                                    ? 'bg-blue-600 border-blue-600 text-white shadow-sm'
+                                    : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
                                 }`}
                             >
                                 تقرير شهري
@@ -2005,8 +1874,8 @@ export default function SendReports() {
                                 onClick={() => setReportType('weekly')}
                                 className={`flex-1 py-3 px-2 rounded-xl font-bold text-xs cursor-pointer border transition-all ${
                                     reportType === 'weekly'
-                                    ? 'bg-blue-600 border-blue-650 text-white shadow-sm'
-                                    : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-655 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-850'
+                                    ? 'bg-blue-600 border-blue-600 text-white shadow-sm'
+                                    : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
                                 }`}
                             >
                                 تقرير أسبوعي
@@ -2083,11 +1952,11 @@ export default function SendReports() {
 
             {/* Periodic Alerts / Scheduled Auto-Sending Card */}
             {isGenAdmin && (
-                <section className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl shadow-md border border-slate-150 dark:border-slate-800/80 mb-8 space-y-6">
+                <section className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl shadow-md border border-slate-200 dark:border-slate-800/80 mb-8 space-y-6">
                 <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
                     <div>
                         <h2 className="text-lg font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
-                            <Clock className="text-blue-650 animate-pulse" size={20} /> الإرسال الدوري التلقائي (جدولة تنبيهات المخدومين)
+                            <Clock className="text-blue-600 animate-pulse" size={20} /> الإرسال الدوري التلقائي (جدولة تنبيهات المخدومين)
                         </h2>
                         <p className="text-xs text-slate-400 dark:text-slate-500 mt-1 font-bold">تتيح لك هذه الميزة جدولة إرسال تقارير المخدومين تلقائياً لأولياء الأمور في أوقات وأيام محددة عبر السيرفر.</p>
                     </div>
@@ -2107,7 +1976,7 @@ export default function SendReports() {
                                 }`}
                             />
                         </button>
-                        <span className="text-sm font-bold text-slate-700 dark:text-slate-350 font-black">
+                        <span className="text-sm font-bold text-slate-700 dark:text-slate-300 font-black">
                             {studentsSchedule.enabled ? 'مفعل' : 'معطل'}
                         </span>
                     </div>
@@ -2126,7 +1995,7 @@ export default function SendReports() {
                                         onClick={() => setStudentsSchedule(prev => ({ ...prev, scheduleMode: 'recurring' }))}
                                         className={`flex-1 py-1.5 px-2 rounded-lg font-bold text-[10px] cursor-pointer border transition-all ${
                                             studentsSchedule.scheduleMode === 'recurring'
-                                            ? 'bg-blue-600 border-blue-650 text-white shadow-sm'
+                                            ? 'bg-blue-600 border-blue-600 text-white shadow-sm'
                                             : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
                                         }`}
                                     >
@@ -2137,7 +2006,7 @@ export default function SendReports() {
                                         onClick={() => setStudentsSchedule(prev => ({ ...prev, scheduleMode: 'one_time' }))}
                                         className={`flex-1 py-1.5 px-2 rounded-lg font-bold text-[10px] cursor-pointer border transition-all ${
                                             studentsSchedule.scheduleMode === 'one_time'
-                                            ? 'bg-blue-600 border-blue-650 text-white shadow-sm'
+                                            ? 'bg-blue-600 border-blue-600 text-white shadow-sm'
                                             : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
                                         }`}
                                     >
@@ -2153,7 +2022,7 @@ export default function SendReports() {
                                         type="date"
                                         value={studentsSchedule.date || ''}
                                         onChange={(e) => setStudentsSchedule(prev => ({ ...prev, date: e.target.value }))}
-                                        className="w-full p-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-850 dark:text-slate-150 outline-none focus:border-blue-500"
+                                        className="w-full p-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
                                     />
                                 </div>
                             ) : (
@@ -2184,7 +2053,7 @@ export default function SendReports() {
                                                     className={`p-2 rounded-lg text-[10px] font-black cursor-pointer transition-all border-none ${
                                                         isSelected
                                                         ? 'bg-blue-600 text-white shadow-sm'
-                                                        : 'bg-slate-100 dark:bg-slate-900 text-slate-650 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800/50'
+                                                        : 'bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800/50'
                                                     }`}
                                                 >
                                                     {day.name}
@@ -2201,7 +2070,7 @@ export default function SendReports() {
                             <div className="space-y-1.5">
                                 <label className="block text-xs font-bold text-slate-500 dark:text-slate-400">وقت الإرسال</label>
                                 <div className="relative">
-                                    <Clock className="absolute right-3 top-3 text-slate-450" size={16} />
+                                    <Clock className="absolute right-3 top-3 text-slate-400" size={16} />
                                     <input
                                         type="time"
                                         value={studentsSchedule.time || '18:00'}
@@ -2211,17 +2080,17 @@ export default function SendReports() {
                                 </div>
                             </div>
                             
-                            <div className="bg-slate-50 dark:bg-slate-900/60 p-3 rounded-xl border border-slate-150 dark:border-slate-800/80">
+                            <div className="bg-slate-50 dark:bg-slate-900/60 p-3 rounded-xl border border-slate-200 dark:border-slate-800/80">
                                 <span className="text-[10px] font-black text-slate-400 dark:text-slate-500 block">منصة الإرسال المحددة:</span>
                                 <span className="text-xs font-bold text-slate-700 dark:text-slate-300">منصة المطورين (WhatsApp API) 🚀</span>
                             </div>
                         </div>
 
                         {/* Status Card & Action */}
-                        <div className="bg-blue-50/40 dark:bg-blue-950/10 border border-blue-150 dark:border-blue-900/30 p-4 rounded-2xl flex flex-col justify-between">
+                        <div className="bg-blue-50/40 dark:bg-blue-950/10 border border-blue-200 dark:border-blue-900/30 p-4 rounded-2xl flex flex-col justify-between">
                             <div className="space-y-1.5">
                                 <span className="text-[10px] font-black text-blue-700 dark:text-blue-400 block">📊 حالة الجدول الزمني للمخدومين</span>
-                                <div className="text-[10px] text-slate-600 dark:text-slate-350 leading-relaxed font-bold">
+                                <div className="text-[10px] text-slate-600 dark:text-slate-300 leading-relaxed font-bold">
                                     التنبيه القادم: <span className="text-blue-600 dark:text-blue-400 font-black">{getNextTriggerDateLabel(studentsSchedule.enabled, studentsSchedule.scheduleMode, studentsSchedule.days, studentsSchedule.date, studentsSchedule.time)}</span>
                                 </div>
                             </div>
@@ -2229,7 +2098,7 @@ export default function SendReports() {
                             <button
                                 type="button"
                                 onClick={saveStudentsSchedule}
-                                className="mt-4 w-full py-2 bg-blue-650 hover:bg-blue-700 text-white font-black rounded-lg border-none cursor-pointer text-[10px] shadow-sm transition-all hover:scale-[1.01] flex items-center justify-center gap-1.5"
+                                className="mt-4 w-full py-2 bg-blue-600 hover:bg-blue-700 text-white font-black rounded-lg border-none cursor-pointer text-[10px] shadow-sm transition-all hover:scale-[1.01] flex items-center justify-center gap-1.5"
                             >
                                 <Check size={14} /> حفظ إعدادات الإرسال الدوري
                             </button>
@@ -2240,15 +2109,15 @@ export default function SendReports() {
             )}
 
             {/* Data Grid Section */}
-            <main className="bg-white dark:bg-[#1e293b] rounded-3xl shadow-md border border-slate-150 dark:border-slate-800/80 overflow-hidden">
+            <main className="bg-white dark:bg-[#1e293b] rounded-3xl shadow-md border border-slate-200 dark:border-slate-800/80 overflow-hidden">
                 {/* Bulk Actions Header */}
                 {selectedStudentIds.length > 0 && (
-                    <div className="bg-blue-50 dark:bg-blue-950/20 px-6 py-4 border-b border-blue-150 dark:border-blue-900/30 flex flex-wrap justify-between items-center gap-4 animate-in slide-in-from-top-2 duration-300">
+                    <div className="bg-blue-50 dark:bg-blue-950/20 px-6 py-4 border-b border-blue-200 dark:border-blue-900/30 flex flex-wrap justify-between items-center gap-4 animate-in slide-in-from-top-2 duration-300">
                         <div className="flex items-center gap-2">
                             <span className="bg-blue-600 text-white font-black text-xs px-2.5 py-1 rounded-lg">
                                 {selectedStudentIds.length} مخدوم محدد
                             </span>
-                            <span className="text-xs font-bold text-slate-600 dark:text-slate-350">
+                            <span className="text-xs font-bold text-slate-600 dark:text-slate-300">
                                 إجراءات مجمعة على المخدومين المحددين:
                             </span>
                         </div>
@@ -2268,7 +2137,7 @@ export default function SendReports() {
                             </button>
                             <button
                                 onClick={() => setSelectedStudentIds([])}
-                                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-600 dark:text-slate-300 font-bold text-xs rounded-xl border-none cursor-pointer transition-all active:scale-95"
+                                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 font-bold text-xs rounded-xl border-none cursor-pointer transition-all active:scale-95"
                             >
                                 إلغاء التحديد
                             </button>
@@ -2284,7 +2153,7 @@ export default function SendReports() {
                 ) : filteredStudents.length === 0 ? (
                     <div className="py-24 text-center flex flex-col items-center justify-center gap-4">
                         <AlertCircle className="text-slate-300 dark:text-slate-700" size={48} />
-                        <p className="text-lg font-black text-slate-450 dark:text-slate-500">لا يوجد مخدومين يطابقون خيارات البحث والتصفية المحددة</p>
+                        <p className="text-lg font-black text-slate-400 dark:text-slate-500">لا يوجد مخدومين يطابقون خيارات البحث والتصفية المحددة</p>
                     </div>
                 ) : (
                     <div className="overflow-x-auto">
@@ -2362,7 +2231,7 @@ export default function SendReports() {
                                                         }}
                                                         className={`px-2 py-0.5 rounded font-black text-[10px] cursor-pointer transition-all border-none ${
                                                             studentGender === 'boy'
-                                                            ? 'bg-blue-550 text-white shadow-sm'
+                                                            ? 'bg-blue-600 text-white shadow-sm'
                                                             : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 bg-transparent'
                                                         }`}
                                                     >
@@ -2396,7 +2265,7 @@ export default function SendReports() {
                                                         onChange={(e) => setStudentNotes(prev => ({ ...prev, [st.id]: e.target.value }))}
                                                         onBlur={() => handleSaveNotes(st.id, studentNotes[st.id] !== undefined ? studentNotes[st.id] : (st.notes || ''))}
                                                         placeholder="اكتب ملاحظة الخدمة..."
-                                                        className="w-full px-2.5 py-1.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-[11px] font-bold text-slate-750 dark:text-slate-200 outline-none focus:border-blue-500 transition-colors shadow-inner"
+                                                        className="w-full px-2.5 py-1.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-[11px] font-bold text-slate-700 dark:text-slate-200 outline-none focus:border-blue-500 transition-colors shadow-inner"
                                                     />
                                                 </div>
                                             </td>
@@ -2404,7 +2273,7 @@ export default function SendReports() {
                                             {/* Phone selector dropdown */}
                                             <td className="p-4">
                                                 {phoneOpts.length === 0 ? (
-                                                    <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-rose-50 dark:bg-rose-955/20 border border-rose-100 dark:border-rose-900/30 text-rose-600 dark:text-rose-400 rounded-xl text-xs font-bold w-full text-center justify-center">
+                                                    <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-rose-50 dark:bg-rose-950/20 border border-rose-100 dark:border-rose-900/30 text-rose-600 dark:text-rose-400 rounded-xl text-xs font-bold w-full text-center justify-center">
                                                         <AlertCircle size={14} /> لا توجد أرقام مسجلة!
                                                     </span>
                                                 ) : (
@@ -2438,13 +2307,13 @@ export default function SendReports() {
                                                     value={compiledMsg}
                                                     onChange={(e) => setEditedMessages(prev => ({ ...prev, [st.id]: e.target.value }))}
                                                     rows={4}
-                                                    className="w-full p-3 bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 rounded-2xl font-bold text-slate-750 dark:text-slate-200 outline-none focus:ring-2 focus:ring-blue-500/30 text-xs leading-relaxed"
+                                                    className="w-full p-3 bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 rounded-2xl font-bold text-slate-700 dark:text-slate-200 outline-none focus:ring-2 focus:ring-blue-500/30 text-xs leading-relaxed"
                                                 />
                                             </td>
                                             
                                             {/* Actions */}
                                             <td className="p-4">
-                                                <div className="flex flex-col gap-2 justify-center items-slate shadow-inner h-full">
+                                                <div className="flex flex-col gap-2 justify-center items-start shadow-inner h-full">
                                                     {/* Copy button */}
                                                     <button
                                                         onClick={() => handleCopy(st, compiledMsg)}
@@ -2479,7 +2348,7 @@ export default function SendReports() {
             {/* Admin Summary Tab Content */}
             {activeTab === 'admin_summary' && isGenAdmin && (
                 <div className="space-y-6 animate-in fade-in duration-300">
-                    <div className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl shadow-md border border-slate-150 dark:border-slate-800/80 space-y-6">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl shadow-md border border-slate-200 dark:border-slate-800/80 space-y-6">
                         <h2 className="text-lg font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
                             <Filter className="text-blue-600" size={20} /> خيارات تصفية وتخصيص تقرير الإدارة
                         </h2>
@@ -2568,7 +2437,7 @@ export default function SendReports() {
                                         const isDisabled = !isGeneralAdmin && !allowedStages.includes(stage);
                                         const isChecked = selectedStages.includes(stage);
                                         return (
-                                            <label key={stage} className={`flex items-center gap-2 cursor-pointer text-sm font-bold text-slate-700 dark:text-slate-350 ${isDisabled ? 'opacity-60 cursor-not-allowed' : ''}`}>
+                                            <label key={stage} className={`flex items-center gap-2 cursor-pointer text-sm font-bold text-slate-700 dark:text-slate-300 ${isDisabled ? 'opacity-60 cursor-not-allowed' : ''}`}>
                                                 <input
                                                     type="checkbox"
                                                     disabled={isDisabled}
@@ -2596,11 +2465,11 @@ export default function SendReports() {
                             {/* Class Selector (Checkboxes Grid) */}
                             <div className="space-y-2 col-span-1 md:col-span-2 border-t border-slate-100 dark:border-slate-800/60 pt-4">
                                 <label className="block text-xs font-bold text-slate-500 dark:text-slate-400 mb-2">الفصول المستهدفة (يمكنك تحديد فصول معينة بالتقرير)</label>
-                                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 max-h-40 overflow-y-auto p-3.5 bg-slate-50 dark:bg-slate-900/40 rounded-xl border border-slate-150 dark:border-slate-800/60">
+                                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 max-h-40 overflow-y-auto p-3.5 bg-slate-50 dark:bg-slate-900/40 rounded-xl border border-slate-200 dark:border-slate-800/60">
                                     {selectedStages.flatMap(st => STAGE_CLASS_MAP[st] || []).map(cls => {
                                         const isChecked = selectedClassesList.includes(cls);
                                         return (
-                                            <label key={cls} className="flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-750 dark:text-slate-350">
+                                            <label key={cls} className="flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-700 dark:text-slate-300">
                                                 <input
                                                     type="checkbox"
                                                     checked={isChecked}
@@ -2702,11 +2571,11 @@ export default function SendReports() {
                     </div>
 
                     {/* Periodic Alerts / Scheduled Auto-Sending for Admin Summary */}
-                    <section className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl shadow-md border border-slate-150 dark:border-slate-800/80 mb-8 space-y-6">
+                    <section className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl shadow-md border border-slate-200 dark:border-slate-800/80 mb-8 space-y-6">
                         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
                             <div>
                                 <h2 className="text-lg font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
-                                    <Clock className="text-blue-650 animate-pulse" size={20} /> الإرسال الدوري التلقائي (جدولة تقارير الإدارة)
+                                    <Clock className="text-blue-600 animate-pulse" size={20} /> الإرسال الدوري التلقائي (جدولة تقارير الإدارة)
                                 </h2>
                                 <p className="text-xs text-slate-400 dark:text-slate-500 mt-1 font-bold">تتيح لك هذه الميزة جدولة إرسال تقرير ملخص الإدارة تلقائياً في أوقات وأيام محددة للأمين العام أو جهات الاتصال المستهدفة.</p>
                             </div>
@@ -2726,7 +2595,7 @@ export default function SendReports() {
                                         }`}
                                     />
                                 </button>
-                                <span className="text-sm font-bold text-slate-700 dark:text-slate-355 font-black">
+                                <span className="text-sm font-bold text-slate-700 dark:text-slate-300 font-black">
                                     {adminSchedule.enabled ? 'مفعل' : 'معطل'}
                                 </span>
                             </div>
@@ -2748,7 +2617,7 @@ export default function SendReports() {
                                                     className={`flex-1 py-2 px-3 rounded-xl font-black text-xs border-none cursor-pointer transition-all ${
                                                         adminSchedule.scheduleMode === mode
                                                         ? 'bg-blue-600 text-white shadow-sm'
-                                                        : 'bg-slate-100 dark:bg-slate-900 text-slate-655 dark:text-slate-400'
+                                                        : 'bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-400'
                                                     }`}
                                                 >
                                                     {mode === 'recurring' ? 'أسبوعي' : 'تاريخ محدد'}
@@ -2765,7 +2634,7 @@ export default function SendReports() {
                                                 type="date"
                                                 value={adminSchedule.date || ''}
                                                 onChange={(e) => setAdminSchedule(prev => ({ ...prev, date: e.target.value }))}
-                                                className="w-full p-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-850 dark:text-slate-150 outline-none focus:border-blue-550/40"
+                                                className="w-full p-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500/40"
                                             />
                                         </div>
                                     ) : (
@@ -2796,7 +2665,7 @@ export default function SendReports() {
                                                             className={`p-2 rounded-lg text-[10px] font-black cursor-pointer transition-all border-none ${
                                                                 isSelected
                                                                 ? 'bg-blue-600 text-white shadow-sm'
-                                                                : 'bg-slate-100 dark:bg-slate-900 text-slate-655 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800/50'
+                                                                : 'bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800/50'
                                                             }`}
                                                         >
                                                             {day.name}
@@ -2813,7 +2682,7 @@ export default function SendReports() {
                                     <div className="space-y-1.5">
                                         <label className="block text-xs font-bold text-slate-500 dark:text-slate-400">وقت الإرسال</label>
                                         <div className="relative">
-                                            <Clock className="absolute right-3.5 top-3 text-slate-405" size={16} />
+                                            <Clock className="absolute right-3.5 top-3 text-slate-400" size={16} />
                                             <input
                                                 type="time"
                                                 value={adminSchedule.time || '20:00'}
@@ -2830,21 +2699,21 @@ export default function SendReports() {
                                             placeholder="مثال: 201012345678"
                                             value={adminSchedule.phoneNumber || ''}
                                             onChange={(e) => setAdminSchedule(prev => ({ ...prev, phoneNumber: e.target.value }))}
-                                            className="w-full p-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-855 dark:text-slate-150 outline-none focus:border-blue-550/40"
+                                            className="w-full p-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500/40"
                                         />
                                     </div>
                                     
-                                    <div className="bg-slate-50 dark:bg-slate-900/60 p-3 rounded-xl border border-slate-150 dark:border-slate-800/80">
+                                    <div className="bg-slate-50 dark:bg-slate-900/60 p-3 rounded-xl border border-slate-200 dark:border-slate-800/80">
                                         <span className="text-[10px] font-black text-slate-400 dark:text-slate-500 block">منصة الإرسال المحددة:</span>
                                         <span className="text-xs font-bold text-slate-700 dark:text-slate-300">منصة المطورين (WhatsApp API) 🚀</span>
                                     </div>
                                 </div>
 
                                 {/* Status Card & Action */}
-                                <div className="bg-blue-50/40 dark:bg-blue-950/10 border border-blue-150 dark:border-blue-900/30 p-4 rounded-2xl flex flex-col justify-between">
+                                <div className="bg-blue-50/40 dark:bg-blue-950/10 border border-blue-200 dark:border-blue-900/30 p-4 rounded-2xl flex flex-col justify-between">
                                     <div className="space-y-1.5">
                                         <span className="text-[10px] font-black text-blue-700 dark:text-blue-400 block">📊 حالة الجدول الزمني للإدارة</span>
-                                        <div className="text-[10px] text-slate-600 dark:text-slate-355 leading-relaxed font-bold">
+                                        <div className="text-[10px] text-slate-600 dark:text-slate-300 leading-relaxed font-bold">
                                             التنبيه القادم: <span className="text-blue-600 dark:text-blue-400 font-black">{getNextTriggerDateLabel(adminSchedule.enabled, adminSchedule.scheduleMode, adminSchedule.days, adminSchedule.date, adminSchedule.time)}</span>
                                         </div>
                                     </div>
@@ -2852,7 +2721,7 @@ export default function SendReports() {
                                     <button
                                         type="button"
                                         onClick={saveAdminSchedule}
-                                        className="mt-4 w-full py-2.5 bg-blue-650 hover:bg-blue-700 text-white font-black rounded-xl border-none cursor-pointer text-xs shadow-md transition-all hover:scale-[1.01] flex items-center justify-center gap-1.5"
+                                        className="mt-4 w-full py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-black rounded-xl border-none cursor-pointer text-xs shadow-md transition-all hover:scale-[1.01] flex items-center justify-center gap-1.5"
                                     >
                                         <Check size={16} /> حفظ إعدادات الجدولة للإدارة
                                     </button>
@@ -2862,9 +2731,9 @@ export default function SendReports() {
                     </section>
 
                     {/* Report Preview & Sharing Card */}
-                    <div className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl shadow-md border border-slate-150 dark:border-slate-800/80 space-y-6">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl shadow-md border border-slate-200 dark:border-slate-800/80 space-y-6">
                         <h2 className="text-lg font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
-                            <MessageSquare className="text-blue-650" size={20} /> معاينة تقرير الإدارة الأسبوعي
+                            <MessageSquare className="text-blue-600" size={20} /> معاينة تقرير الإدارة الأسبوعي
                         </h2>
 
                         <div className="space-y-4">
@@ -2880,7 +2749,7 @@ export default function SendReports() {
                                 <div className="space-y-1.5">
                                     <label className="block text-xs font-bold text-slate-500 dark:text-slate-400">رقم الهاتف المستهدف للإرسال (اكتبه بنفسك):</label>
                                     <div className="relative">
-                                        <Smartphone className="absolute right-3 top-3 text-slate-405" size={18} />
+                                        <Smartphone className="absolute right-3 top-3 text-slate-400" size={18} />
                                         <input
                                             type="tel"
                                             placeholder="مثال: 01012345678"
@@ -2889,7 +2758,7 @@ export default function SendReports() {
                                                 setAdminReportPhone(e.target.value);
                                                 localStorage.setItem('reports_admin_phone', e.target.value);
                                             }}
-                                            className="w-full pr-10 pl-4 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-550/40"
+                                            className="w-full pr-10 pl-4 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl font-bold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500/40"
                                         />
                                     </div>
                                 </div>
@@ -2903,7 +2772,7 @@ export default function SendReports() {
                                                 .then(() => showToast("تم نسخ تقرير الإدارة بنجاح! 📋", "success"))
                                                 .catch(() => showToast("فشل في نسخ التقرير", "error"));
                                         }}
-                                        className="flex-1 flex items-center justify-center gap-1.5 py-3 px-4 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/20 dark:hover:bg-emerald-900/30 text-emerald-700 dark:text-emerald-400 border border-emerald-250 dark:border-emerald-900/30 font-black rounded-xl text-sm transition-all cursor-pointer shadow-sm active:scale-95"
+                                        className="flex-1 flex items-center justify-center gap-1.5 py-3 px-4 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/20 dark:hover:bg-emerald-900/30 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-900/30 font-black rounded-xl text-sm transition-all cursor-pointer shadow-sm active:scale-95"
                                     >
                                         <Copy size={16} />
                                         <span>نسخ التقرير</span>
@@ -2940,8 +2809,8 @@ export default function SendReports() {
             {activeTab === 'periodic_schedule' && isGenAdmin && (
                 <div className="space-y-6 animate-in fade-in duration-300">
                     {/* Header Banner */}
-                    <div className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md">
-                        <h2 className="text-xl font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md">
+                        <h2 className="text-xl font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
                             <Clock className="text-blue-600" size={24} /> قائمة جداول الإرسال الدوري التلقائي سحابياً
                         </h2>
                         <p className="text-xs text-slate-400 dark:text-slate-500 mt-1 font-bold">
@@ -2950,13 +2819,13 @@ export default function SendReports() {
                     </div>
 
                     {/* API Daily Limit Tracker Card */}
-                    <div className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-4">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md space-y-4">
                         <div className="flex justify-between items-center">
                             <div>
                                 <h3 className="text-sm font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
                                     <Sparkles className="text-amber-500" size={18} /> معدل استهلاك الحصة اليومية للـ API (٢٥٠ رسالة/يوم)
                                 </h3>
-                                <p className="text-[10px] text-slate-450 dark:text-slate-500 font-bold mt-0.5">يتم احتساب الاستهلاك الفعلي والخصم من الحصة اليومية فقط للرسائل التي تم إرسالها بنجاح سحابياً.</p>
+                                <p className="text-[10px] text-slate-400 dark:text-slate-500 font-bold mt-0.5">يتم احتساب الاستهلاك الفعلي والخصم من الحصة اليومية فقط للرسائل التي تم إرسالها بنجاح سحابياً.</p>
                             </div>
                             <span className="px-2.5 py-1 bg-blue-50 dark:bg-blue-950/20 text-blue-700 dark:text-blue-400 rounded-lg text-xs font-black">
                                 {sentMessagesCount} / ٢٥٠ رسالة
@@ -2964,7 +2833,7 @@ export default function SendReports() {
                         </div>
 
                         {/* Progress Bar */}
-                        <div className="w-full bg-slate-100 dark:bg-slate-850 rounded-full h-3.5 overflow-hidden relative">
+                        <div className="w-full bg-slate-100 dark:bg-slate-800 rounded-full h-3.5 overflow-hidden relative">
                             <div 
                                 className={`h-full rounded-full transition-all duration-500 ${
                                     consumptionPercentage > 90 
@@ -2980,11 +2849,11 @@ export default function SendReports() {
                         <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-center">
                             <div className="bg-slate-50 dark:bg-slate-900/40 p-3 rounded-2xl border border-slate-100 dark:border-slate-800/60">
                                 <span className="text-[10px] font-bold text-slate-400 dark:text-slate-500 block">الرسائل المرسلة اليوم 🟢</span>
-                                <span className="text-base font-black text-emerald-600 dark:text-emerald-450 mt-1 block">{sentMessagesCount}</span>
+                                <span className="text-base font-black text-emerald-600 dark:text-emerald-400 mt-1 block">{sentMessagesCount}</span>
                             </div>
                             <div className="bg-slate-50 dark:bg-slate-900/40 p-3 rounded-2xl border border-slate-100 dark:border-slate-800/60">
                                 <span className="text-[10px] font-bold text-slate-400 dark:text-slate-500 block">إجمالي المجدول النشط 🕒</span>
-                                <span className="text-base font-black text-blue-650 dark:text-blue-400 mt-1 block">{totalActiveScheduledMessages}</span>
+                                <span className="text-base font-black text-blue-600 dark:text-blue-400 mt-1 block">{totalActiveScheduledMessages}</span>
                             </div>
                             <div className="bg-slate-50 dark:bg-slate-900/40 p-3 rounded-2xl border border-slate-100 dark:border-slate-800/60">
                                 <span className="text-[10px] font-bold text-slate-400 dark:text-slate-500 block">السعة المتبقية اليوم ☁️</span>
@@ -2997,7 +2866,7 @@ export default function SendReports() {
                         </div>
 
                         {sentMessagesCount > 250 && (
-                            <div className="bg-rose-50 dark:bg-rose-955/20 border border-rose-200 dark:border-rose-900/30 p-3 rounded-2xl text-[11px] font-bold text-rose-700 dark:text-rose-455 leading-normal flex items-start gap-2 animate-bounce">
+                            <div className="bg-rose-50 dark:bg-rose-950/20 border border-rose-200 dark:border-rose-900/30 p-3 rounded-2xl text-[11px] font-bold text-rose-700 dark:text-rose-400 leading-normal flex items-start gap-2 animate-bounce">
                                 <AlertCircle size={18} className="text-rose-500 shrink-0 mt-0.5" />
                                 <span>تنبيه هام: لقد تجاوزت الحد الأقصى اليومي المسموح به للـ API (٢٥٠ رسالة). نوصي بتعطيل أو تعديل فلاتر بعض الجداول لتجنب فشل إرسال التقارير التلقائية.</span>
                             </div>
@@ -3006,15 +2875,15 @@ export default function SendReports() {
 
                     {/* Schedules Cards List */}
                     {schedulesLoading ? (
-                        <div className="py-24 flex flex-col items-center justify-center gap-4 bg-white dark:bg-[#1e293b] rounded-3xl border border-slate-150 dark:border-slate-800/80">
+                        <div className="py-24 flex flex-col items-center justify-center gap-4 bg-white dark:bg-[#1e293b] rounded-3xl border border-slate-200 dark:border-slate-800/80">
                             <RefreshCw className="animate-spin text-blue-600" size={40} />
                             <p className="text-sm font-black text-slate-400 dark:text-slate-500">جاري تحميل الجداول الزمنية المخزنة...</p>
                         </div>
                     ) : schedulesList.length === 0 ? (
-                        <div className="py-24 text-center bg-white dark:bg-[#1e293b] rounded-3xl p-8 border border-slate-150 dark:border-slate-800/80 shadow-sm flex flex-col items-center justify-center gap-4">
+                        <div className="py-24 text-center bg-white dark:bg-[#1e293b] rounded-3xl p-8 border border-slate-200 dark:border-slate-800/80 shadow-sm flex flex-col items-center justify-center gap-4">
                             <Clock className="text-slate-300 dark:text-slate-700" size={48} />
-                            <h3 className="text-base font-black text-slate-750 dark:text-slate-350">لا توجد جداول زمنية مسجلة حالياً</h3>
-                            <p className="text-xs text-slate-450 dark:text-slate-500 max-w-lg leading-relaxed font-bold">
+                            <h3 className="text-base font-black text-slate-700 dark:text-slate-300">لا توجد جداول زمنية مسجلة حالياً</h3>
+                            <p className="text-xs text-slate-400 dark:text-slate-500 max-w-lg leading-relaxed font-bold">
                                 يمكنك إضافة جدول إرسال دوري جديد بالذهاب إلى تبويب **"إرسال تقارير المخدومين"** أو **"تقرير ملخص الإدارة الأسبوعي"**، وضبط تفاصيل الوقت والأيام ثم النقر على زر **"حفظ إعدادات الإرسال الدوري"**.
                             </p>
                         </div>
@@ -3027,7 +2896,7 @@ export default function SendReports() {
                                         key={sch.id} 
                                         className={`bg-white dark:bg-[#1e293b] p-6 rounded-3xl shadow-sm border transition-all ${
                                             sch.enabled 
-                                            ? 'border-slate-150 dark:border-slate-800/80 shadow-blue-500/5' 
+                                            ? 'border-slate-200 dark:border-slate-800/80 shadow-blue-500/5' 
                                             : 'border-slate-200 dark:border-slate-900 opacity-80'
                                         }`}
                                     >
@@ -3063,7 +2932,7 @@ export default function SendReports() {
                                                         }`}
                                                     />
                                                 </button>
-                                                <span className="text-[11px] font-bold text-slate-655 dark:text-slate-400">
+                                                <span className="text-[11px] font-bold text-slate-600 dark:text-slate-400">
                                                     {sch.enabled ? 'مفعل' : 'معطل'}
                                                 </span>
                                             </div>
@@ -3085,7 +2954,7 @@ export default function SendReports() {
                                                                 className={`flex-1 py-1.5 px-2 rounded-lg font-bold text-[10px] border-none cursor-pointer transition-all ${
                                                                     editFormData.scheduleMode === mode
                                                                     ? 'bg-blue-600 text-white shadow-sm'
-                                                                    : 'bg-slate-100 dark:bg-slate-900 text-slate-655 dark:text-slate-400'
+                                                                    : 'bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-400'
                                                                 }`}
                                                             >
                                                                 {mode === 'recurring' ? 'أسبوعي' : 'تاريخ محدد'}
@@ -3133,7 +3002,7 @@ export default function SendReports() {
                                                                         className={`px-2.5 py-1.5 rounded-lg text-[9px] font-bold cursor-pointer transition-all border-none ${
                                                                             isSelected
                                                                             ? 'bg-blue-600 text-white shadow-sm'
-                                                                            : 'bg-slate-100 dark:bg-slate-900 text-slate-650 dark:text-slate-400 hover:bg-slate-200/50 dark:hover:bg-slate-850/50'
+                                                                            : 'bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-400 hover:bg-slate-200/50 dark:hover:bg-slate-800/50'
                                                                         }`}
                                                                     >
                                                                         {day.name}
@@ -3163,7 +3032,7 @@ export default function SendReports() {
                                                             type="tel"
                                                             value={editFormData.phoneNumber || ''}
                                                             onChange={(e) => setEditFormData(prev => ({ ...prev, phoneNumber: e.target.value }))}
-                                                            className="w-full p-2 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-bold text-slate-855 dark:text-slate-150 outline-none"
+                                                            className="w-full p-2 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-bold text-slate-800 dark:text-slate-100 outline-none"
                                                         />
                                                     </div>
                                                 )}
@@ -3182,7 +3051,7 @@ export default function SendReports() {
                                                             setEditingScheduleId(null);
                                                             setEditFormData(null);
                                                         }}
-                                                        className="px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-700 dark:text-slate-355 font-black rounded-xl text-xs cursor-pointer border-none"
+                                                        className="px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-black rounded-xl text-xs cursor-pointer border-none"
                                                     >
                                                         إلغاء
                                                     </button>
@@ -3202,24 +3071,24 @@ export default function SendReports() {
 
                                                 {/* Details */}
                                                 <div className="grid grid-cols-2 gap-4 text-xs font-bold text-slate-500 dark:text-slate-400">
-                                                    <div>نوع الإرسال: <strong className="text-slate-700 dark:text-slate-250">تلقائي سحابي ☁️</strong></div>
+                                                    <div>نوع الإرسال: <strong className="text-slate-700 dark:text-slate-200">تلقائي سحابي ☁️</strong></div>
                                                     {sch.type === 'admin' && (
-                                                        <div>رقم الواتساب: <strong className="text-slate-700 dark:text-slate-250" dir="ltr">{sch.phoneNumber || 'غير محدد'}</strong></div>
+                                                        <div>رقم الواتساب: <strong className="text-slate-700 dark:text-slate-200" dir="ltr">{sch.phoneNumber || 'غير محدد'}</strong></div>
                                                     )}
                                                 </div>
 
                                                 {/* Frozen Filters badge list */}
                                                 {sch.filters && (
-                                                    <div className="bg-slate-50 dark:bg-slate-900/40 p-3.5 rounded-2xl border border-slate-150 dark:border-slate-800/80 space-y-2">
+                                                    <div className="bg-slate-50 dark:bg-slate-900/40 p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800/80 space-y-2">
                                                         <span className="text-[10px] font-black text-slate-400 dark:text-slate-500 block">🔒 الفلاتر المجمدة لتوليد هذا التقرير:</span>
                                                         <div className="flex flex-wrap gap-1.5">
                                                             {sch.type === 'students' ? (
                                                                 <>
                                                                     <span className="px-2 py-0.5 bg-blue-50 dark:bg-blue-950/20 text-blue-700 dark:text-blue-400 rounded-lg text-[9px] font-black">
-                                                                        المرحلة: {sch.filters.selectedStage === 'all' ? 'كل المراحل' : sch.filters.selectedStage}
+                                                                        المرحلة: {sch.filters.selectedStages?.length ? sch.filters.selectedStages.join('، ') : (sch.filters.selectedStage === 'all' ? 'كل المراحل' : sch.filters.selectedStage)}
                                                                     </span>
                                                                     <span className="px-2 py-0.5 bg-indigo-50 dark:bg-indigo-950/20 text-indigo-700 dark:text-indigo-400 rounded-lg text-[9px] font-black">
-                                                                        الفصل: {sch.filters.selectedClass === 'all' ? 'كل الفصول' : sch.filters.selectedClass}
+                                                                        الفصل: {sch.filters.selectedClasses?.length ? sch.filters.selectedClasses.join('، ') : (sch.filters.selectedClass === 'all' ? 'كل الفصول' : sch.filters.selectedClass)}
                                                                     </span>
                                                                     <span className="px-2 py-0.5 bg-purple-50 dark:bg-purple-950/20 text-purple-700 dark:text-purple-400 rounded-lg text-[9px] font-black">
                                                                         تقرير: {sch.filters.reportType === 'monthly' ? 'شهري' : 'أسبوعي'}
@@ -3253,14 +3122,14 @@ export default function SendReports() {
                                                     <button
                                                         type="button"
                                                         onClick={() => startEditingSchedule(sch)}
-                                                        className="flex-1 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-700 dark:text-slate-355 font-black rounded-xl text-xs cursor-pointer border-none flex items-center justify-center gap-1.5"
+                                                        className="flex-1 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-black rounded-xl text-xs cursor-pointer border-none flex items-center justify-center gap-1.5"
                                                     >
                                                         تعديل التوقيت والمنصة
                                                     </button>
                                                     <button
                                                         type="button"
                                                         onClick={() => deleteSchedule(sch.id)}
-                                                        className="px-4 py-2 bg-rose-50 hover:bg-rose-100 dark:bg-rose-955/20 dark:hover:bg-rose-950/50 text-rose-600 dark:text-rose-455 font-black rounded-xl text-xs cursor-pointer border-none"
+                                                        className="px-4 py-2 bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/20 dark:hover:bg-rose-950/50 text-rose-600 dark:text-rose-400 font-black rounded-xl text-xs cursor-pointer border-none"
                                                     >
                                                         حذف
                                                     </button>
@@ -3274,11 +3143,11 @@ export default function SendReports() {
                     )}
 
                     {/* Sending Logs & Retries Dashboard */}
-                    <div className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-4 animate-in fade-in duration-300">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md space-y-4 animate-in fade-in duration-300">
                         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
                             <div>
-                                <h3 className="text-base font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
-                                    <Bell className="text-blue-650" size={20} /> سجل الإرسال ومراقبة قناة الاتصال (Logs & Queue Monitor)
+                                <h3 className="text-base font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                                    <Bell className="text-blue-600" size={20} /> سجل الإرسال ومراقبة قناة الاتصال (Logs & Queue Monitor)
                                 </h3>
                                 <p className="text-xs text-slate-400 dark:text-slate-500 mt-1 font-bold">
                                     يعرض هذا السجل آخر عمليات الإرسال التي تمت أو التي فشلت، مع خيارات إعادة الإرسال الفوري لضمان وصول كافة التقارير.
@@ -3344,9 +3213,9 @@ export default function SendReports() {
                             </div>
                         ) : (
                             <div className="overflow-x-auto">
-                                <table className="w-full text-right border-collapse text-xs font-bold text-slate-700 dark:text-slate-355">
+                                <table className="w-full text-right border-collapse text-xs font-bold text-slate-700 dark:text-slate-300">
                                     <thead>
-                                        <tr className="border-b border-slate-150 dark:border-slate-800/80 text-slate-400 dark:text-slate-500 font-bold">
+                                        <tr className="border-b border-slate-200 dark:border-slate-800/80 text-slate-400 dark:text-slate-500 font-bold">
                                             <th className="pb-3 text-right">المستلم</th>
                                             <th className="pb-3 text-right">نوع التقرير</th>
                                             <th className="pb-3 text-center">التوقيت</th>
@@ -3360,7 +3229,7 @@ export default function SendReports() {
                                             <tr key={log.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-900/10">
                                                 <td className="py-3.5">
                                                     <div className="font-black text-slate-800 dark:text-slate-200">{log.recipientName}</div>
-                                                    <div className="text-[10px] text-slate-450 dark:text-slate-500 mt-0.5 font-bold" dir="ltr">{log.recipientPhone}</div>
+                                                    <div className="text-[10px] text-slate-400 dark:text-slate-500 mt-0.5 font-bold" dir="ltr">{log.recipientPhone}</div>
                                                 </td>
                                                 <td className="py-3.5">
                                                     {log.type === 'students' ? (
@@ -3374,12 +3243,12 @@ export default function SendReports() {
                                                 </td>
                                                 <td className="py-3.5 text-center">
                                                     {log.status === 'sent' ? (
-                                                        <span className="px-2 py-1 bg-emerald-50 dark:bg-emerald-950/20 text-emerald-600 dark:text-emerald-450 rounded-full text-[10px] font-black flex items-center justify-center gap-1 w-24 mx-auto">
+                                                        <span className="px-2 py-1 bg-emerald-50 dark:bg-emerald-950/20 text-emerald-600 dark:text-emerald-400 rounded-full text-[10px] font-black flex items-center justify-center gap-1 w-24 mx-auto">
                                                             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" /> تم الإرسال
                                                         </span>
                                                     ) : log.status === 'failed' ? (
                                                         <span 
-                                                            className="px-2 py-1 bg-rose-50 dark:bg-rose-950/20 text-rose-600 dark:text-rose-455 rounded-full text-[10px] font-black flex items-center justify-center gap-1 w-24 mx-auto cursor-pointer"
+                                                            className="px-2 py-1 bg-rose-50 dark:bg-rose-950/20 text-rose-600 dark:text-rose-400 rounded-full text-[10px] font-black flex items-center justify-center gap-1 w-24 mx-auto cursor-pointer"
                                                             title={log.errorMessage || "فشل غير معروف"}
                                                         >
                                                             <span className="w-1.5 h-1.5 rounded-full bg-rose-500" /> فشل الإرسال
@@ -3395,7 +3264,7 @@ export default function SendReports() {
                                                         <button
                                                             type="button"
                                                             onClick={() => resendMessageWhatsAppWeb(log)}
-                                                            className="px-2 py-1 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-700 dark:text-slate-300 font-black rounded-lg text-[10px] cursor-pointer border-none shadow-sm active:scale-95"
+                                                            className="px-2 py-1 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-black rounded-lg text-[10px] cursor-pointer border-none shadow-sm active:scale-95"
                                                             title="إرسال يدوي عبر واتساب ويب"
                                                         >
                                                             إرسال يدوي 💬
@@ -3403,7 +3272,7 @@ export default function SendReports() {
                                                         <button
                                                              type="button"
                                                              onClick={() => resendMessageApi(log)}
-                                                             className="px-2 py-1 bg-blue-550 hover:bg-blue-600 text-white font-black rounded-lg text-[10px] cursor-pointer border-none shadow-sm active:scale-95"
+                                                             className="px-2 py-1 bg-blue-600 hover:bg-blue-600 text-white font-black rounded-lg text-[10px] cursor-pointer border-none shadow-sm active:scale-95"
                                                              title="إعادة المحاولة تلقائياً عبر API"
                                                          >
                                                              إعادة عبر API 🚀
@@ -3436,7 +3305,6 @@ export default function SendReports() {
                 const student = students.find(s => s.id === currentStudentId);
                 if (!student) return null;
                 
-                const phoneOpts = getPhoneOptions(student);
                 const activePhone = getSelectedPhone(student);
                 const compiledMsg = getCompiledMessage(student);
                 
@@ -3467,7 +3335,7 @@ export default function SendReports() {
                                 </div>
                                 
                                 <div className="bg-slate-50 dark:bg-slate-900 p-4 rounded-2xl border border-slate-100 dark:border-slate-800/80 space-y-1">
-                                    <div className="text-xs text-slate-450 dark:text-slate-500 font-bold">اسم المخدوم المستهدف:</div>
+                                    <div className="text-xs text-slate-400 dark:text-slate-500 font-bold">اسم المخدوم المستهدف:</div>
                                     <div className="font-black text-slate-800 dark:text-white text-base">{student.name}</div>
                                     <div className="text-xs text-blue-600 dark:text-blue-400 font-bold mt-1">📞 الرقم: {activePhone || 'لا يوجد رقم مسجل!'}</div>
                                 </div>
@@ -3487,7 +3355,7 @@ export default function SendReports() {
                             <div className="px-6 py-4 bg-slate-50 dark:bg-slate-900/60 border-t border-slate-100 dark:border-slate-800 flex justify-between items-center gap-3">
                                 <button
                                     onClick={() => setBulkSendIndex(-1)}
-                                    className="px-4 py-2.5 bg-transparent hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-655 dark:text-slate-400 font-bold text-xs rounded-xl border-none cursor-pointer transition-all"
+                                    className="px-4 py-2.5 bg-transparent hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-400 font-bold text-xs rounded-xl border-none cursor-pointer transition-all"
                                 >
                                     إلغاء المساعد
                                 </button>
@@ -3495,7 +3363,7 @@ export default function SendReports() {
                                 <div className="flex gap-2">
                                     <button
                                         onClick={() => setBulkSendIndex(prev => prev + 1)}
-                                        className="px-4 py-2.5 bg-slate-200 hover:bg-slate-300 dark:bg-slate-850 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold text-xs rounded-xl border-none cursor-pointer transition-all"
+                                        className="px-4 py-2.5 bg-slate-200 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold text-xs rounded-xl border-none cursor-pointer transition-all"
                                     >
                                         تخطي ➡️
                                     </button>
@@ -3521,8 +3389,8 @@ export default function SendReports() {
             {activeTab === 'webhook_bot' && isGenAdmin && (
                 <div className="space-y-6 animate-in fade-in duration-300">
                     {/* Header Banner */}
-                    <div className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md">
-                        <h2 className="text-xl font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md">
+                        <h2 className="text-xl font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
                             <MessageSquare className="text-blue-600" size={24} /> نظام الاستعلام التفاعلي بالرسائل (Webhook Bot)
                         </h2>
                         <p className="text-xs text-slate-400 dark:text-slate-500 mt-1 font-bold">
@@ -3531,19 +3399,19 @@ export default function SendReports() {
                     </div>
 
                     {/* Bot Setup Card */}
-                    <div className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-6">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md space-y-6">
                         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
                             <div>
                                 <h3 className="text-sm font-black text-slate-800 dark:text-slate-100">
                                     تفعيل البوت التفاعلي السحابي
                                 </h3>
-                                <p className="text-[10px] text-slate-450 dark:text-slate-500 font-bold mt-0.5">عند تعطيل البوت، لن يقوم النظام بالرد على رسائل أولياء الأمور الواردة.</p>
+                                <p className="text-[10px] text-slate-400 dark:text-slate-500 font-bold mt-0.5">عند تعطيل البوت، لن يقوم النظام بالرد على رسائل أولياء الأمور الواردة.</p>
                             </div>
                             <button
                                 onClick={toggleWebhookBot}
                                 className={`px-5 py-2.5 rounded-xl font-bold text-xs transition-all cursor-pointer flex items-center gap-2 border-none ${
                                     webhookBotEnabled
-                                    ? 'bg-emerald-600 text-white hover:bg-emerald-700 shadow-md shadow-emerald-650/20'
+                                    ? 'bg-emerald-600 text-white hover:bg-emerald-700 shadow-md shadow-emerald-600/20'
                                     : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-300 dark:hover:bg-slate-700'
                                 }`}
                             >
@@ -3560,11 +3428,11 @@ export default function SendReports() {
                                     <input 
                                         type="text" 
                                         readOnly 
-                                        value="https://server-ochre-one-17.vercel.app/api/webhook" 
-                                        className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-850 text-xs px-3.5 py-2.5 rounded-xl text-slate-600 dark:text-slate-300 font-mono outline-none"
+                                        value={`${backendBaseUrl}/api/webhook`} 
+                                        className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs px-3.5 py-2.5 rounded-xl text-slate-600 dark:text-slate-300 font-mono outline-none"
                                     />
                                     <button 
-                                        onClick={() => handleCopyText('https://server-ochre-one-17.vercel.app/api/webhook', 'رابط الـ Webhook')}
+                                        onClick={() => handleCopyText(`${backendBaseUrl}/api/webhook`, 'رابط الـ Webhook')}
                                         className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl border-none cursor-pointer transition-all"
                                     >
                                         نسخ
@@ -3577,22 +3445,16 @@ export default function SendReports() {
                                     <input 
                                         type="text" 
                                         readOnly 
-                                        value="KhidmetyVerifyToken123" 
-                                        className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-850 text-xs px-3.5 py-2.5 rounded-xl text-slate-600 dark:text-slate-300 font-mono outline-none"
+                                        value="يُقرأ من WHATSAPP_VERIFY_TOKEN في إعدادات السيرفر" 
+                                        className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs px-3.5 py-2.5 rounded-xl text-slate-600 dark:text-slate-300 font-bold outline-none"
                                     />
-                                    <button 
-                                        onClick={() => handleCopyText('KhidmetyVerifyToken123', 'رمز التحقق')}
-                                        className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl border-none cursor-pointer transition-all"
-                                    >
-                                        نسخ
-                                    </button>
                                 </div>
                             </div>
                         </div>
                     </div>
 
                     {/* Query Logs Dashboard */}
-                    <div className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-4">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md space-y-4">
                         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 pb-2 border-b border-slate-100 dark:border-slate-800">
                             <h3 className="text-sm font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
                                 <List className="text-blue-600" size={18} /> سجل عمليات الاستعلام اللحظي بالواتساب
@@ -3652,17 +3514,17 @@ export default function SendReports() {
                             </div>
                         ) : filteredWebhookLogs.length === 0 ? (
                             <div className="text-center py-12 space-y-2">
-                                <div className="w-14 h-14 bg-slate-50 dark:bg-slate-900 rounded-full flex items-center justify-center mx-auto text-slate-350 dark:text-slate-700">
+                                <div className="w-14 h-14 bg-slate-50 dark:bg-slate-900 rounded-full flex items-center justify-center mx-auto text-slate-300 dark:text-slate-700">
                                     <MessageSquare size={24} />
                                 </div>
                                 <h4 className="text-xs font-black text-slate-700 dark:text-slate-300">لا توجد عمليات استعلام مطابقة</h4>
-                                <p className="text-[10px] text-slate-450 dark:text-slate-500 font-bold">لم يتم تسجيل عمليات بالفلتر المحدد حالياً.</p>
+                                <p className="text-[10px] text-slate-400 dark:text-slate-500 font-bold">لم يتم تسجيل عمليات بالفلتر المحدد حالياً.</p>
                             </div>
                         ) : (
                             <div className="overflow-x-auto">
                                 <table className="w-full text-right border-collapse">
                                     <thead>
-                                        <tr className="border-b border-slate-150 dark:border-slate-800/80 text-slate-400 dark:text-slate-500 font-bold text-[11px]">
+                                        <tr className="border-b border-slate-200 dark:border-slate-800/80 text-slate-400 dark:text-slate-500 font-bold text-[11px]">
                                             <th className="pb-3 pr-2">رقم المرسل</th>
                                             <th className="pb-3">كود المخدوم</th>
                                             <th className="pb-3">اسم المخدوم</th>
@@ -3674,7 +3536,7 @@ export default function SendReports() {
                                     </thead>
                                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
                                         {filteredWebhookLogs.map((logItem) => (
-                                            <tr key={logItem.id} className="text-xs text-slate-650 dark:text-slate-300 font-semibold hover:bg-slate-50/50 dark:hover:bg-slate-900/10 transition-all">
+                                            <tr key={logItem.id} className="text-xs text-slate-600 dark:text-slate-300 font-semibold hover:bg-slate-50/50 dark:hover:bg-slate-900/10 transition-all">
                                                 <td className="py-3.5 pr-2 font-mono">
                                                     <div>{logItem.senderPhone}</div>
                                                     {logItem.senderInfo && (
@@ -3689,7 +3551,7 @@ export default function SendReports() {
                                                     <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-black ${
                                                         logItem.status === 'sent'
                                                         ? 'bg-emerald-50 dark:bg-emerald-950/20 text-emerald-700 dark:text-emerald-400'
-                                                        : 'bg-rose-50 dark:bg-rose-950/20 text-rose-700 dark:text-rose-455'
+                                                        : 'bg-rose-50 dark:bg-rose-950/20 text-rose-700 dark:text-rose-400'
                                                     }`}>
                                                         {logItem.status === 'sent' ? (
                                                             <>
@@ -3704,10 +3566,10 @@ export default function SendReports() {
                                                         )}
                                                     </span>
                                                 </td>
-                                                <td className="py-3.5 text-[10px] text-slate-450 dark:text-slate-500 font-bold max-w-[200px] truncate">
+                                                <td className="py-3.5 text-[10px] text-slate-400 dark:text-slate-500 font-bold max-w-[200px] truncate">
                                                     {logItem.status === 'sent' ? 'تم تسليم التقرير بنجاح' : (logItem.reason || 'فشل التحقق أمنياً')}
                                                 </td>
-                                                <td className="py-3.5 text-[10px] text-slate-450 dark:text-slate-500 font-bold">
+                                                <td className="py-3.5 text-[10px] text-slate-400 dark:text-slate-500 font-bold">
                                                     {logItem.timestamp ? new Date(logItem.timestamp).toLocaleString('ar-EG', { hour12: true }) : ''}
                                                 </td>
                                                 <td className="py-3.5 pl-2 text-center">
@@ -3734,7 +3596,7 @@ export default function SendReports() {
                 <div className={`fixed bottom-5 left-5 z-50 flex items-center gap-3 px-5 py-3.5 rounded-xl shadow-2xl border transition-all duration-300 animate-in fade-in slide-in-from-bottom-5 ${
                     toast.type === 'error' 
                     ? 'bg-rose-50 dark:bg-rose-950/90 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200' 
-                    : 'bg-emerald-50 dark:bg-emerald-950/95 border-emerald-250 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                    : 'bg-emerald-50 dark:bg-emerald-950/95 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
                 }`}>
                     {toast.type === 'error' ? (
                         <AlertCircle className="w-5 h-5 text-rose-500 shrink-0" />

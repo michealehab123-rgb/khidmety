@@ -1,8 +1,9 @@
 import { useState, useEffect } from 'react';
 import { useNavigate, useLocation, Link } from 'react-router-dom';
-import { collection, getDocs, updateDoc, doc, onSnapshot, db } from '../firebase';
+import { collection, getDocs, doc, onSnapshot, db } from '../firebase';
 import { Users, Lock, Smartphone, ArrowRight, AlertCircle, Sun, Moon, HelpCircle, X, MessageSquare, CheckCircle } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { convertArabicNumerals } from '../utils/dashboardHelpers';
 
 export default function ParentLogin() {
     const [phone, setPhone] = useState('');
@@ -57,12 +58,16 @@ export default function ParentLogin() {
         }
     }, [isParent, authLoading, navigate, location]);
 
-    // تنظيف وتوحيد رقم الهاتف
+    // تنظيف وتوحيد رقم الهاتف (مع دعم الأرقام العربية)
     const cleanPhoneNumber = (rawPhone) => {
         if (!rawPhone) return '';
-        let digits = String(rawPhone).replace(/\D/g, '');
-        if (digits.startsWith('20') && digits.length === 12) {
+        let digits = convertArabicNumerals(String(rawPhone)).replace(/\D/g, '');
+        if (digits.startsWith('0020') && digits.length === 14) {
+            digits = '0' + digits.substring(4);
+        } else if (digits.startsWith('20') && digits.length === 12) {
             digits = '0' + digits.substring(2);
+        } else if (digits.length === 10 && digits.startsWith('1')) {
+            digits = '0' + digits;
         }
         return digits;
     };
@@ -74,6 +79,7 @@ export default function ParentLogin() {
 
         const cleanedPhone = cleanPhoneNumber(phone);
         const trimmedPassword = password.trim();
+        const normalizedPassword = convertArabicNumerals(trimmedPassword);
 
         if (!cleanedPhone || cleanedPhone.length < 9) {
             setError('يرجى إدخال رقم هاتف صحيح.');
@@ -88,22 +94,25 @@ export default function ParentLogin() {
         }
 
         try {
-            // Sign out any active session cleanly
-            await logout(false);
-
-            // 1. Offline Fallback Check:
+            // 1. Offline Fallback Check (without destroying active session until verified):
             if (!navigator.onLine) {
                 try {
                     const saved = localStorage.getItem('savedAccounts');
                     if (saved) {
                         const list = JSON.parse(saved);
-                        const match = list.find(a => 
+                        const match = list.find(a =>
                             (a.type === 'parent') &&
                             (cleanPhoneNumber(a.phone || a.code || a.id) === cleanedPhone)
                         );
                         if (match) {
-                            if (match.password === trimmedPassword) {
-                                await setParentSession(cleanedPhone, trimmedPassword, rememberMe, match.children || []);
+                            const savedPass = match.password ? String(match.password).trim() : '';
+                            const isValidOffline = Boolean(savedPass) && (
+                                savedPass === trimmedPassword ||
+                                convertArabicNumerals(savedPass) === normalizedPassword
+                            );
+                            if (isValidOffline) {
+                                await logout(false);
+                                await setParentSession(cleanedPhone, savedPass, rememberMe, match.children || []);
                                 navigate('/parent/dashboard', { replace: true });
                                 return;
                             } else {
@@ -113,9 +122,12 @@ export default function ParentLogin() {
                             }
                         }
                     }
-                } catch (e) {
-                    console.warn("Offline parent auth check failed:", e);
+                } catch (offlineErr) {
+                    console.warn("Offline parent auth check failed:", offlineErr);
                 }
+                setError('لا يوجد اتصال بالإنترنت ولم يتم العثور على هذا الحساب محفوظاً على الجهاز.');
+                setLoading(false);
+                return;
             }
 
             // 2. Query Firestore for students linked to this parent phone
@@ -184,35 +196,31 @@ export default function ParentLogin() {
 
             // Check if any matched student has matching parentPassword
             let isValidPassword = false;
-            let existingParentPassword = null;
+            let matchedStoredPassword = null;
+            let hasExistingParentPassword = false;
 
             for (const st of matchedStudents) {
-                if (st.parentPassword) {
-                    existingParentPassword = String(st.parentPassword).trim();
-                    if (existingParentPassword === trimmedPassword) {
+                if (st.parentPassword && String(st.parentPassword).trim()) {
+                    hasExistingParentPassword = true;
+                    const storedPass = String(st.parentPassword).trim();
+                    if (storedPass === trimmedPassword || convertArabicNumerals(storedPass) === normalizedPassword) {
                         isValidPassword = true;
+                        matchedStoredPassword = storedPass;
                         break;
                     }
                 }
             }
 
-            // If none of the students has a parentPassword set yet, set this initial password for them
-            if (!existingParentPassword) {
-                isValidPassword = true;
-                for (const st of matchedStudents) {
-                    try {
-                        await updateDoc(doc(db, 'students', st.id), {
-                            parentPassword: trimmedPassword
-                        });
-                        st.parentPassword = trimmedPassword;
-                    } catch (err) {
-                        console.warn("Failed to auto-save parentPassword:", err);
-                    }
-                }
+            // Prevent unauthenticated zero-credential PIN initialization; require activation via WhatsApp Bot / Servant
+            if (!hasExistingParentPassword) {
+                setError('لم يتم تفعيل كلمة سر لهذا الرقم بعد. اضغط على «نسيت كلمة السر؟» بالأسفل لاستلامها وتفعيل حسابك فوراً عبر واتساب الخدمة.');
+                setLoading(false);
+                return;
             }
 
             if (isValidPassword) {
-                await setParentSession(cleanedPhone, trimmedPassword, rememberMe, matchedStudents);
+                await logout(false);
+                await setParentSession(cleanedPhone, matchedStoredPassword, rememberMe, matchedStudents);
                 navigate('/parent/dashboard', { replace: true });
             } else {
                 setError('كلمة السر غير صحيحة. يمكنك الضغط على «نسيت كلمة السر؟» للحصول عليها عبر واتساب الخدمة.');
@@ -241,7 +249,7 @@ export default function ParentLogin() {
             || (appSettings?.botPhone && appSettings.botPhone.trim())
             || '01282200234';
 
-        let cleanBotPhone = botWhatsApp.replace(/\D/g, '');
+        let cleanBotPhone = convertArabicNumerals(botWhatsApp).replace(/\D/g, '');
         if (cleanBotPhone.startsWith('01') && cleanBotPhone.length === 11) {
             cleanBotPhone = '20' + cleanBotPhone.substring(1);
         } else if (cleanBotPhone.length === 10 && cleanBotPhone.startsWith('1')) {
@@ -374,7 +382,7 @@ export default function ParentLogin() {
                     )}
 
                     {error && (
-                        <div className="p-3.5 bg-rose-50 dark:bg-rose-955/25 text-rose-600 dark:text-rose-450 rounded-2xl text-xs sm:text-sm font-bold border border-rose-200 dark:border-rose-900/30 flex items-start gap-2 animate-in fade-in duration-200">
+                        <div className="p-3.5 bg-rose-50 dark:bg-rose-950/30 text-rose-600 dark:text-rose-400 rounded-2xl text-xs sm:text-sm font-bold border border-rose-200 dark:border-rose-900/30 flex items-start gap-2 animate-in fade-in duration-200">
                             <AlertCircle size={18} className="shrink-0 mt-0.5" />
                             <span>{error}</span>
                         </div>
@@ -400,12 +408,12 @@ export default function ParentLogin() {
                 </form>
 
                 {/* Switch Login Portals */}
-                <div className="mt-8 pt-5 border-t border-slate-150 dark:border-slate-800 flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
-                    <Link to="/login" className="hover:text-blue-600 dark:hover:text-blue-400 transition-colors">
+                <div className="mt-8 pt-5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
+                    <Link to={location.search.includes('addAccount=true') ? "/login?addAccount=true" : "/login"} className="hover:text-blue-600 dark:hover:text-blue-400 transition-colors">
                         دخول المخدومين
                     </Link>
                     <span className="text-slate-300 dark:text-slate-700">•</span>
-                    <Link to="/admin/login" className="hover:text-blue-600 dark:hover:text-blue-400 transition-colors">
+                    <Link to={location.search.includes('addAccount=true') ? "/admin/login?addAccount=true" : "/admin/login"} className="hover:text-blue-600 dark:hover:text-blue-400 transition-colors">
                         دخول المشرفين والخدام
                     </Link>
                 </div>
@@ -417,7 +425,7 @@ export default function ParentLogin() {
                     <div className="w-full max-w-md bg-white dark:bg-[#1e293b] rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-5 text-slate-800 dark:text-slate-100 animate-in zoom-in-95 duration-200">
                         
                         {/* Modal Header */}
-                        <div className="flex items-center justify-between pb-4 border-b border-slate-150 dark:border-slate-800">
+                        <div className="flex items-center justify-between pb-4 border-b border-slate-200 dark:border-slate-800">
                             <div className="flex items-center gap-2.5">
                                 <div className="p-2.5 bg-blue-100 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 rounded-2xl">
                                     <HelpCircle size={22} />
@@ -473,7 +481,7 @@ export default function ParentLogin() {
                             </div>
 
                             {forgotError && (
-                                <div className="p-3 bg-rose-50 dark:bg-rose-955/25 text-rose-600 dark:text-rose-450 rounded-2xl text-xs font-bold border border-rose-200 dark:border-rose-900/30 flex items-center gap-2 animate-in fade-in duration-150">
+                                <div className="p-3 bg-rose-50 dark:bg-rose-950/30 text-rose-600 dark:text-rose-400 rounded-2xl text-xs font-bold border border-rose-200 dark:border-rose-900/30 flex items-center gap-2 animate-in fade-in duration-150">
                                     <AlertCircle size={16} className="shrink-0" />
                                     <span>{forgotError}</span>
                                 </div>

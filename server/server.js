@@ -2,7 +2,8 @@ import express from 'express';
 import cors from 'cors';
 import { initializeApp, cert } from 'firebase-admin/app';
 import { getMessaging } from 'firebase-admin/messaging';
-import { getFirestore, Timestamp } from 'firebase-admin/firestore';
+import { getFirestore, Timestamp, FieldValue } from 'firebase-admin/firestore';
+import { getAuth } from 'firebase-admin/auth';
 import { readFileSync } from 'fs';
 import dotenv from 'dotenv';
 
@@ -54,6 +55,215 @@ const normalizeArabic = (text) => {
     .replace(/ـ/g, '')
     .toLowerCase()
     .trim();
+};
+
+const STAGE_CLASSES_MAP = {
+  'ابتدائي': ['حضانة/ملائكة', 'أولى ابتدائى', 'تانيه ابتدائى', 'تالته ابتدائى', 'رابعة ابتدائى', 'خامسة ابتدائى', 'سادسة ابتدائى'],
+  'اعدادي': ['أولى اعدادي', 'تانيه اعدادي', 'تالته اعدادي'],
+  'ثانوي': ['أولى ثانوي', 'تانيه ثانوي', 'تالته ثانوي'],
+};
+
+const CANONICAL_STAGES = Object.keys(STAGE_CLASSES_MAP);
+
+const resolveStageFromClassName = (className) => {
+  if (!className) return '';
+  const normClass = normalizeArabic(className);
+  for (const [stage, classes] of Object.entries(STAGE_CLASSES_MAP)) {
+    if (classes.some((c) => c === className || normalizeArabic(c) === normClass)) {
+      return stage;
+    }
+  }
+  if (normClass.includes('حضان') || normClass.includes('ابتدا')) return 'ابتدائي';
+  if (normClass.includes('اعداد')) return 'اعدادي';
+  if (normClass.includes('ثانو')) return 'ثانوي';
+  return '';
+};
+
+const resolveStudentStage = (student) => {
+  if (!student) return '';
+  for (const raw of [student.stage, student.schoolGrade]) {
+    if (!raw) continue;
+    const normRaw = normalizeArabic(raw);
+    const exactStage = CANONICAL_STAGES.find((st) => st === raw || normalizeArabic(st) === normRaw);
+    if (exactStage) return exactStage;
+  }
+  return resolveStageFromClassName(student.assignedClass) || resolveStageFromClassName(student.schoolGrade) || '';
+};
+
+const resolveServantClasses = (servantData) => {
+  if (!servantData) return [];
+  const classes = new Set();
+  if (Array.isArray(servantData.myClasses)) {
+    servantData.myClasses.forEach((c) => { if (c) classes.add(String(c).trim()); });
+  }
+  if (Array.isArray(servantData.managedClasses)) {
+    servantData.managedClasses.forEach((c) => { if (c) classes.add(String(c).trim()); });
+  }
+  if (servantData.assignedClass) classes.add(String(servantData.assignedClass).trim());
+  return [...classes];
+};
+
+const resolveServantStages = (servantData) => {
+  if (!servantData) return [];
+  const stages = new Set();
+  const addStageIfValid = (val) => {
+    if (!val) return;
+    const norm = normalizeArabic(val);
+    const match = CANONICAL_STAGES.find((st) => st === val || normalizeArabic(st) === norm);
+    if (match) stages.add(match);
+  };
+  if (Array.isArray(servantData.assignedStages)) {
+    servantData.assignedStages.forEach(addStageIfValid);
+  }
+  addStageIfValid(servantData.assignedStage);
+  addStageIfValid(servantData.stage);
+  resolveServantClasses(servantData).forEach((cls) => {
+    const derived = resolveStageFromClassName(cls);
+    if (derived) stages.add(derived);
+  });
+  return [...stages];
+};
+
+const cleanPhoneDigits = (val) => {
+  if (!val) return '';
+  const arabicNumerals = [/٠/g, /١/g, /٢/g, /٣/g, /٤/g, /٥/g, /٦/g, /٧/g, /٨/g, /٩/g];
+  let s = String(val);
+  for (let i = 0; i < 10; i++) {
+    s = s.replace(arabicNumerals[i], String(i));
+  }
+  return s.replace(/\D/g, '');
+};
+
+const extractStudentParentPhones = (studentData) => {
+  if (!studentData) return [];
+  const phones = [];
+  if (studentData.parentPhone) phones.push(cleanPhoneDigits(studentData.parentPhone));
+  if (studentData.fatherPhone) phones.push(cleanPhoneDigits(studentData.fatherPhone));
+  if (studentData.motherPhone) phones.push(cleanPhoneDigits(studentData.motherPhone));
+  if (Array.isArray(studentData.parentsContacts)) {
+    studentData.parentsContacts.forEach((c) => {
+      if (c && c.phone) phones.push(cleanPhoneDigits(c.phone));
+    });
+  }
+  return [...new Set(phones.filter(Boolean))];
+};
+
+const extractStudentOwnPhones = (studentData) => {
+  if (!studentData) return [];
+  const phones = [];
+  if (studentData.phone) phones.push(cleanPhoneDigits(studentData.phone));
+  if (Array.isArray(studentData.phones)) {
+    studentData.phones.forEach((p) => {
+      if (p) phones.push(cleanPhoneDigits(p));
+    });
+  }
+  return [...new Set(phones.filter(Boolean))];
+};
+
+const ROOT_ADMIN_UID = 'SWyYts3l9Tc79IyzCOIFud8aOXn1';
+const ROOT_ADMIN_EMAIL = 'michealehab123@gmail.com';
+
+const isGeneralAdminDoc = (data, docId = '') => {
+  if (docId === ROOT_ADMIN_UID) return true;
+  if (!data) return false;
+  if (data.isGeneralAdmin === true || data.isAdmin === true) return true;
+  if (data.email && String(data.email).toLowerCase() === ROOT_ADMIN_EMAIL) return true;
+  const roleNorm = normalizeArabic(data.role || '');
+  return ['امين عام', 'الامين العام', 'خادم عام', 'عام', 'admin'].includes(roleNorm);
+};
+
+const hasValidSecret = (req) => {
+  const configuredSecrets = [process.env.ADMIN_API_SECRET, process.env.CRON_SECRET].filter(Boolean);
+  if (configuredSecrets.length === 0) return false;
+  const authHeader = String(req.headers.authorization || '');
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const candidate = req.headers['x-admin-secret'] || bearer || req.query.secret || '';
+  return Boolean(candidate && configuredSecrets.includes(String(candidate)));
+};
+
+const verifyActiveServantSender = async (senderId) => {
+  if (!senderId || typeof senderId !== 'string') return { ok: false };
+  const cleanId = senderId.trim();
+  if (!cleanId || cleanId.includes('/')) return { ok: false };
+  try {
+    let docSnap = await db.collection('servants').doc(cleanId).get();
+    let sourceCol = 'servants';
+    if (!docSnap.exists) {
+      docSnap = await db.collection('users').doc(cleanId).get();
+      sourceCol = 'users';
+    }
+    if (!docSnap.exists) return { ok: false };
+
+    const data = docSnap.data();
+    if (data.isDeleted === true || data.isActive === false || data.status === 'deleted' || data.status === 'rejected') {
+      return { ok: false };
+    }
+
+    const genAdmin = isGeneralAdminDoc(data, docSnap.id);
+    if (sourceCol === 'servants') {
+      if (data.status !== 'approved' && !genAdmin) return { ok: false };
+    } else {
+      const roleNorm = normalizeArabic(data.role || '');
+      const allowedRole = genAdmin || roleNorm.includes('فصل') || roleNorm.includes('مرحله') || roleNorm.includes('خادم');
+      if (!allowedRole) return { ok: false };
+    }
+
+    return { ok: true, id: docSnap.id, servant: data, isGeneralAdmin: genAdmin };
+  } catch {
+    return { ok: false };
+  }
+};
+
+const verifyFirebaseAuthBearer = async (req) => {
+  const authHeader = String(req.headers.authorization || '');
+  if (!authHeader.startsWith('Bearer ')) return { ok: false };
+  const idToken = authHeader.slice(7).trim();
+  // Firebase ID tokens are 3-segment JWTs; avoid colliding with plain static secrets
+  if (!idToken || idToken.split('.').length !== 3) return { ok: false };
+  try {
+    const decoded = await getAuth().verifyIdToken(idToken);
+    if (!decoded?.uid) return { ok: false };
+
+    if (decoded.uid === ROOT_ADMIN_UID || decoded.email?.toLowerCase() === ROOT_ADMIN_EMAIL) {
+      return {
+        ok: true,
+        id: decoded.uid,
+        isGeneralAdmin: true,
+        servant: { role: 'admin', isGeneralAdmin: true, email: decoded.email || '' }
+      };
+    }
+
+    return await verifyActiveServantSender(decoded.uid);
+  } catch {
+    return { ok: false };
+  }
+};
+
+const requireDiagnosticAccess = async (req, res, next) => {
+  if (hasValidSecret(req)) return next();
+
+  const bearerAuth = await verifyFirebaseAuthBearer(req);
+  if (bearerAuth.ok && bearerAuth.isGeneralAdmin) {
+    req.verifiedServant = bearerAuth.servant;
+    return next();
+  }
+
+  const headerServantId = req.headers['x-servant-id'];
+  if (headerServantId) {
+    const verification = await verifyActiveServantSender(String(headerServantId));
+    if (verification.ok && verification.isGeneralAdmin) {
+      req.verifiedServant = verification.servant;
+      return next();
+    }
+  }
+
+  const isLocalDev = !process.env.VERCEL && process.env.NODE_ENV !== 'production';
+  const isLocalIp = req.ip === '127.0.0.1' || req.ip === '::1' || req.ip === '::ffff:127.0.0.1';
+  if (isLocalDev && isLocalIp && !process.env.ADMIN_API_SECRET && !process.env.CRON_SECRET) {
+    return next();
+  }
+
+  return res.status(401).json({ error: 'Unauthorized diagnostic access' });
 };
 
 // Helper لتنظيف العمليات القديمة التي مر عليها 24 ساعة (Soft Delete Cleanup)
@@ -149,7 +359,7 @@ const processBirthdays = async (log) => {
           .replace(/\(name\)/g, name)
           .replace(/\{name\}/g, name)
           .replace(/\[name\]/g, name)
-          .replace(/\<name\>/g, name);
+          .replace(/<name>/g, name);
       };
 
       const title = 'عيد ميلاد سعيد! 🎉🎂';
@@ -194,7 +404,6 @@ const processBirthdays = async (log) => {
               fcmErr.message.includes('NotRegistered') ||
               fcmErr.message.includes('unregistered')) {
             try {
-              const { FieldValue } = await import('firebase-admin/firestore');
               await db.collection(targetType).doc(recipientId).update({
                 fcmToken: FieldValue.delete(),
                 fcmTokens: FieldValue.delete()
@@ -215,9 +424,11 @@ const processBirthdays = async (log) => {
     const servantsSnapshot = await db.collection('servants').get();
     for (const doc of servantsSnapshot.docs) {
       const data = doc.data();
+      if (data.isDeleted === true || data.isActive === false) continue;
       const bDate = data.birthDate;
       if (bDate && bDate.endsWith(currentMonthDay)) {
-        const stage = data.stage || '';
+        const servantStages = resolveServantStages(data);
+        const stage = servantStages[0] || '';
         const template = (settings.stageBirthdayServantMessages && settings.stageBirthdayServantMessages[stage]) 
           || settings.birthdayServantMessage 
           || 'كل سنة وأنت طيب يا بطل {name}! سنة مباركة في خدمتك وعقبال سنين كتير 🎉';
@@ -229,6 +440,7 @@ const processBirthdays = async (log) => {
     const studentsSnapshot = await db.collection('students').get();
     for (const doc of studentsSnapshot.docs) {
       const data = doc.data();
+      if (data.isDeleted === true) continue;
       const bDate = data.birthDate;
       if (bDate && bDate.endsWith(currentMonthDay)) {
         const assignedClass = data.assignedClass || '';
@@ -253,7 +465,26 @@ const processBirthdays = async (log) => {
 
 // الـ API السهل والسريع
 app.post('/api/send-notification', async (req, res) => {
-  const { token, title, body } = req.body;
+  const { token, title, body, senderId } = req.body || {};
+
+  let authorized = hasValidSecret(req);
+  if (!authorized) {
+    const bearerAuth = await verifyFirebaseAuthBearer(req);
+    authorized = bearerAuth.ok;
+  }
+  if (!authorized) {
+    const candidateSenderId = senderId || req.headers['x-servant-id'];
+    const verification = await verifyActiveServantSender(candidateSenderId);
+    authorized = verification.ok;
+  }
+
+  if (!authorized) {
+    return res.status(401).json({ success: false, error: 'Unauthorized notification sender' });
+  }
+
+  if (!token || typeof token !== 'string' || !title || !body) {
+    return res.status(400).json({ success: false, error: 'Missing required notification fields (token, title, body)' });
+  }
 
   // notification payload مع tag فريد
   const msgTag = `msg-${Date.now()}`;
@@ -284,7 +515,6 @@ app.post('/api/send-notification', async (req, res) => {
         error.message.includes('NotRegistered') ||
         error.message.includes('unregistered')) {
       try {
-        const { FieldValue } = await import('firebase-admin/firestore');
         const servants = await db.collection('servants').where('fcmToken', '==', token).get();
         for (const doc of servants.docs) {
           await doc.ref.update({ fcmToken: FieldValue.delete(), fcmTokens: FieldValue.delete() });
@@ -298,23 +528,124 @@ app.post('/api/send-notification', async (req, res) => {
         console.error('[Token Auto-Cleanup Error] failed:', cleanErr);
       }
     }
-    res.status(550).json({ success: false, error: error.message });
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// إعادة إرسال رسالة واتساب فاشلة من سجل التقارير عبر الخادم
+app.post('/api/resend-whatsapp-log', async (req, res) => {
+  const { logId, senderId } = req.body || {};
+
+  let authorized = hasValidSecret(req);
+  if (!authorized) {
+    const bearerAuth = await verifyFirebaseAuthBearer(req);
+    authorized = bearerAuth.ok && bearerAuth.isGeneralAdmin;
+  }
+  if (!authorized) {
+    const candidateSenderId = senderId || req.headers['x-servant-id'];
+    const verification = await verifyActiveServantSender(candidateSenderId);
+    authorized = verification.ok && verification.isGeneralAdmin;
+  }
+
+  if (!authorized) {
+    return res.status(401).json({ success: false, error: 'Unauthorized resend request' });
+  }
+
+  if (!logId || typeof logId !== 'string' || logId.includes('/')) {
+    return res.status(400).json({ success: false, error: 'Invalid logId' });
+  }
+
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  if (!accessToken || !phoneNumberId) {
+    return res.status(503).json({
+      success: false,
+      error: 'بيانات اعتماد WhatsApp API (Access Token / Phone Number ID) غير مهيأة على السيرفر.'
+    });
+  }
+
+  try {
+    const logRef = db.collection('reportSendingLogs').doc(logId);
+    const logSnap = await logRef.get();
+    if (!logSnap.exists) {
+      return res.status(404).json({ success: false, error: 'سجل الإرسال غير موجود.' });
+    }
+
+    const logData = logSnap.data();
+    const rawPhone = String(logData.recipientPhone || logData.phoneNumber || '').replace(/\D/g, '');
+    let cleanPhone = rawPhone;
+    if (cleanPhone.startsWith('01')) {
+      cleanPhone = '20' + cleanPhone.substring(1);
+    }
+
+    const msgText = String(logData.message || logData.reportText || '').trim();
+    if (!cleanPhone || cleanPhone.length < 10) {
+      return res.status(400).json({ success: false, error: 'رقم الهاتف المسجل في هذا السجل غير صالح لإعادة الإرسال.' });
+    }
+    if (!msgText) {
+      return res.status(400).json({ success: false, error: 'نص الرسالة غير محفوظ في هذا السجل (سجل قالب قديم).' });
+    }
+
+    const success = await sendWhatsAppTextMessage(accessToken, phoneNumberId, cleanPhone, msgText);
+    if (success) {
+      await logRef.update({
+        status: 'sent',
+        errorMessage: null,
+        resentAt: new Date().toISOString()
+      });
+      return res.status(200).json({ success: true });
+    } else {
+      const errMsg = 'فشل إعادة الإرسال عبر WhatsApp Cloud API - تأكد من صلاحية التوكن والقالب.';
+      await logRef.update({
+        status: 'failed',
+        errorMessage: errMsg
+      });
+      return res.status(502).json({ success: false, error: errMsg });
+    }
+  } catch (err) {
+    console.error('[Resend WhatsApp Log Error]:', err);
+    return res.status(500).json({ success: false, error: err.message });
   }
 });
 
 // API لتسجيل التوكن وتنظيفه من أي حسابات أخرى (سواء خدام أو مخدومين) لمنع تعارض الأجهزة المشتركة
+const ALLOWED_TOKEN_COLLECTIONS = new Set(['servants', 'students', 'users']);
 app.post('/api/register-token', async (req, res) => {
-  const { userId, collectionName, token } = req.body;
-  if (!userId || !collectionName || !token) {
-    return res.status(400).json({ error: 'Missing required parameters' });
+  const { userId, collectionName, token } = req.body || {};
+  if (
+    !userId ||
+    typeof userId !== 'string' ||
+    userId.includes('/') ||
+    !collectionName ||
+    !ALLOWED_TOKEN_COLLECTIONS.has(collectionName) ||
+    !token ||
+    typeof token !== 'string' ||
+    token.trim().length < 20
+  ) {
+    return res.status(400).json({ error: 'Invalid or missing required parameters' });
   }
 
   try {
+    let resolvedCollection = collectionName;
+    let targetRef = db.collection(resolvedCollection).doc(userId);
+    let targetDoc = await targetRef.get();
+    if (!targetDoc.exists && collectionName === 'servants') {
+      const fallbackRef = db.collection('users').doc(userId);
+      const fallbackDoc = await fallbackRef.get();
+      if (fallbackDoc.exists) {
+        resolvedCollection = 'users';
+        targetRef = fallbackRef;
+        targetDoc = fallbackDoc;
+      }
+    }
+    if (!targetDoc.exists) {
+      return res.status(404).json({ error: 'Target user not found' });
+    }
+
     // 1. تنظيف التوكن من أي حساب خادم آخر
     const servantsSnapshot = await db.collection('servants').where('fcmToken', '==', token).get();
     for (const doc of servantsSnapshot.docs) {
-      if (doc.id !== userId || collectionName !== 'servants') {
-        const { getFirestore, FieldValue } = await import('firebase-admin/firestore');
+      if (doc.id !== userId || resolvedCollection !== 'servants') {
         await doc.ref.update({ 
           fcmToken: FieldValue.delete(),
           fcmTokens: FieldValue.delete()
@@ -326,8 +657,7 @@ app.post('/api/register-token', async (req, res) => {
     // 2. تنظيف التوكن من أي حساب مخدوم آخر
     const studentsSnapshot = await db.collection('students').where('fcmToken', '==', token).get();
     for (const doc of studentsSnapshot.docs) {
-      if (doc.id !== userId || collectionName !== 'students') {
-        const { getFirestore, FieldValue } = await import('firebase-admin/firestore');
+      if (doc.id !== userId || resolvedCollection !== 'students') {
         await doc.ref.update({ 
           fcmToken: FieldValue.delete(),
           fcmTokens: FieldValue.delete()
@@ -336,9 +666,21 @@ app.post('/api/register-token', async (req, res) => {
       }
     }
 
-    // 3. تحديث التوكن في وثيقة المستخدم المستهدف
-    await db.collection(collectionName).doc(userId).update({ fcmToken: token });
-    console.log(`[Token Cleanup] Token saved successfully in ${collectionName}/${userId}`);
+    // 3. تنظيف التوكن من أي حساب في جدول users إذا كان مستخدماً سابقاً
+    const usersSnapshot = await db.collection('users').where('fcmToken', '==', token).get();
+    for (const doc of usersSnapshot.docs) {
+      if (doc.id !== userId || resolvedCollection !== 'users') {
+        await doc.ref.update({ 
+          fcmToken: FieldValue.delete(),
+          fcmTokens: FieldValue.delete()
+        });
+        console.log(`[Token Cleanup] Removed token from user ${doc.id}`);
+      }
+    }
+
+    // 4. تحديث التوكن في وثيقة المستخدم المستهدف
+    await targetRef.update({ fcmToken: token });
+    console.log(`[Token Cleanup] Token saved successfully in ${resolvedCollection}/${userId}`);
 
     res.status(200).json({ success: true });
   } catch (error) {
@@ -438,7 +780,6 @@ async function runScheduledNotificationsAndReports(log) {
                 fcmErr.message.includes('NotRegistered') ||
                 fcmErr.message.includes('unregistered')) {
               try {
-                const { FieldValue } = await import('firebase-admin/firestore');
                 const servants = await db.collection('servants').where('fcmToken', '==', token).get();
                 for (const doc of servants.docs) {
                   await doc.ref.update({ fcmToken: FieldValue.delete(), fcmTokens: FieldValue.delete() });
@@ -573,6 +914,7 @@ async function runScheduledNotificationsAndReports(log) {
               recipientName: 'الأمين العام (جدولة تلقائية)',
               recipientPhone: adminPhone,
               type: 'admin',
+              message: reportText,
               status: success ? 'sent' : 'failed',
               errorMessage: success ? null : 'فشل إرسال الرسالة إلى واتساب - تحقق من الـ token وصلاحية الرقم',
               timestamp: new Date().toISOString()
@@ -593,17 +935,25 @@ async function runScheduledNotificationsAndReports(log) {
         } else {
           try {
             const filters = schData.filters || {};
-            const { selectedStage, selectedClass, reportType } = filters;
+            const { selectedStage, selectedStages, selectedClass, selectedClasses, reportType } = filters;
             
-            let studentsQuery = db.collection('students');
-            let studentsSnap = await studentsQuery.get();
-            let studentsList = studentsSnap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            const targetStages = Array.isArray(selectedStages) && selectedStages.length > 0
+              ? selectedStages.filter((st) => st && st !== 'all')
+              : (selectedStage && selectedStage !== 'all' ? [selectedStage] : []);
+            const targetClasses = Array.isArray(selectedClasses) && selectedClasses.length > 0
+              ? selectedClasses.filter((cls) => cls && cls !== 'all')
+              : (selectedClass && selectedClass !== 'all' ? [selectedClass] : []);
+
+            let studentsSnap = await db.collection('students').get();
+            let studentsList = studentsSnap.docs
+              .map(doc => ({ id: doc.id, ...doc.data() }))
+              .filter(s => s.isDeleted !== true);
             
-            if (selectedStage && selectedStage !== 'all') {
-              studentsList = studentsList.filter(s => s.schoolGrade === selectedStage);
+            if (targetStages.length > 0) {
+              studentsList = studentsList.filter(s => targetStages.includes(resolveStudentStage(s)));
             }
-            if (selectedClass && selectedClass !== 'all') {
-              studentsList = studentsList.filter(s => s.assignedClass === selectedClass);
+            if (targetClasses.length > 0) {
+              studentsList = studentsList.filter(s => targetClasses.includes(s.assignedClass));
             }
             
             if (studentsList.length === 0) {
@@ -692,9 +1042,10 @@ async function runScheduledNotificationsAndReports(log) {
     if (settingsDoc.exists) {
       const settingsData = settingsDoc.data();
       const periodicAlerts = settingsData.periodicAlerts || [];
-      const arabicDays = ["الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"];
+      const arabicDays = ["الأحد", "الإثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"];
       
       const currentDayArabic = arabicDays[nowInEgypt.getDay()];
+      const normCurrentDay = normalizeArabic(currentDayArabic);
       const currentCairoTimeStr = `${String(nowInEgypt.getHours()).padStart(2, '0')}:${String(nowInEgypt.getMinutes()).padStart(2, '0')}`;
       const todayCairoStr = `${nowInEgypt.getFullYear()}-${String(nowInEgypt.getMonth() + 1).padStart(2, '0')}-${String(nowInEgypt.getDate()).padStart(2, '0')}`;
       
@@ -709,8 +1060,8 @@ async function runScheduledNotificationsAndReports(log) {
           continue;
         }
         
-        const dayMatches = alert.days && alert.days.includes(currentDayArabic);
-        const timeMatches = alert.time === currentCairoTimeStr;
+        const dayMatches = Array.isArray(alert.days) && alert.days.some(d => normalizeArabic(d) === normCurrentDay);
+        const timeMatches = Boolean(alert.time && currentCairoTimeStr >= alert.time);
         const sentKey = `${todayCairoStr}_${alert.time}`;
         const alreadySent = alert.lastSentKey === sentKey;
         
@@ -731,7 +1082,7 @@ async function runScheduledNotificationsAndReports(log) {
               .replace(/\(name\)/g, name)
               .replace(/\{name\}/g, name)
               .replace(/\[name\]/g, name)
-              .replace(/\<name\>/g, name);
+              .replace(/<name>/g, name);
           };
 
           const getAttendanceTargetDate = (baseDate) => {
@@ -828,7 +1179,6 @@ async function runScheduledNotificationsAndReports(log) {
                   fcmErr.message.includes('NotRegistered') ||
                   fcmErr.message.includes('unregistered')) {
                 try {
-                  const { FieldValue } = await import('firebase-admin/firestore');
                   // استخدام item.col و item.id اللي تم حفظهم أثناء بناء القائمة
                   if (item.id && item.col) {
                     await db.collection(item.col).doc(item.id).update({
@@ -890,6 +1240,10 @@ app.all('/api/process-scheduled', async (req, res) => {
   res.setHeader('Expires', '0');
   res.setHeader('Surrogate-Control', 'no-store');
 
+  if (process.env.CRON_SECRET && !hasValidSecret(req)) {
+    return res.status(401).json({ success: false, error: 'Unauthorized cron trigger' });
+  }
+
   const debugLogs = [];
   const log = (msg) => {
     console.log(msg);
@@ -905,7 +1259,7 @@ app.all('/api/process-scheduled', async (req, res) => {
 });
 
 // Endpoint مؤقت للبحث وتصحيح الأخطاء
-app.get('/api/debug-scheduled', async (req, res) => {
+app.get('/api/debug-scheduled', requireDiagnosticAccess, async (req, res) => {
   try {
     const scheduledRef = db.collection('scheduled_notifications');
     const snapshot = await scheduledRef.get();
@@ -937,7 +1291,7 @@ app.get('/api/debug-scheduled', async (req, res) => {
 });
 
 // Endpoint لمعرفة التوكنات المسجلة حالياً وتصحيح المشاكل
-app.get('/api/debug-tokens', async (req, res) => {
+app.get('/api/debug-tokens', requireDiagnosticAccess, async (req, res) => {
   try {
     const servantsSnapshot = await db.collection('servants').get();
     const studentsSnapshot = await db.collection('students').get();
@@ -1005,15 +1359,21 @@ const getRecipientPhoneBackend = (student) => {
         
         // Parents contacts
         (student.parentsContacts || []).forEach(contact => {
-            if (contact.phone) {
+            if (contact && contact.phone) {
                 options.push({
                     value: contact.phone,
                     type: contact.relation
                 });
             }
         });
+        if (student.fatherPhone) options.push({ value: student.fatherPhone, type: 'father' });
+        if (student.motherPhone) options.push({ value: student.motherPhone, type: 'mother' });
+        if (student.parentPhone) options.push({ value: student.parentPhone, type: 'parent' });
 
         // Student's own phones
+        if (student.phone) {
+            options.push({ value: student.phone, type: 'student' });
+        }
         (student.phones || []).forEach(phone => {
             if (phone) {
                 options.push({
@@ -1025,7 +1385,7 @@ const getRecipientPhoneBackend = (student) => {
 
         if (options.length === 0) return null;
 
-        const isSecondary = student.schoolGrade === 'ثانوي';
+        const isSecondary = resolveStudentStage(student) === 'ثانوي';
         
         if (isSecondary) {
             const studentPhone = options.find(o => o.type === 'student');
@@ -1047,7 +1407,7 @@ const getRecipientPhoneBackend = (student) => {
         }
     }
 
-    let cleanPhone = targetPhone.replace(/\D/g, '');
+    let cleanPhone = String(targetPhone).replace(/\D/g, '');
     if (cleanPhone.startsWith('01')) {
         cleanPhone = '20' + cleanPhone.substring(1);
     } else if (cleanPhone.startsWith('+')) {
@@ -1135,11 +1495,6 @@ const compileStudentVariablesBackend = (student, filters, pointsHistory, nowInEg
     const hasConfessed = student.confessions?.[monthKey]?.status === true;
     const confessionStatus = hasConfessed ? "تم الاعتراف ✅" : "لم يتم الاعتراف بعد";
     
-    const studentLogs = pointsHistory.filter(log => log.studentId === student.id && (log.amount || 0) > 0);
-    const reasons = studentLogs.map(log => log.reason).filter(Boolean);
-    const uniqueReasons = [...new Set(reasons)];
-    const traits = uniqueReasons.length > 0 ? uniqueReasons.join('، ') : "الالتزام وحسن السلوك";
-    
     const notes = (student.notes || '').trim() || 'لا يوجد';
     
     return [
@@ -1165,27 +1520,32 @@ const compileAdminSummaryBackend = async (db, filters, nowInEgypt) => {
     const selectedYear = nowInEgypt.getFullYear();
     
     const studentsSnap = await db.collection('students').get();
-    const students = studentsSnap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    const students = studentsSnap.docs
+      .map(doc => ({ id: doc.id, ...doc.data() }))
+      .filter(s => s.isDeleted !== true);
     
     const servantsSnap = await db.collection('servants').get();
-    const servants = servantsSnap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    const servants = servantsSnap.docs
+      .map(doc => ({ id: doc.id, ...doc.data() }))
+      .filter(s => s.isDeleted !== true);
     
     const includeStudents = reportContentScope === 'both' || reportContentScope === 'students';
     const includeServants = reportContentScope === 'both' || reportContentScope === 'servants';
     
-    let stageStudents = students.filter(s => selectedStages.includes(s.schoolGrade));
+    let stageStudents = students.filter(s => selectedStages.includes(resolveStudentStage(s)));
     if (selectedClassesList.length > 0) {
         stageStudents = stageStudents.filter(s => selectedClassesList.includes(s.assignedClass));
     }
     
     let stageServants = servants.filter(s => s.status === 'approved' && s.isActive !== false);
     if (servantsScope === 'classes') {
-        stageServants = stageServants.filter(s => selectedClassesList.includes(s.assignedClass));
+        stageServants = stageServants.filter(s =>
+            resolveServantClasses(s).some(cls => selectedClassesList.includes(cls))
+        );
     } else {
-        stageServants = stageServants.filter(s => {
-            if (s.assignedStage && selectedStages.includes(s.assignedStage)) return true;
-            return false;
-        });
+        stageServants = stageServants.filter(s =>
+            resolveServantStages(s).some(st => selectedStages.includes(st))
+        );
     }
     
     if (adminReportPeriod === 'monthly') {
@@ -1266,7 +1626,7 @@ const compileAdminSummaryBackend = async (db, filters, nowInEgypt) => {
                 let totalServantDaysAttended = 0;
                 stageServants.forEach(s => {
                     fridays.forEach(fStr => {
-                        if ((s.attendance || []).includes(fStr)) {
+                        if (s.weeklyFollowUp?.[fStr]?.attendanceService === true || (s.attendance || []).includes(fStr)) {
                             totalServantDaysAttended++;
                         }
                     });
@@ -1322,7 +1682,7 @@ const compileAdminSummaryBackend = async (db, filters, nowInEgypt) => {
         if (includeServants && stageServants.length > 0) {
             let attendedCount = 0;
             stageServants.forEach(s => {
-                if ((s.attendance || []).includes(weekKey)) {
+                if (s.weeklyFollowUp?.[weekKey]?.attendanceService === true || (s.attendance || []).includes(weekKey)) {
                     attendedCount++;
                 }
             });
@@ -1349,11 +1709,12 @@ const callGeminiWithRotation = async (promptText, systemInstruction = "") => {
 
   // Model cascade: prioritize fast, high-quota, sub-second models with fallback
   const models = [
-    'gemini-3.1-flash-lite',
+    process.env.GEMINI_MODEL,
+    'gemini-2.5-flash-lite',
+    'gemini-2.5-flash',
     'gemini-flash-lite-latest',
-    'gemini-3.6-flash',
-    'gemini-3.5-flash-lite'
-  ];
+    'gemini-2.0-flash'
+  ].filter(Boolean);
 
   let lastError = null;
 
@@ -1410,6 +1771,138 @@ const callGeminiWithRotation = async (promptText, systemInstruction = "") => {
 
   throw lastError || new Error("All Gemini models and API keys failed");
 };
+
+let currentAssistantKeyIndex = 0;
+const callGeminiTextWithRotation = async (contents, systemInstruction = "", generationConfig = {}) => {
+  const keys = [
+    process.env.GEMINI_API_KEY_1,
+    process.env.GEMINI_API_KEY_2,
+    process.env.GEMINI_API_KEY_3
+  ].filter(Boolean);
+
+  if (keys.length === 0) {
+    throw new Error("No Gemini API keys configured on server");
+  }
+
+  const models = [
+    process.env.GEMINI_MODEL,
+    'gemini-2.5-flash-lite',
+    'gemini-2.5-flash',
+    'gemini-flash-lite-latest',
+    'gemini-2.0-flash'
+  ].filter(Boolean);
+
+  let lastError = null;
+  const safeTemperature = typeof generationConfig?.temperature === 'number' ? generationConfig.temperature : 0.2;
+  const safeMaxOutputTokens = typeof generationConfig?.maxOutputTokens === 'number'
+    ? Math.min(Math.max(generationConfig.maxOutputTokens, 100), 4096)
+    : 2500;
+
+  for (const modelName of models) {
+    for (let attempt = 0; attempt < keys.length; attempt++) {
+      const keyIndex = (currentAssistantKeyIndex + attempt) % keys.length;
+      const apiKey = keys[keyIndex];
+
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
+        const payload = {
+          contents,
+          generationConfig: {
+            temperature: safeTemperature,
+            maxOutputTokens: safeMaxOutputTokens
+          }
+        };
+
+        if (systemInstruction) {
+          payload.systemInstruction = {
+            parts: [{ text: String(systemInstruction) }]
+          };
+        }
+
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey
+          },
+          body: JSON.stringify(payload)
+        });
+
+        if (!response.ok) {
+          const errorData = await response.json().catch(() => ({}));
+          const errMsg = errorData.error?.message || response.statusText;
+          console.warn(`[AI Assistant Warning] Model ${modelName} with key #${keyIndex + 1} returned ${response.status}: ${errMsg.slice(0, 70)}. Trying next...`);
+          lastError = new Error(`API Error ${response.status}: ${errMsg}`);
+          continue;
+        }
+
+        const data = await response.json();
+        const textResponse = data.candidates?.[0]?.content?.parts?.[0]?.text;
+
+        if (textResponse) {
+          currentAssistantKeyIndex = (keyIndex + 1) % keys.length;
+          return { text: textResponse, model: modelName };
+        }
+      } catch (err) {
+        console.error(`[AI Assistant Error] Model ${modelName} key #${keyIndex + 1} error:`, err.message);
+        lastError = err;
+      }
+    }
+  }
+
+  throw lastError || new Error("All Gemini models and API keys failed");
+};
+
+// ── AI Assistant Copilot Secure Proxy Endpoint (Read-only analytics, reports & Coptic Q&A) ──
+app.post('/api/ai-assistant', async (req, res) => {
+  const { servantId, contents, systemInstruction, temperature, maxOutputTokens } = req.body || {};
+
+  let authorized = hasValidSecret(req);
+  if (!authorized) {
+    const bearerAuth = await verifyFirebaseAuthBearer(req);
+    authorized = bearerAuth.ok;
+  }
+  if (!authorized) {
+    const candidateId = servantId || req.headers['x-servant-id'];
+    const verification = await verifyActiveServantSender(candidateId);
+    authorized = verification.ok;
+  }
+
+  if (!authorized) {
+    return res.status(401).json({ success: false, error: 'غير مصرح لك باستخدام مساعد الخدمة الذكي.' });
+  }
+
+  if (!Array.isArray(contents) || contents.length === 0) {
+    return res.status(400).json({ success: false, error: 'محتوى المحادثة مطلوب وغير صالح.' });
+  }
+
+  // Cap conversation turns & normalize structure to prevent malformed payloads
+  const sanitizedContents = contents.slice(-10).map((turn) => ({
+    role: turn?.role === 'model' ? 'model' : 'user',
+    parts: Array.isArray(turn?.parts)
+      ? turn.parts.map((p) => ({ text: String(p?.text || '') })).filter((p) => p.text)
+      : [{ text: String(turn?.text || '') }]
+  })).filter((t) => t.parts.length > 0 && t.parts.some((p) => p.text.trim()));
+
+  if (sanitizedContents.length === 0) {
+    return res.status(400).json({ success: false, error: 'الرسالة فارغة أو غير صالحة.' });
+  }
+
+  try {
+    const result = await callGeminiTextWithRotation(
+      sanitizedContents,
+      typeof systemInstruction === 'string' ? systemInstruction : '',
+      { temperature, maxOutputTokens }
+    );
+    return res.status(200).json({ success: true, text: result.text, model: result.model });
+  } catch (err) {
+    console.error('[AI Assistant Proxy ❌]:', err.message);
+    return res.status(502).json({
+      success: false,
+      error: `تعذر الاتصال بمحرك الذكاء الاصطناعي حالياً (${err.message || 'خطأ غير معروف'}). يرجى المحاولة بعد قليل.`
+    });
+  }
+});
 
 const sendWhatsAppTextMessage = async (token, phoneId, to, text) => {
     try {
@@ -1517,7 +2010,7 @@ async function handleParentPasswordRecovery({
 
   const normalizedMsg = convertArabicNumerals(messageText);
   // Match phone number in text (e.g. 01220561411 or 201220561411 or +201220561411)
-  const phoneMatch = normalizedMsg.match(/(?:رقم\s*(?:الهاتف)?\s*(?:المسجل)?\s*[:\-]?\s*)?(01\d{9}|201\d{9}|\+201\d{9}|\b\d{10,12}\b)/i);
+  const phoneMatch = normalizedMsg.match(/(?:رقم\s*(?:الهاتف)?\s*(?:المسجل)?\s*[:-]?\s*)?(01\d{9}|201\d{9}|\+201\d{9}|\b\d{10,12}\b)/i);
   let explicitPhoneInMsg = phoneMatch ? phoneMatch[1].replace(/\D/g, '') : null;
 
   const cleanSenderLast10 = cleanSenderPhone.slice(-10);
@@ -1528,36 +2021,14 @@ async function handleParentPasswordRecovery({
   const allStudentsSnap = await db.collection('students').get();
   const matchedStudents = [];
 
-  const cleanPhone = (val) => {
-    if (!val) return '';
-    const s = convertArabicNumerals(String(val)).replace(/\D/g, '');
-    return s;
-  };
-
   allStudentsSnap.docs.forEach(docSnap => {
     const data = { id: docSnap.id, ...docSnap.data() };
+    if (data.isDeleted === true) return;
 
-    const explicitParentPhones = [];
-    if (data.parentPhone) explicitParentPhones.push(cleanPhone(data.parentPhone));
-    if (data.fatherPhone) explicitParentPhones.push(cleanPhone(data.fatherPhone));
-    if (data.motherPhone) explicitParentPhones.push(cleanPhone(data.motherPhone));
-    if (Array.isArray(data.parentsContacts)) {
-      data.parentsContacts.forEach(c => {
-        if (c && c.phone) explicitParentPhones.push(cleanPhone(c.phone));
-      });
-    }
-
-    let allowedPhones = [];
-    if (explicitParentPhones.length > 0) {
-      allowedPhones = explicitParentPhones;
-    } else {
-      if (data.phone) allowedPhones.push(cleanPhone(data.phone));
-      if (Array.isArray(data.phones)) {
-        data.phones.forEach(p => {
-          if (p) allowedPhones.push(cleanPhone(p));
-        });
-      }
-    }
+    const explicitParentPhones = extractStudentParentPhones(data);
+    const allowedPhones = explicitParentPhones.length > 0
+      ? explicitParentPhones
+      : extractStudentOwnPhones(data);
 
     const isMatch = allowedPhones.some(p => {
       if (!p || p.length < 9) return false;
@@ -1574,17 +2045,10 @@ async function handleParentPasswordRecovery({
   // If strictVerification is ON, verify that sender's WhatsApp matches the target phone OR is an authorized phone for the matched students
   if (strictVerification && matchedStudents.length > 0) {
     const isSenderAuthorized = matchedStudents.some(st => {
-      const explicitParentPhones = [];
-      if (st.parentPhone) explicitParentPhones.push(cleanPhone(st.parentPhone));
-      if (st.fatherPhone) explicitParentPhones.push(cleanPhone(st.fatherPhone));
-      if (st.motherPhone) explicitParentPhones.push(cleanPhone(st.motherPhone));
-      if (Array.isArray(st.parentsContacts)) {
-        st.parentsContacts.forEach(c => {
-          if (c && c.phone) explicitParentPhones.push(cleanPhone(c.phone));
-        });
-      }
-
-      let allowed = explicitParentPhones.length > 0 ? explicitParentPhones : [cleanPhone(st.phone)];
+      const explicitParentPhones = extractStudentParentPhones(st);
+      const allowed = explicitParentPhones.length > 0
+        ? explicitParentPhones
+        : extractStudentOwnPhones(st);
       return allowed.some(p => p && p.slice(-10) === cleanSenderLast10);
     });
 
@@ -1668,7 +2132,7 @@ async function handleParentPasswordRecovery({
       else if (gd.siteUrl) appUrl = gd.siteUrl;
       else if (gd.systemUrl) appUrl = gd.systemUrl;
     }
-  } catch (e) {}
+  } catch { /* ignore */ }
 
   if (botParentConfig.appUrl) {
     appUrl = botParentConfig.appUrl;
@@ -1752,7 +2216,14 @@ const sendWhatsAppTemplateMessage = async (token, phoneId, to, templateName, var
 
 // Webhook Verification (GET /api/webhook)
 app.get('/api/webhook', (req, res) => {
-  const verifyToken = process.env.WHATSAPP_VERIFY_TOKEN || 'KhidmetyVerifyToken123';
+  const verifyToken =
+    process.env.WHATSAPP_VERIFY_TOKEN ||
+    (!process.env.VERCEL && process.env.NODE_ENV !== 'production' ? 'KhidmetyVerifyToken123' : '');
+
+  if (!verifyToken) {
+    console.error('[Webhook Verification] WHATSAPP_VERIFY_TOKEN is not configured.');
+    return res.sendStatus(503);
+  }
   
   const mode = req.query['hub.mode'];
   const token = req.query['hub.verify_token'];
@@ -1771,7 +2242,7 @@ app.get('/api/webhook', (req, res) => {
   }
 });
 
-app.get('/api/test-debug', async (req, res) => {
+app.get('/api/test-debug', requireDiagnosticAccess, async (req, res) => {
   const status = {
     firebase: 'untested',
     whatsapp: 'untested',
@@ -1842,17 +2313,17 @@ app.get('/api/test-debug', async (req, res) => {
 });
 
 // ============ DEBUG / DIAGNOSTIC ENDPOINT ============
-app.get('/api/debug', async (req, res) => {
+app.get('/api/debug', requireDiagnosticAccess, async (req, res) => {
   const results = { timestamp: new Date().toISOString(), tests: {} };
   const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
   const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
   const geminiKey = process.env.GEMINI_API_KEY_1;
 
-  // 1. Env vars check
+  // 1. Env vars check (never expose token/key prefixes)
   results.tests.envVars = {
-    WHATSAPP_ACCESS_TOKEN: accessToken ? `✅ موجود (${accessToken.slice(0,20)}...)` : '❌ مفقود',
+    WHATSAPP_ACCESS_TOKEN: accessToken ? '✅ موجود' : '❌ مفقود',
     WHATSAPP_PHONE_NUMBER_ID: phoneNumberId ? `✅ ${phoneNumberId}` : '❌ مفقود',
-    GEMINI_API_KEY_1: geminiKey ? `✅ موجود (${geminiKey.slice(0,10)}...)` : '❌ مفقود',
+    GEMINI_API_KEY_1: geminiKey ? '✅ موجود' : '❌ مفقود',
     FIREBASE_SERVICE_ACCOUNT: process.env.FIREBASE_SERVICE_ACCOUNT ? '✅ موجود' : '❌ مفقود'
   };
 
@@ -1866,7 +2337,8 @@ app.get('/api/debug', async (req, res) => {
 
   // 3. Gemini API check
   try {
-    const gRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent`, {
+    const debugModel = process.env.GEMINI_MODEL || 'gemini-2.5-flash-lite';
+    const gRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${debugModel}:generateContent`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': geminiKey },
       body: JSON.stringify({ contents: [{ parts: [{ text: 'Say OK' }] }] })
@@ -1908,7 +2380,7 @@ app.get('/api/debug', async (req, res) => {
 });
 
 // ============ LIVE TRACE ENDPOINT ============
-app.get('/api/trace', async (req, res) => {
+app.get('/api/trace', requireDiagnosticAccess, async (req, res) => {
   try {
     const logsSnap = await db.collection('webhookQueryLogs')
       .orderBy('timestamp', 'desc')
@@ -1928,9 +2400,9 @@ app.get('/api/trace', async (req, res) => {
 
 app.get('/api/version', (req, res) => {
   res.json({
-    version: '2.5.0-parent-bot-recovery',
+    version: '2.6.0-audit-and-smart-assistant',
     updatedAt: new Date().toISOString(),
-    features: ['parent_password_recovery', 'strict_verification', 'fast_path']
+    features: ['parent_password_recovery', 'strict_verification', 'fast_path', 'ai_assistant_copilot', 'security_audit_v2']
   });
 });
 // ============ END DEBUG / TRACE ============
@@ -2086,15 +2558,48 @@ async function processUserMessage(senderPhone, messageText, value, accessToken, 
       }
 
       const parentStudentsMap = new Map();
-      fatherSnap.docs.forEach(doc => parentStudentsMap.set(doc.id, { id: doc.id, ...doc.data() }));
-      motherSnap.docs.forEach(doc => parentStudentsMap.set(doc.id, { id: doc.id, ...doc.data() }));
-      parentPhoneSnap.docs.forEach(doc => parentStudentsMap.set(doc.id, { id: doc.id, ...doc.data() }));
-      matchingAsParent = Array.from(parentStudentsMap.values());
+      fatherSnap.docs.forEach(doc => {
+        const d = doc.data();
+        if (d.isDeleted !== true) parentStudentsMap.set(doc.id, { id: doc.id, ...d });
+      });
+      motherSnap.docs.forEach(doc => {
+        const d = doc.data();
+        if (d.isDeleted !== true) parentStudentsMap.set(doc.id, { id: doc.id, ...d });
+      });
+      parentPhoneSnap.docs.forEach(doc => {
+        const d = doc.data();
+        if (d.isDeleted !== true) parentStudentsMap.set(doc.id, { id: doc.id, ...d });
+      });
 
       const studentMap = new Map();
-      studentPhoneSnap.docs.forEach(doc => studentMap.set(doc.id, { id: doc.id, ...doc.data() }));
+      studentPhoneSnap.docs.forEach(doc => {
+        const d = doc.data();
+        if (d.isDeleted !== true) studentMap.set(doc.id, { id: doc.id, ...d });
+      });
+
+      // Fallback scan for parent numbers stored only inside nested parentsContacts/phones arrays
+      if (parentStudentsMap.size === 0 && last10Digits.length >= 9) {
+        const allStSnap = await db.collection('students').get().catch(() => ({ docs: [] }));
+        allStSnap.docs.forEach(doc => {
+          const d = doc.data();
+          if (d.isDeleted === true) return;
+          const pPhones = extractStudentParentPhones(d);
+          if (pPhones.some(p => p.slice(-10) === last10Digits)) {
+            parentStudentsMap.set(doc.id, { id: doc.id, ...d });
+          } else if (studentMap.size === 0) {
+            const ownPhones = extractStudentOwnPhones(d);
+            if (ownPhones.some(p => p.slice(-10) === last10Digits)) {
+              studentMap.set(doc.id, { id: doc.id, ...d });
+            }
+          }
+        });
+      }
+
+      matchingAsParent = Array.from(parentStudentsMap.values());
       matchingAsStudent = Array.from(studentMap.values());
-      matchingAsServant = servantSnap.docs.map(doc => doc.data());
+      matchingAsServant = servantSnap.docs
+        .map(doc => doc.data())
+        .filter(s => s.isDeleted !== true && s.isActive !== false);
 
       if (matchingAsServant.length > 0) {
         senderInfoParts.push(`خادم: ${matchingAsServant[0].name}`);
@@ -2138,8 +2643,11 @@ async function processUserMessage(senderPhone, messageText, value, accessToken, 
       }
       
       if (!studentsQuery.empty) {
-        studentDoc = studentsQuery.docs[0];
-        studentData = studentDoc.data();
+        const activeDocs = studentsQuery.docs.filter(d => d.data().isDeleted !== true);
+        if (activeDocs.length > 0) {
+          studentDoc = activeDocs[0];
+          studentData = studentDoc.data();
+        }
       }
 
       if (!studentData) {
@@ -2162,27 +2670,10 @@ async function processUserMessage(senderPhone, messageText, value, accessToken, 
       const studentName = studentData.name || 'مخدوم';
 
       // 1. Gather registered parent phones
-      const parentPhones = [];
-      if (studentData.fatherPhone) parentPhones.push(String(studentData.fatherPhone).replace(/\D/g, ''));
-      if (studentData.motherPhone) parentPhones.push(String(studentData.motherPhone).replace(/\D/g, ''));
-      if (Array.isArray(studentData.parentsContacts)) {
-        studentData.parentsContacts.forEach(contact => {
-          if (contact && contact.phone) {
-            parentPhones.push(String(contact.phone).replace(/\D/g, ''));
-          }
-        });
-      }
-      const cleanParentPhones = [...new Set(parentPhones.filter(Boolean))];
+      const cleanParentPhones = extractStudentParentPhones(studentData);
 
       // 2. Gather student personal phones
-      const studentPhones = [];
-      if (studentData.phone) studentPhones.push(String(studentData.phone).replace(/\D/g, ''));
-      if (Array.isArray(studentData.phones)) {
-        studentData.phones.forEach(p => {
-          if (p) studentPhones.push(String(p).replace(/\D/g, ''));
-        });
-      }
-      const cleanStudentPhones = [...new Set(studentPhones.filter(Boolean))];
+      const cleanStudentPhones = extractStudentOwnPhones(studentData);
 
       // 3. Apply business logic:
       // If parent phones exist, ONLY parent phones are authorized to query.
@@ -2322,7 +2813,6 @@ async function processUserMessage(senderPhone, messageText, value, accessToken, 
     } else {
       // Check if servant asking for attendance
       const isServant = matchingAsServant.length > 0;
-      const isParent = matchingAsParent.length > 0;
       const servantData = isServant ? matchingAsServant[0] : null;
       
       let isAttendanceReportQuery = false;
@@ -2366,21 +2856,25 @@ async function processUserMessage(senderPhone, messageText, value, accessToken, 
             }
           }
           
-          const servantClass = servantData.assignedClass || '';
-          if (!servantClass) {
+          const servantClasses = resolveServantClasses(servantData);
+          const servantClass = servantClasses.join(' / ');
+          if (servantClasses.length === 0) {
             const replyText = "سلام ونعمة يا قدس الخادم. لم نجد فصلاً مسجلاً باسمكم في النظام للاستعلام عنه. برجاء التواصل مع أمين الخدمة.";
             await sendWhatsAppTextMessage(accessToken, phoneNumberId, senderPhone, replyText);
             return;
           }
 
-          const classStudentsSnap = await db.collection('students').where('class', '==', servantClass).get();
-          if (classStudentsSnap.empty) {
+          const classStudentsSnap = await db.collection('students')
+            .where('assignedClass', 'in', servantClasses.slice(0, 10))
+            .get();
+          const classStudents = classStudentsSnap.docs
+            .map(doc => ({ id: doc.id, ...doc.data() }))
+            .filter(s => s.isDeleted !== true);
+          if (classStudents.length === 0) {
             const replyText = `سلام ونعمة يا قدس الخادم. لا يوجد مخدومين مسجلين في فصلك (${servantClass}) حالياً.`;
             await sendWhatsAppTextMessage(accessToken, phoneNumberId, senderPhone, replyText);
             return;
           }
-          
-          const classStudents = classStudentsSnap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
           
           const startOfDay = new Date(targetDateStr + 'T00:00:00');
           const endOfDay = new Date(targetDateStr + 'T23:59:59');
@@ -2516,7 +3010,7 @@ async function processUserMessage(senderPhone, messageText, value, accessToken, 
             if (start !== -1 && end !== -1 && end > start) {
               return str.substring(start, end + 1).trim();
             }
-          } catch (e) {}
+          } catch { /* ignore */ }
           return str.replace(/```json/gi, '').replace(/```/g, '').trim();
         };
 
@@ -2757,8 +3251,9 @@ Respond ONLY with valid JSON. Do not include markdown formatting or \`\`\`json b
             if (query.empty) {
               query = await db.collection('students').where('student_code', '==', codeCandidate).get();
             }
-            if (!query.empty) {
-              targetStudent = { id: query.docs[0].id, ...query.docs[0].data() };
+            const activeCodeDocs = query.docs.filter(d => d.data().isDeleted !== true);
+            if (activeCodeDocs.length > 0) {
+              targetStudent = { id: activeCodeDocs[0].id, ...activeCodeDocs[0].data() };
             }
           }
           
@@ -2809,7 +3304,7 @@ Respond ONLY with valid JSON. Do not include markdown formatting or \`\`\`json b
 
               allStudentsSnap.docs.forEach(docSnap => {
                 const sData = docSnap.data();
-                if (!sData.name) return;
+                if (!sData.name || sData.isDeleted === true) return;
                 const sNameNorm = normalizeArabic(sData.name);
 
                 let score = 0;
@@ -2873,32 +3368,17 @@ Respond ONLY with valid JSON. Do not include markdown formatting or \`\`\`json b
               studentName: 'مجهول',
               status: success ? 'sent' : 'failed',
               reason: 'لم يتم العثور على مخدوم مرتبط بالرسالة أو بالرقم المتصل',
+              questionText: messageText,
+              replyText: replyText,
+              isAIQuery: true,
               timestamp: new Date().toISOString()
             });
             return;
           }
 
           // Authorization Check
-          const parentPhones = [];
-          if (targetStudent.fatherPhone) parentPhones.push(String(targetStudent.fatherPhone).replace(/\D/g, ''));
-          if (targetStudent.motherPhone) parentPhones.push(String(targetStudent.motherPhone).replace(/\D/g, ''));
-          if (Array.isArray(targetStudent.parentsContacts)) {
-            targetStudent.parentsContacts.forEach(contact => {
-              if (contact && contact.phone) {
-                parentPhones.push(String(contact.phone).replace(/\D/g, ''));
-              }
-            });
-          }
-          const cleanParentPhones = [...new Set(parentPhones.filter(Boolean))];
-
-          const studentPhones = [];
-          if (targetStudent.phone) studentPhones.push(String(targetStudent.phone).replace(/\D/g, ''));
-          if (Array.isArray(targetStudent.phones)) {
-            targetStudent.phones.forEach(p => {
-              if (p) studentPhones.push(String(p).replace(/\D/g, ''));
-            });
-          }
-          const cleanStudentPhones = [...new Set(studentPhones.filter(Boolean))];
+          const cleanParentPhones = extractStudentParentPhones(targetStudent);
+          const cleanStudentPhones = extractStudentOwnPhones(targetStudent);
 
           let authorizedPhones = [];
           if (cleanParentPhones.length > 0) {
@@ -2925,6 +3405,9 @@ Respond ONLY with valid JSON. Do not include markdown formatting or \`\`\`json b
               studentName: targetStudent.name || 'غير مصرح له',
               status: success ? 'sent' : 'failed',
               reason: 'غير مصرح له بالاستعلام عن هذا الطالب عبر الذكاء الاصطناعي',
+              questionText: messageText,
+              replyText: replyText,
+              isAIQuery: true,
               timestamp: new Date().toISOString()
             });
             return;
@@ -3097,6 +3580,7 @@ Respond ONLY with valid JSON. Do not include markdown formatting or \`\`\`json b
               questionText: messageText,
               replyText: reportText,
               isAIQuery: true,
+              timestamp: new Date().toISOString(),
             });
           }
         } else {
@@ -3146,7 +3630,7 @@ Respond ONLY with valid JSON. Do not include markdown formatting or \`\`\`json b
 }
 
 // Local cron simulation loop (checks every 60 seconds)
-if (process.env.NODE_ENV !== 'production' || process.env.ENABLE_LOCAL_CRON === 'true') {
+if (!process.env.VERCEL && (process.env.NODE_ENV !== 'production' || process.env.ENABLE_LOCAL_CRON === 'true')) {
   console.log('[Local Cron] Local cron runner initialized. Checking schedules every 60 seconds...');
   
   // Run once immediately on start
@@ -3169,7 +3653,9 @@ if (process.env.NODE_ENV !== 'production' || process.env.ENABLE_LOCAL_CRON === '
   }, 60000);
 }
 
-const PORT = 5000;
-app.listen(PORT, () => console.log(`Notification Server running on port ${PORT}`));
+const PORT = process.env.PORT || 5000;
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => console.log(`Notification Server running on port ${PORT}`));
+}
 
 export default app;

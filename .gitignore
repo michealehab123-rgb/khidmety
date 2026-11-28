@@ -25,4 +25,12 @@ dist-ssr
 src/service-account.json
 server/service-account.json
 .vercel
-.env*
+.env
+.env.*
+!.env.example
+server/.env
+server/.env.*
+!server/.env.example
+scratch/
+dish/
+*.exe

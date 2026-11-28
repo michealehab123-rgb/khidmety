@@ -1,6 +1,8 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Note: Remaining collections retain `if true` until non-Firebase-Auth sessions
+    // (Students, Parents, code-based Servants) are migrated to Firebase Auth tokens in Parts 3 & 10.
 
     // ── 1. Students Collection (بيانات المخدومين) ───────────────────────────
     match /students/{studentId} {
@@ -9,6 +11,10 @@ service cloud.firestore {
 
     // ── 2. Servants Collection (بيانات الخدام) ──────────────────────────────
     match /servants/{servantId} {
+      allow read, write: if true;
+    }
+
+    match /servantActivityLogs/{logId} {
       allow read, write: if true;
     }
 
@@ -30,8 +36,16 @@ service cloud.firestore {
       allow read, write: if true;
     }
 
-    // ── 5. Products & Store (المتجر والمنتجات) ─────────────────────────────
+    match /points_history/{historyId} {
+      allow read, write: if true;
+    }
+
+    // ── 5. Products, Store & Carts (المتجر والمنتجات وعربة التسوق) ──────────
     match /products/{productId} {
+      allow read, write: if true;
+    }
+
+    match /carts/{cartId} {
       allow read, write: if true;
     }
 
@@ -61,9 +75,10 @@ service cloud.firestore {
       allow read, write: if true;
     }
 
-    // ── 8. Audit Logs (سجل تدقيق العمليات) ──────────────────────────────────
+    // ── 8. Audit Logs (سجل تدقيق العمليات - محمي ضد التعديل والحذف غير المصرح) ──
     match /audit_logs/{logId} {
-      allow read, write: if true;
+      allow read, create: if true;
+      allow update, delete: if request.auth != null;
     }
 
     // ── 9. Events & Trips (إدارة الفعاليات والرحلات) ──────────────────────────
@@ -83,8 +98,12 @@ service cloud.firestore {
       allow read, write: if true;
     }
 
-    // ── 10. System Settings & Soft Deletions (الإعدادات والنسخ الاحتياطي) ────
+    // ── 10. System Settings, Counters & Soft Deletions ────────────────────────
     match /system_locks/{docId} {
+      allow read, write: if true;
+    }
+
+    match /system_counters/{counterId} {
       allow read, write: if true;
     }
 
@@ -104,8 +123,54 @@ service cloud.firestore {
       allow read, write: if true;
     }
 
-    match /users/{userId} {
+    match /soft_deletes/{batchId} {
       allow read, write: if true;
+    }
+
+    match /soft_deleted_items/{itemId} {
+      allow read, write: if true;
+    }
+
+    // ── 11. Liturgy, WhatsApp Reports & AI Bot ──────────────────────────────
+    match /mass_readings/{readingId} {
+      allow read, write: if true;
+    }
+
+    match /report_templates/{templateId} {
+      allow read, write: if true;
+    }
+
+    match /reportSendingLogs/{logId} {
+      allow read, write: if true;
+    }
+
+    match /periodicSchedules/{scheduleId} {
+      allow read, write: if true;
+    }
+
+    match /webhookQueryLogs/{logId} {
+      allow read, write: if true;
+    }
+
+    match /botKnowledgeBase/{itemId} {
+      allow read, write: if true;
+    }
+
+    match /copticKnowledgeSources/{sourceId} {
+      allow read, write: if true;
+    }
+
+    match /blockedNumbers/{docId} {
+      allow read, write: if true;
+    }
+
+    match /unansweredQuestions/{docId} {
+      allow read, write: if true;
+    }
+
+    // ── 12. Authenticated User Profiles (محمي بمعرف Firebase Auth) ──────────
+    match /users/{userId} {
+      allow read, write: if request.auth != null && request.auth.uid == userId;
     }
   }
 }

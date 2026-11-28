@@ -51,7 +51,7 @@ const ProtectedRoute = ({ children }) => {
                 🚨 وضع الصيانة والتحديث الشامل
               </span>
               <h1 className="text-xl font-black text-slate-900 dark:text-white">المنصة في وضع الصيانة والتحديث المؤقت</h1>
-              <div className="p-4 bg-slate-50 dark:bg-[#0f172a] rounded-2xl border border-slate-150 dark:border-slate-800">
+              <div className="p-4 bg-slate-50 dark:bg-[#0f172a] rounded-2xl border border-slate-200 dark:border-slate-800">
                 <p className="text-slate-600 dark:text-slate-300 font-bold leading-relaxed text-sm">
                   {lockInfo.message || 'المنصة تخضع لعمليات صيانة وتحديث دورية لتقديم خدمة أفضل. سنعود للعمل قريباً جداً.'}
                 </p>
@@ -93,8 +93,8 @@ const ProtectedRoute = ({ children }) => {
             
             <div className="space-y-3">
               <h1 className="text-xl font-black text-slate-900 dark:text-white">عذراً، هذه الصفحة غير متاحة مؤقتاً</h1>
-              <div className="p-4 bg-slate-50 dark:bg-[#0f172a] rounded-2xl border border-slate-150 dark:border-slate-800">
-                <p className="text-slate-600 dark:text-slate-355 font-bold leading-relaxed text-sm">
+              <div className="p-4 bg-slate-50 dark:bg-[#0f172a] rounded-2xl border border-slate-200 dark:border-slate-800">
+                <p className="text-slate-600 dark:text-slate-300 font-bold leading-relaxed text-sm">
                   {lockInfo.message || 'الصفحة تحت الإنشاء وتحديث البيانات حالياً. يرجى المحاولة لاحقاً.'}
                 </p>
               </div>
@@ -131,7 +131,7 @@ const ProtectedRoute = ({ children }) => {
               </div>
               <div className="space-y-2">
                 <h1 className="text-2xl font-black text-slate-900 dark:text-white">حسابك قيد المراجعة</h1>
-                <p className="text-slate-550 dark:text-slate-400 font-bold leading-relaxed text-base">
+                <p className="text-slate-500 dark:text-slate-400 font-bold leading-relaxed text-base">
                   تم إرسال طلبك بنجاح. حسابك حالياً قيد الانتظار في انتظار موافقة أمين الخدمة لتفعيله.
                 </p>
               </div>
@@ -143,7 +143,7 @@ const ProtectedRoute = ({ children }) => {
               </div>
               <div className="space-y-2">
                 <h1 className="text-2xl font-black text-slate-900 dark:text-white">تم حذف الحساب</h1>
-                <p className="text-slate-550 dark:text-slate-400 font-bold leading-relaxed text-base">
+                <p className="text-slate-500 dark:text-slate-400 font-bold leading-relaxed text-base">
                   نأسف، لقد تم حذف حسابك من قبل الإدارة. يرجى مراجعة المسؤول.
                 </p>
               </div>
@@ -155,7 +155,7 @@ const ProtectedRoute = ({ children }) => {
               </div>
               <div className="space-y-2">
                 <h1 className="text-2xl font-black text-slate-900 dark:text-white">تم رفض الحساب</h1>
-                <p className="text-slate-550 dark:text-slate-400 font-bold leading-relaxed text-base">
+                <p className="text-slate-500 dark:text-slate-400 font-bold leading-relaxed text-base">
                   نأسف، لقد تم رفض طلب تسجيلك من قبل أمين الخدمة. يرجى مراجعة البيانات أو التواصل مع الإدارة.
                 </p>
               </div>
@@ -201,8 +201,8 @@ const ProtectedRoute = ({ children }) => {
     return children;
   }
 
-  // ── 3. المسارات المشتركة لمعرض الصفات والطلبات ─────────────────────────────────
-  if (path.startsWith('/admin/store') || path.startsWith('/admin/orders')) {
+  // ── 3. المسارات المشتركة لمعرض الصفات والطلبات والهدايا ─────────────────────────────────
+  if (path.startsWith('/admin/store') || path.startsWith('/admin/orders') || path.startsWith('/admin/gifts')) {
     if (!isGeneralAdmin && !isServant && !isStageServant) return <Navigate to="/login" replace />;
     return children;
   }

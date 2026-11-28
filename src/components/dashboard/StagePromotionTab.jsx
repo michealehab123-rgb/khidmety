@@ -1,9 +1,13 @@
 import { Link } from 'react-router-dom';
 import { ArrowLeftRight, Trash2 } from 'lucide-react';
-import { db, doc, runTransaction, writeBatch } from '../../firebase';
+import { db, doc, collection, getDocs, query, where, runTransaction, writeBatch } from '../../firebase';
 import { normalizeArabic, getBaseCodeForStage } from '../../utils/dashboardHelpers';
 import { STAGE_CLASSES as STAGE_CLASS_MAP } from '../../constants';
 import { logAuditEvent, AUDIT_CATEGORIES } from '../../services/auditLogger';
+
+const TX_CHUNK_SIZE = 200;
+const IN_QUERY_LIMIT = 30;
+const BATCH_OP_LIMIT = 400;
 
 export default function StagePromotionTab({
     students = [],
@@ -16,12 +20,10 @@ export default function StagePromotionTab({
     showToast,
     invalidateStudents
 }) {
-    // Filter students belonging to the selected current class
     const filteredStudents = selectedClassPromoteCurrent
-        ? students.filter(s => s.assignedClass === selectedClassPromoteCurrent)
+        ? students.filter(s => normalizeArabic(s.assignedClass) === normalizeArabic(selectedClassPromoteCurrent))
         : [];
 
-    // Check if all filtered students are selected
     const isAllSelected = filteredStudents.length > 0 && filteredStudents.every(s => selectedStudentsPromote.includes(s.id));
 
     const handleToggleSelectAll = () => {
@@ -30,10 +32,7 @@ export default function StagePromotionTab({
             setSelectedStudentsPromote(prev => prev.filter(id => !filteredIds.includes(id)));
         } else {
             const filteredIds = filteredStudents.map(s => s.id);
-            setSelectedStudentsPromote(prev => {
-                const union = new Set([...prev, ...filteredIds]);
-                return Array.from(union);
-            });
+            setSelectedStudentsPromote(prev => Array.from(new Set([...prev, ...filteredIds])));
         }
     };
 
@@ -59,7 +58,7 @@ export default function StagePromotionTab({
 
         const newStage = Object.keys(STAGE_CLASS_MAP).find(stage =>
             STAGE_CLASS_MAP[stage].includes(selectedClassPromoteNew)
-        ) || "";
+        ) || '';
 
         const count = selectedStudentsPromote.length;
         const confirmMsg = `تأكيد نقل وتصعيد المخدومين:
@@ -71,17 +70,28 @@ export default function StagePromotionTab({
 
 هل أنت متأكد من إتمام عملية النقل والتصعيد لجميع المخدومين المحددين؟`;
 
-        if (window.confirm(confirmMsg)) {
-            try {
-                await runTransaction(db, async (transaction) => {
-                    const metadataRef = doc(db, 'metadata', 'students_keys');
-                    const metaSnap = await transaction.get(metadataRef);
-                    let metaData = metaSnap.data() || { usedCodesByStage: {} };
-                    const usedCodesByStage = metaData.usedCodesByStage || {};
+        if (!window.confirm(confirmMsg)) return;
 
-                    for (const id of selectedStudentsPromote) {
-                        const studentRef = doc(db, 'students', id);
-                        const studentSnap = await transaction.get(studentRef);
+        try {
+            const metadataRef = doc(db, 'metadata', 'students_keys');
+
+            for (let i = 0; i < selectedStudentsPromote.length; i += TX_CHUNK_SIZE) {
+                const chunkIds = selectedStudentsPromote.slice(i, i + TX_CHUNK_SIZE);
+
+                await runTransaction(db, async (transaction) => {
+                    // All reads MUST execute before any write
+                    const metaSnap = await transaction.get(metadataRef);
+                    const studentSnaps = await Promise.all(
+                        chunkIds.map(id => transaction.get(doc(db, 'students', id)))
+                    );
+
+                    const metaData = metaSnap.data() || { usedCodesByStage: {} };
+                    const usedCodesByStage = { ...(metaData.usedCodesByStage || {}) };
+                    Object.keys(usedCodesByStage).forEach(k => {
+                        usedCodesByStage[k] = Array.isArray(usedCodesByStage[k]) ? [...usedCodesByStage[k]] : [];
+                    });
+
+                    for (const studentSnap of studentSnaps) {
                         if (!studentSnap.exists()) continue;
                         const studentData = studentSnap.data();
 
@@ -116,7 +126,7 @@ export default function StagePromotionTab({
                             }
                         }
 
-                        transaction.update(studentRef, {
+                        transaction.update(studentSnap.ref, {
                             assignedClass: selectedClassPromoteNew,
                             schoolGrade: newStage,
                             code: finalCode,
@@ -124,22 +134,22 @@ export default function StagePromotionTab({
                         });
                     }
 
-                    transaction.set(metadataRef, { usedCodesByStage });
+                    transaction.set(metadataRef, { usedCodesByStage }, { merge: true });
                 });
-
-                if (invalidateStudents) await invalidateStudents();
-                logAuditEvent({
-                    action: 'تصعيد ونقل طلاب',
-                    category: AUDIT_CATEGORIES.STUDENTS,
-                    details: `تم تصعيد عدد (${count}) مخدوم من فصل "${selectedClassPromoteCurrent}" إلى فصل "${selectedClassPromoteNew}" (مرحلة ${newStage})`,
-                    targetName: selectedClassPromoteNew
-                });
-                showToast(`تم تصعيد ونقل عدد (${count}) مخدوم(ة) بنجاح 🎉`, 'success');
-                setSelectedStudentsPromote([]);
-            } catch (err) {
-                console.error("Error promoting students:", err);
-                showToast('حدث خطأ أثناء عملية النقل الجماعي ❌', 'error');
             }
+
+            if (invalidateStudents) await invalidateStudents();
+            logAuditEvent({
+                action: 'تصعيد ونقل طلاب',
+                category: AUDIT_CATEGORIES.STUDENTS,
+                details: `تم تصعيد عدد (${count}) مخدوم من فصل "${selectedClassPromoteCurrent}" إلى فصل "${selectedClassPromoteNew}" (مرحلة ${newStage})`,
+                targetName: selectedClassPromoteNew
+            });
+            showToast(`تم تصعيد ونقل عدد (${count}) مخدوم(ة) بنجاح 🎉`, 'success');
+            setSelectedStudentsPromote([]);
+        } catch (err) {
+            console.error('Error promoting students:', err);
+            showToast('حدث خطأ أثناء عملية النقل الجماعي ❌', 'error');
         }
     };
 
@@ -158,27 +168,82 @@ export default function StagePromotionTab({
 • لن تتمكن من استرجاع بيانات هؤلاء المخدومين أو سجلات حضورهم ونقاطهم بعد الحذف.
 • هل أنت متأكد تماماً وبشكل قاطع من حذفهم نهائياً؟`;
 
-        if (window.confirm(confirmMsg)) {
-            try {
-                const batch = writeBatch(db);
-                selectedStudentsPromote.forEach(id => {
-                    const studentRef = doc(db, 'students', id);
-                    batch.delete(studentRef);
+        if (!window.confirm(confirmMsg)) return;
+
+        try {
+            const metadataRef = doc(db, 'metadata', 'students_keys');
+
+            // 1. Delete students and free codes from metadata/students_keys (reads before writes)
+            for (let i = 0; i < selectedStudentsPromote.length; i += TX_CHUNK_SIZE) {
+                const chunkIds = selectedStudentsPromote.slice(i, i + TX_CHUNK_SIZE);
+
+                await runTransaction(db, async (transaction) => {
+                    const metaSnap = await transaction.get(metadataRef);
+                    const studentSnaps = await Promise.all(
+                        chunkIds.map(id => transaction.get(doc(db, 'students', id)))
+                    );
+
+                    const metaData = metaSnap.exists() ? (metaSnap.data() || {}) : {};
+                    const usedCodesByStage = { ...(metaData.usedCodesByStage || {}) };
+                    Object.keys(usedCodesByStage).forEach(k => {
+                        usedCodesByStage[k] = Array.isArray(usedCodesByStage[k]) ? [...usedCodesByStage[k]] : [];
+                    });
+
+                    for (const studentSnap of studentSnaps) {
+                        if (!studentSnap.exists()) continue;
+                        const studentData = studentSnap.data();
+                        const schoolGrade = studentData.schoolGrade || '';
+                        const codeToDelete = Number(studentData.code);
+
+                        if (schoolGrade && codeToDelete) {
+                            const stageKey = Object.keys(usedCodesByStage).find(k => normalizeArabic(k) === normalizeArabic(schoolGrade)) || schoolGrade;
+                            if (usedCodesByStage[stageKey]) {
+                                usedCodesByStage[stageKey] = usedCodesByStage[stageKey]
+                                    .map(Number)
+                                    .filter(c => c !== codeToDelete)
+                                    .sort((a, b) => a - b);
+                            }
+                        }
+
+                        transaction.delete(studentSnap.ref);
+                    }
+
+                    if (metaSnap.exists()) {
+                        transaction.set(metadataRef, { usedCodesByStage }, { merge: true });
+                    }
                 });
-                await batch.commit();
-                if (invalidateStudents) await invalidateStudents();
-                logAuditEvent({
-                    action: 'حذف جماعي للطلاب',
-                    category: AUDIT_CATEGORIES.STUDENTS,
-                    details: `تم حذف عدد (${count}) مخدوم نهائياً من فصل "${selectedClassPromoteCurrent}"`,
-                    targetName: selectedClassPromoteCurrent
-                });
-                showToast(`تم حذف عدد (${count}) مخدوم(ة) بنجاح من النظام 🗑️`, 'success');
-                setSelectedStudentsPromote([]);
-            } catch (err) {
-                console.error("Error deleting students:", err);
-                showToast('حدث خطأ أثناء عملية الحذف الجماعي ❌', 'error');
             }
+
+            // 2. Clean up orphaned attendance and pointsHistory documents in chunked batches
+            const orphanRefs = [];
+            for (let i = 0; i < selectedStudentsPromote.length; i += IN_QUERY_LIMIT) {
+                const idGroup = selectedStudentsPromote.slice(i, i + IN_QUERY_LIMIT);
+                const [attSnap, histSnap] = await Promise.all([
+                    getDocs(query(collection(db, 'attendance'), where('studentId', 'in', idGroup))),
+                    getDocs(query(collection(db, 'pointsHistory'), where('studentId', 'in', idGroup)))
+                ]);
+                attSnap.docs.forEach(d => orphanRefs.push(d.ref));
+                histSnap.docs.forEach(d => orphanRefs.push(d.ref));
+            }
+
+            for (let i = 0; i < orphanRefs.length; i += BATCH_OP_LIMIT) {
+                const batch = writeBatch(db);
+                orphanRefs.slice(i, i + BATCH_OP_LIMIT).forEach(ref => batch.delete(ref));
+                await batch.commit();
+            }
+
+            if (invalidateStudents) await invalidateStudents();
+            logAuditEvent({
+                action: 'حذف جماعي للطلاب',
+                category: AUDIT_CATEGORIES.STUDENTS,
+                details: `تم حذف عدد (${count}) مخدوم نهائياً من فصل "${selectedClassPromoteCurrent}"`,
+                targetName: selectedClassPromoteCurrent
+            });
+            showToast(`تم حذف عدد (${count}) مخدوم(ة) بنجاح من النظام 🗑️`, 'success');
+            setSelectedStudentsPromote([]);
+        } catch (err) {
+            console.error('Error deleting students:', err);
+            showToast('حدث خطأ أثناء عملية الحذف الجماعي ❌', 'error');
         }
     };
 

@@ -1,54 +1,23 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, Link } from 'react-router-dom';
 import { collection, doc, onSnapshot, updateDoc, setDoc, db } from '../firebase';
-import { Save, Lock, Plus, Users, LayoutDashboard, User, CheckCircle, Clock, Home, CalendarDays, ShoppingBag, Flame, ArrowRight, ClipboardList, Gift, Church,MapPin, Bell } from 'lucide-react';
-import StageAdminDashboard from './StageAdminDashboard';
+import { Users, User, CheckCircle, Home, CalendarDays, ShoppingBag, Flame, ClipboardList, Gift, MapPin, Bell, Save, Lock, ChevronLeft } from 'lucide-react';
+import { STAGE_CLASS_MAP } from '../constants';
+import { normalizeArabic, filterStudentsForServant } from '../utils/dashboardHelpers';
+import { getLastFridayDate } from '../utils/dateHelpers';
+import { useAuth } from '../context/AuthContext';
 
-/**
- * Filters the full student list down to only those visible to the given servant.
- * - Stage Admin (أمين مرحلة): sees all classes in their managedClasses list,
- *   or falls back to filtering by assignedStage.
- * - Regular class servant: sees ONLY students in their assignedClass.
- */
-const normalizeArabic = (str) => {
-    if (!str) return '';
-    return str
-        .replace(/[أإآا]/g, 'ا')
-        .replace(/[ىي]/g, 'ي')
-        .replace(/[ةه]/g, 'ه')
-        .trim();
-};
+const MODULE_LOAD_TIME = Date.now();
 
-const STAGE_CLASS_MAP = {
-    'ابتدائي': [
-        'حضانة/ملائكة',
-        'أولى ابتدائى',
-        'ثانية ابتدائى',
-        'ثالثة ابتدائى',
-        'رابعة ابتدائى',
-        'خامسة ابتدائى',
-        'سادسة ابتدائي'
-    ],
-    'اعدادي': [
-        'اولي اعدادي',
-        'تانيه اعدادي',
-        'تالته اعدادي'
-    ],
-    'ثانوي': [
-        'اولي ثانوي',
-        'تانيه ثانوي',
-        'تالته ثانوي'
-    ]
-};
-
-const generateWeeks = (count = 12) => {
+const generateWeeks = () => {
     const weeks = [];
     const today = new Date();
     
     // Find the Friday at the end of the current week (from Saturday to Friday)
-    const currentFriday = new Date();
-    const daysToFriday = (5 - today.getDay() + 7) % 7;
-    currentFriday.setDate(today.getDate() + daysToFriday);
+    const lastFridayStr = getLastFridayDate(today);
+    const [y, m, d] = lastFridayStr.split('-').map(Number);
+    const currentFriday = new Date(y, m - 1, d);
+    currentFriday.setHours(23, 59, 59, 999);
     
     const minFriday = new Date(2026, 5, 19); // Friday June 19, 2026
     minFriday.setHours(0, 0, 0, 0);
@@ -83,10 +52,12 @@ const generateWeeks = (count = 12) => {
     return weeks;
 };
 
-const weeksList = generateWeeks(12);
+const weeksList = generateWeeks();
 
 const getCleanCreatedAtTime = (s) => {
-    if (!s || !s.createdAt) return 0;
+    if (!s) return 0;
+    if (s.createdAt === null) return MODULE_LOAD_TIME;
+    if (typeof s.createdAt === 'undefined') return 0;
     try {
         if (typeof s.createdAt.toDate === 'function') {
             return s.createdAt.toDate().getTime();
@@ -94,7 +65,8 @@ const getCleanCreatedAtTime = (s) => {
         if (typeof s.createdAt.seconds === 'number') {
             return s.createdAt.seconds * 1000;
         }
-        return new Date(s.createdAt).getTime();
+        const t = new Date(s.createdAt).getTime();
+        return Number.isNaN(t) ? 0 : t;
     } catch (e) {
         console.error("Error parsing createdAt:", e);
         return 0;
@@ -107,59 +79,19 @@ const isServantActiveInWeek = (s, fridayStr) => {
     
     const parts = fridayStr.split('-');
     const friday = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
-    // Set to the end of Friday (23:59:59.999)
     friday.setHours(23, 59, 59, 999);
     
     return createdTime <= friday.getTime();
 };
 
-function filterStudentsForServant(list, servantData) {
-    if (!servantData) return list;
-    const roleNorm = servantData.role ? normalizeArabic(servantData.role) : '';
-    if (roleNorm.includes('مرحله')) {
-        const managed = Array.isArray(servantData.managedClasses) && servantData.managedClasses.length > 0
-            ? servantData.managedClasses
-            : [];
-        if (managed.length > 0) {
-            return list.filter(s => managed.includes(s.assignedClass));
-        }
-        
-        let servantStages = [];
-        if (Array.isArray(servantData.assignedStages) && servantData.assignedStages.length > 0) {
-            servantStages = servantData.assignedStages;
-        } else {
-            const rawStage = servantData.assignedStage || servantData.grade || '';
-            if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) servantStages.push('ابتدائي');
-            if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) servantStages.push('اعدادي');
-            if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) servantStages.push('ثانوي');
-        }
-        
-        if (servantStages.length > 0) {
-            const allAllowedClasses = servantStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
-            return list.filter(s => servantStages.includes(s.schoolGrade) || allAllowedClasses.includes(s.assignedClass));
-        }
-        return list;
-    }
-    
-    // Class Servant multi-class support
-    const myClasses = servantData.myClasses && servantData.myClasses.length > 0
-        ? servantData.myClasses
-        : (servantData.assignedClass || servantData.assignment ? [servantData.assignedClass || servantData.assignment] : []);
-
-    if (myClasses.length > 0) {
-        return list.filter(s => myClasses.includes(s.assignedClass));
-    }
-    return [];
-}
-
 export default function ServantProfile() {
+    const { servant: authServant, isGeneralAdmin, isServant, loading: authLoading, authorizedClasses } = useAuth();
     const [servant, setServant] = useState(null);
     const [loading, setLoading] = useState(true);
     const [formData, setFormData] = useState({ name: '', phone: '', address: '', birthDate: '' });
     const [newPassword, setNewPassword] = useState('');
     const [confirmPassword, setConfirmPassword] = useState('');
     const [students, setStudents] = useState([]);
-    const [attendanceConfigs, setAttendanceConfigs] = useState({});
     const [selectedStage, setSelectedStage] = useState(() => localStorage.getItem('selectedStageFilter') || '');
     const [selectedClass, setSelectedClass] = useState(() => localStorage.getItem('selectedClassFilter') || '');
     const [selectedWeekKey, setSelectedWeekKey] = useState(() => weeksList[0].key);
@@ -168,16 +100,27 @@ export default function ServantProfile() {
     const isInit = useRef(false);
     const navigate = useNavigate();
 
+    const resolvedServantId = authServant?.id || localStorage.getItem('servantId') || '';
+
     useEffect(() => {
-        const servantId = localStorage.getItem('servantId');
-        if (!servantId) {
-            navigate('/login');
+        if (authLoading) return;
+
+        if (!isGeneralAdmin && !isServant) {
+            navigate('/admin/login');
             return;
         }
 
-        let unsubStudents = () => {};
+        if (isGeneralAdmin && !resolvedServantId) {
+            navigate('/admin');
+            return;
+        }
 
-        const unsub = onSnapshot(doc(db, 'servants', servantId), (docSnap) => {
+        if (!resolvedServantId) {
+            navigate('/admin/login');
+            return;
+        }
+
+        const unsub = onSnapshot(doc(db, 'servants', resolvedServantId), (docSnap) => {
             if (docSnap.exists()) {
                 const data = docSnap.data();
                 setServant({ id: docSnap.id, ...data });
@@ -192,17 +135,8 @@ export default function ServantProfile() {
                     });
                     isInit.current = true;
                 }
-
-                // Fetch their students to calculate stats — scoped to this servant's class/stage
-                unsubStudents(); // clear previous listener
-                unsubStudents = onSnapshot(collection(db, 'students'), (snap) => {
-                    const stuList = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-                    const visibleStudents = filterStudentsForServant(stuList, data);
-                    setStudents(visibleStudents);
-                });
-
             } else {
-                navigate('/login');
+                navigate('/admin/login');
             }
             setLoading(false);
         }, (error) => {
@@ -210,23 +144,45 @@ export default function ServantProfile() {
             setLoading(false);
         });
 
-        return () => {
-            unsub();
-            unsubStudents();
-        };
-    }, [navigate]);
-
-    // Fetch and sync class-isolated attendance configs
-    useEffect(() => {
-        const unsub = onSnapshot(collection(db, 'attendance_config'), (snapshot) => {
-            const configMap = {};
-            snapshot.docs.forEach(doc => {
-                configMap[doc.id] = doc.data();
-            });
-            setAttendanceConfigs(configMap);
-        });
         return () => unsub();
-    }, []);
+    }, [authLoading, isGeneralAdmin, isServant, resolvedServantId, navigate]);
+
+    const servantScope = useMemo(() => {
+        const target = servant || authServant;
+        if (!target) return null;
+        return target;
+    }, [servant, authServant]);
+
+    const servantScopeKey = useMemo(() => {
+        if (!servantScope) return '';
+        return [
+            servantScope.id,
+            servantScope.role,
+            servantScope.assignedStage,
+            servantScope.grade,
+            servantScope.assignedClass,
+            servantScope.assignment,
+            ...(Array.isArray(servantScope.assignedStages) ? servantScope.assignedStages : []),
+            ...(Array.isArray(servantScope.managedClasses) ? servantScope.managedClasses : []),
+            ...(Array.isArray(servantScope.myClasses) ? servantScope.myClasses : []),
+            ...(Array.isArray(authorizedClasses) ? authorizedClasses : [])
+        ].filter(Boolean).join('|');
+    }, [servantScope, authorizedClasses]);
+
+    // Decoupled students listener — does NOT tear down on weeklyFollowUp checkbox toggles
+    useEffect(() => {
+        if (authLoading || !servantScopeKey || !servantScope) return;
+        const unsubStudents = onSnapshot(collection(db, 'students'), (snap) => {
+            const stuList = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+            const visibleStudents = filterStudentsForServant(stuList, servantScope, authorizedClasses);
+            setStudents(visibleStudents);
+        }, (error) => {
+            console.error("Error fetching servant students:", error);
+        });
+
+        return () => unsubStudents();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [authLoading, servantScopeKey]);
 
     const allowedStages = useMemo(() => {
         if (!servant) return [];
@@ -235,10 +191,11 @@ export default function ServantProfile() {
             if (stages.length > 0) return stages;
         }
         const rawStage = servant.assignedStage || servant.grade || '';
+        const normRawStage = normalizeArabic(rawStage);
         const stages = [];
-        if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) stages.push('ابتدائي');
-        if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) stages.push('اعدادي');
-        if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) stages.push('ثانوي');
+        if (normRawStage.includes('ابتدائي')) stages.push('ابتدائي');
+        if (normRawStage.includes('اعدادي')) stages.push('اعدادي');
+        if (normRawStage.includes('ثانوي')) stages.push('ثانوي');
         
         const allClasses = [
             ...(Array.isArray(servant.managedClasses) ? servant.managedClasses : []),
@@ -286,8 +243,6 @@ export default function ServantProfile() {
         const filtered = allAuthorizedClasses.filter(c => stageCls.includes(c));
         return filtered.length > 0 ? filtered : stageCls;
     }, [selectedStage, allAuthorizedClasses]);
-
-    const streakAvailableClasses = stageClassesForDropdown;
 
     // Initialize/Sync filters based on servant role and stage on load
     useEffect(() => {
@@ -342,43 +297,26 @@ export default function ServantProfile() {
         return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
     };
 
-    const getCleanCreatedAtTime = (st) => {
-        if (!st) return 0;
-        if (st.createdAt === null) return Date.now(); // الكاش المحلي للطلبة الجدد فوراً
-        if (typeof st.createdAt === 'undefined') return 0; // الطلاب القدامى المسجلين بدون حقل
-        
-        // إذا كان كائن فايرستور تيمستامب نقي
-        if (typeof st.createdAt.toDate === 'function') return st.createdAt.toDate().getTime();
-        
-        // حل مشكلة السيرياليزيشن (إذا تحول لكائن يحتوي على ثواني)
-        if (st.createdAt && typeof st.createdAt.seconds === 'number') {
-            return st.createdAt.seconds * 1000;
-        }
-        
-        // كابل تراجع أخير
-        const t = new Date(st.createdAt).getTime();
-        return isNaN(t) ? 0 : t;
-    };
-
     const calculateStats = () => {
         let classFilteredStudents = students;
 
         if (selectedStage && selectedStage !== 'الكل') {
-            const stageClasses = STAGE_CLASS_MAP[selectedStage] || [];
-            classFilteredStudents = classFilteredStudents.filter(s => 
-                s.schoolGrade === selectedStage || stageClasses.includes(s.assignedClass)
+            const stageClasses = (STAGE_CLASS_MAP[selectedStage] || []).map(normalizeArabic);
+            const normSelectedStage = normalizeArabic(selectedStage);
+            classFilteredStudents = classFilteredStudents.filter(s =>
+                normalizeArabic(s.schoolGrade || '') === normSelectedStage || stageClasses.includes(normalizeArabic(s.assignedClass || ''))
             );
         }
 
         if (selectedClass) {
-            classFilteredStudents = classFilteredStudents.filter(s => s.assignedClass === selectedClass);
+            const normSelectedClass = normalizeArabic(selectedClass);
+            classFilteredStudents = classFilteredStudents.filter(s => normalizeArabic(s.assignedClass || '') === normSelectedClass);
         }
 
         if (!classFilteredStudents || classFilteredStudents.length === 0) return { total: 0, attended: 0, attendedLiturgy: 0, totalStudentsForAttendance: 0, visitedRatio: 0, visitedCount: 0, homeRate: 0, phoneRate: 100 };
         const lastFriday = getLastFridayStr();
         const curMonth = getCurrentMonthKey();
         
-        // FORCE to pure number once at declaration
         const lastFridayParts = lastFriday.split('-');
         const lastFridayEndTime = new Date(parseInt(lastFridayParts[0], 10), parseInt(lastFridayParts[1], 10) - 1, parseInt(lastFridayParts[2], 10), 23, 59, 59).getTime();
         const curMonthEndTime = new Date(new Date().getFullYear(), new Date().getMonth() + 1, 0, 23, 59, 59).getTime();
@@ -397,7 +335,6 @@ export default function ServantProfile() {
             const isAttended = st.attendance && st.attendance.some(d => d.startsWith(lastFriday));
             const isLiturgyAttended = st.liturgyAttendance && st.liturgyAttendance.some(d => d.startsWith(lastFriday));
 
-            // CRITICAL EXCLUSION: Only count student for attendance if they existed on last Friday
             const existedLastFriday = (lastFridayEndTime >= createdAtTime) || isAttended || isLiturgyAttended;
             if (existedLastFriday) {
                 totalStudentsForAttendance++;
@@ -416,11 +353,11 @@ export default function ServantProfile() {
                 }
             }
 
-            // CRITICAL EXCLUSION: Only count student for monthly stats if they existed in this month
             const existedInMonth = curMonthEndTime >= createdAtTime;
             if (existedInMonth) {
                 totalStudentsForMonthly++;
-                if (st.homeVisitations && st.homeVisitations[curMonth] && st.homeVisitations[curMonth].status === 'visited') {
+                const hvStatus = st.homeVisitations?.[curMonth]?.status;
+                if (hvStatus === 'visited' || hvStatus === 'late_attended') {
                     visited++;
                 }
             }
@@ -442,7 +379,7 @@ export default function ServantProfile() {
     };
 
     const handleToggleWeeklyFollowUp = async (weekKey, field, currentValue) => {
-        if (!servant?.id) return;
+        if (!servant?.id || servant.allowSelfFollowUp === false) return;
         const updatedWeeklyFollowUp = {
             ...(servant.weeklyFollowUp || {}),
             [weekKey]: {
@@ -454,6 +391,26 @@ export default function ServantProfile() {
             await updateDoc(doc(db, 'servants', servant.id), {
                 weeklyFollowUp: updatedWeeklyFollowUp
             });
+
+            // مزامنة مع سجل توثيق نشاط الخادم (servantActivityLogs)
+            const targetData = updatedWeeklyFollowUp[weekKey] || {};
+            const activities = [];
+            if (targetData.attendanceService) activities.push('حضور الخدمة');
+            if (targetData.attendanceLiturgy) activities.push('حضور القداس');
+            if (targetData.attendanceMeeting) activities.push('حضور اجتماع الخدام');
+            if (targetData.preparation) activities.push('التحضير للدرس');
+
+            setDoc(doc(db, 'servantActivityLogs', `${servant.id}_${weekKey}`), {
+                servantId: String(servant?.id || servant?.code || ''),
+                servantName: typeof servant?.name === 'object' ? servant?.name?.name : (servant?.name || ''),
+                servantPhone: servant?.phone || '',
+                stage: servant?.assignedStage || servant?.stage || '',
+                className: servant?.assignedClass || servant?.myClass || '',
+                fridayDate: weekKey,
+                status: activities.length > 0 ? 'attended' : 'absent',
+                activities,
+                submittedAt: new Date().toISOString()
+            }, { merge: true }).catch(() => {});
         } catch (error) {
             console.error("Error updating weekly follow-up:", error);
             alert('حدث خطأ أثناء حفظ التحديث');
@@ -512,10 +469,14 @@ export default function ServantProfile() {
 
     const stats = calculateStats();
     const roleNorm = servant?.role ? normalizeArabic(servant.role) : '';
+    const isSelfFollowUpAllowed = servant?.allowSelfFollowUp !== false;
 
-    const renderedServiceResponsibility = servant?.myClasses && servant.myClasses.length > 0
+    const classLabel = servant?.myClasses && servant.myClasses.length > 0
         ? servant.myClasses.join('، ')
-        : (servant?.myClass || servant?.assignedClass || servant?.assignedStage || 'عام');
+        : (servant?.myClass || servant?.assignedClass || servant?.assignedStage || '');
+    const renderedServiceResponsibility = servant?.openingService
+        ? [classLabel, 'خدمة افتتاحية'].filter(Boolean).join(' • ')
+        : (classLabel || 'عام');
 
     return (
         <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-[#0f172a] dark:text-slate-50 transition-colors duration-300 py-8" dir="rtl">
@@ -527,7 +488,7 @@ export default function ServantProfile() {
                         <div>
                             <h1 className="text-2xl font-bold text-slate-900 dark:text-white mb-1">أهلاً استاذ {formData.name || (typeof servant.name === 'object' ? servant.name.name : servant.name)}</h1>
                             <p className="text-slate-500 dark:text-slate-400 text-s font-bold">وَأَنَا أَشْكُرُ الْمَسِيحَ يَسُوعَ رَبَّنَا الَّذِي قَوَّانِي، أَنَّهُ حَسِبَنِي أَمِينًا، إِذْ جَعَلَنِي لِلْخِدْمَةِ (1 تي 1: 12)</p>
-                            <y2 className="text-slate-500 dark:text-slate-400 text-s font-bold">مرحباً بك في لوحة تحكم الخدمة - ({servant.role || 'خادم'})</y2>
+                            <p className="text-slate-500 dark:text-slate-400 text-sm font-bold">مرحباً بك في لوحة تحكم الخدمة - ({servant.role || 'خادم'})</p>
                         </div>
 
                         {/* Interactive Dropdown Selectors */}
@@ -798,13 +759,18 @@ export default function ServantProfile() {
                                 </div>
 
                                 {!isActive ? (
-                                    <div className="bg-blue-50 dark:bg-blue-955/20 border border-blue-200 dark:border-blue-900/40 p-5 rounded-2xl text-blue-800 dark:text-blue-400 text-sm font-bold flex items-center gap-2 mb-6">
+                                    <div className="bg-blue-50 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-900/40 p-5 rounded-2xl text-blue-800 dark:text-blue-400 text-sm font-bold flex items-center gap-2 mb-6">
                                         <span>ℹ️</span>
                                         <span>هذا الأسبوع يسبق تاريخ انضمامك الفعلي للخدمة، ولذلك لا يدخل ضمن متابعتك الأسبوعية.</span>
                                     </div>
                                 ) : (
                                     <>
-                                        {selectedWeekKey === weeksList[0].key ? (
+                                        {!isSelfFollowUpAllowed ? (
+                                            <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 p-4 rounded-xl mb-6 text-amber-800 dark:text-amber-300 text-sm font-bold flex items-center gap-2">
+                                                <span>🔒</span>
+                                                <span>تم إيقاف التسجيل الذاتي لنشاط الأسبوع الماضي لحسابك. يقوم أمين المرحلة بتسجيل المتابعة الأسبوعية لك.</span>
+                                            </div>
+                                        ) : selectedWeekKey === weeksList[0].key ? (
                                             !(new Date().getDay() === 5) && (
                                                 <div className="bg-amber-50 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/40 p-4 rounded-xl mb-6 text-amber-800 dark:text-amber-400 text-sm font-bold flex items-center gap-2">
                                                     <span>⚠️</span>
@@ -818,73 +784,95 @@ export default function ServantProfile() {
                                             </div>
                                         )}
 
-                                        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
-                                    {/* 1. حضور الخدمة */}
-                                    <label className={`flex items-center gap-3 p-4 rounded-xl border transition-all cursor-pointer select-none ${
-                                        servant.weeklyFollowUp?.[selectedWeekKey]?.attendanceService
-                                        ? 'bg-emerald-50/50 border-emerald-200 dark:bg-emerald-950/20 dark:border-emerald-900/50 text-emerald-800 dark:text-emerald-400'
-                                        : 'bg-slate-50 border-slate-200 dark:bg-[#0f172a]/60 dark:border-slate-800 text-slate-600 dark:text-slate-400'
-                                    } ${!(selectedWeekKey === weeksList[0].key && new Date().getDay() === 5) ? 'opacity-60 cursor-not-allowed' : 'hover:scale-[1.01]'}`}>
-                                        <input 
-                                            type="checkbox"
-                                            checked={!!servant.weeklyFollowUp?.[selectedWeekKey]?.attendanceService}
-                                            onChange={() => (selectedWeekKey === weeksList[0].key && new Date().getDay() === 5) && handleToggleWeeklyFollowUp(selectedWeekKey, 'attendanceService', !!servant.weeklyFollowUp?.[selectedWeekKey]?.attendanceService)}
-                                            disabled={!(selectedWeekKey === weeksList[0].key && new Date().getDay() === 5)}
-                                            className="w-5 h-5 rounded text-blue-600 focus:ring-blue-500 border-slate-300 dark:border-slate-700 cursor-pointer disabled:cursor-not-allowed"
-                                        />
-                                        <span className="font-bold text-base">حضور الخدمة</span>
-                                    </label>
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4 mb-6">
+                                            {/* 1. حضور الخدمة */}
+                                            <label className={`flex items-center gap-3 p-4 rounded-xl border transition-all cursor-pointer select-none ${
+                                                servant.weeklyFollowUp?.[selectedWeekKey]?.attendanceService
+                                                ? 'bg-emerald-50/50 border-emerald-200 dark:bg-emerald-950/20 dark:border-emerald-900/50 text-emerald-800 dark:text-emerald-400'
+                                                : 'bg-slate-50 border-slate-200 dark:bg-[#0f172a]/60 dark:border-slate-800 text-slate-600 dark:text-slate-400'
+                                            } ${!(selectedWeekKey === weeksList[0].key && new Date().getDay() === 5 && isSelfFollowUpAllowed) ? 'opacity-60 cursor-not-allowed' : 'hover:scale-[1.01]'}`}>
+                                                <input
+                                                    type="checkbox"
+                                                    checked={!!servant.weeklyFollowUp?.[selectedWeekKey]?.attendanceService}
+                                                    onChange={() => (selectedWeekKey === weeksList[0].key && new Date().getDay() === 5 && isSelfFollowUpAllowed) && handleToggleWeeklyFollowUp(selectedWeekKey, 'attendanceService', !!servant.weeklyFollowUp?.[selectedWeekKey]?.attendanceService)}
+                                                    disabled={!(selectedWeekKey === weeksList[0].key && new Date().getDay() === 5 && isSelfFollowUpAllowed)}
+                                                    className="w-5 h-5 rounded text-blue-600 focus:ring-blue-500 border-slate-300 dark:border-slate-700 cursor-pointer disabled:cursor-not-allowed"
+                                                />
+                                                <span className="font-bold text-base">حضور الخدمة</span>
+                                            </label>
 
-                                    {/* 2. حضور القداس */}
-                                    <label className={`flex items-center gap-3 p-4 rounded-xl border transition-all cursor-pointer select-none ${
-                                        servant.weeklyFollowUp?.[selectedWeekKey]?.attendanceLiturgy
-                                        ? 'bg-emerald-50/50 border-emerald-200 dark:bg-emerald-950/20 dark:border-emerald-900/50 text-emerald-800 dark:text-emerald-400'
-                                        : 'bg-slate-50 border-slate-200 dark:bg-[#0f172a]/60 dark:border-slate-800 text-slate-600 dark:text-slate-400'
-                                    } ${!(selectedWeekKey === weeksList[0].key && new Date().getDay() === 5) ? 'opacity-60 cursor-not-allowed' : 'hover:scale-[1.01]'}`}>
-                                        <input 
-                                            type="checkbox"
-                                            checked={!!servant.weeklyFollowUp?.[selectedWeekKey]?.attendanceLiturgy}
-                                            onChange={() => (selectedWeekKey === weeksList[0].key && new Date().getDay() === 5) && handleToggleWeeklyFollowUp(selectedWeekKey, 'attendanceLiturgy', !!servant.weeklyFollowUp?.[selectedWeekKey]?.attendanceLiturgy)}
-                                            disabled={!(selectedWeekKey === weeksList[0].key && new Date().getDay() === 5)}
-                                            className="w-5 h-5 rounded text-blue-600 focus:ring-blue-500 border-slate-300 dark:border-slate-700 cursor-pointer disabled:cursor-not-allowed"
-                                        />
-                                        <span className="font-bold text-base">حضور القداس</span>
-                                    </label>
+                                            {/* 2. حضور القداس */}
+                                            <label className={`flex items-center gap-3 p-4 rounded-xl border transition-all cursor-pointer select-none ${
+                                                servant.weeklyFollowUp?.[selectedWeekKey]?.attendanceLiturgy
+                                                ? 'bg-emerald-50/50 border-emerald-200 dark:bg-emerald-950/20 dark:border-emerald-900/50 text-emerald-800 dark:text-emerald-400'
+                                                : 'bg-slate-50 border-slate-200 dark:bg-[#0f172a]/60 dark:border-slate-800 text-slate-600 dark:text-slate-400'
+                                            } ${!(selectedWeekKey === weeksList[0].key && new Date().getDay() === 5 && isSelfFollowUpAllowed) ? 'opacity-60 cursor-not-allowed' : 'hover:scale-[1.01]'}`}>
+                                                <input
+                                                    type="checkbox"
+                                                    checked={!!servant.weeklyFollowUp?.[selectedWeekKey]?.attendanceLiturgy}
+                                                    onChange={() => (selectedWeekKey === weeksList[0].key && new Date().getDay() === 5 && isSelfFollowUpAllowed) && handleToggleWeeklyFollowUp(selectedWeekKey, 'attendanceLiturgy', !!servant.weeklyFollowUp?.[selectedWeekKey]?.attendanceLiturgy)}
+                                                    disabled={!(selectedWeekKey === weeksList[0].key && new Date().getDay() === 5 && isSelfFollowUpAllowed)}
+                                                    className="w-5 h-5 rounded text-blue-600 focus:ring-blue-500 border-slate-300 dark:border-slate-700 cursor-pointer disabled:cursor-not-allowed"
+                                                />
+                                                <span className="font-bold text-base">حضور القداس</span>
+                                            </label>
 
-                                    {/* 3. حضور اجتماع الخدام */}
-                                    <label className={`flex items-center gap-3 p-4 rounded-xl border transition-all cursor-pointer select-none ${
-                                        servant.weeklyFollowUp?.[selectedWeekKey]?.attendanceMeeting
-                                        ? 'bg-emerald-50/50 border-emerald-200 dark:bg-emerald-950/20 dark:border-emerald-900/50 text-emerald-800 dark:text-emerald-400'
-                                        : 'bg-slate-50 border-slate-200 dark:bg-[#0f172a]/60 dark:border-slate-800 text-slate-600 dark:text-slate-400'
-                                    } ${!(selectedWeekKey === weeksList[0].key && new Date().getDay() === 5) ? 'opacity-60 cursor-not-allowed' : 'hover:scale-[1.01]'}`}>
-                                        <input 
-                                            type="checkbox"
-                                            checked={!!servant.weeklyFollowUp?.[selectedWeekKey]?.attendanceMeeting}
-                                            onChange={() => (selectedWeekKey === weeksList[0].key && new Date().getDay() === 5) && handleToggleWeeklyFollowUp(selectedWeekKey, 'attendanceMeeting', !!servant.weeklyFollowUp?.[selectedWeekKey]?.attendanceMeeting)}
-                                            disabled={!(selectedWeekKey === weeksList[0].key && new Date().getDay() === 5)}
-                                            className="w-5 h-5 rounded text-blue-600 focus:ring-blue-500 border-slate-300 dark:border-slate-700 cursor-pointer disabled:cursor-not-allowed"
-                                        />
-                                        <span className="font-bold text-base">حضور اجتماع الخدام</span>
-                                    </label>
+                                            {/* 3. حضور اجتماع الخدام */}
+                                            <label className={`flex items-center gap-3 p-4 rounded-xl border transition-all cursor-pointer select-none ${
+                                                servant.weeklyFollowUp?.[selectedWeekKey]?.attendanceMeeting
+                                                ? 'bg-emerald-50/50 border-emerald-200 dark:bg-emerald-950/20 dark:border-emerald-900/50 text-emerald-800 dark:text-emerald-400'
+                                                : 'bg-slate-50 border-slate-200 dark:bg-[#0f172a]/60 dark:border-slate-800 text-slate-600 dark:text-slate-400'
+                                            } ${!(selectedWeekKey === weeksList[0].key && new Date().getDay() === 5 && isSelfFollowUpAllowed) ? 'opacity-60 cursor-not-allowed' : 'hover:scale-[1.01]'}`}>
+                                                <input
+                                                    type="checkbox"
+                                                    checked={!!servant.weeklyFollowUp?.[selectedWeekKey]?.attendanceMeeting}
+                                                    onChange={() => (selectedWeekKey === weeksList[0].key && new Date().getDay() === 5 && isSelfFollowUpAllowed) && handleToggleWeeklyFollowUp(selectedWeekKey, 'attendanceMeeting', !!servant.weeklyFollowUp?.[selectedWeekKey]?.attendanceMeeting)}
+                                                    disabled={!(selectedWeekKey === weeksList[0].key && new Date().getDay() === 5 && isSelfFollowUpAllowed)}
+                                                    className="w-5 h-5 rounded text-blue-600 focus:ring-blue-500 border-slate-300 dark:border-slate-700 cursor-pointer disabled:cursor-not-allowed"
+                                                />
+                                                <span className="font-bold text-base">حضور اجتماع الخدام</span>
+                                            </label>
 
-                                    {/* 4. التحضير */}
-                                    <label className={`flex items-center gap-3 p-4 rounded-xl border transition-all cursor-pointer select-none ${
-                                        servant.weeklyFollowUp?.[selectedWeekKey]?.preparation
-                                        ? 'bg-emerald-50/50 border-emerald-200 dark:bg-emerald-950/20 dark:border-emerald-900/50 text-emerald-800 dark:text-emerald-400'
-                                        : 'bg-slate-50 border-slate-200 dark:bg-[#0f172a]/60 dark:border-slate-800 text-slate-600 dark:text-slate-400'
-                                    } ${!(selectedWeekKey === weeksList[0].key) ? 'opacity-60 cursor-not-allowed' : 'hover:scale-[1.01]'}`}>
-                                        <input 
-                                            type="checkbox"
-                                            checked={!!servant.weeklyFollowUp?.[selectedWeekKey]?.preparation}
-                                            onChange={() => (selectedWeekKey === weeksList[0].key) && handleToggleWeeklyFollowUp(selectedWeekKey, 'preparation', !!servant.weeklyFollowUp?.[selectedWeekKey]?.preparation)}
-                                            disabled={!(selectedWeekKey === weeksList[0].key)}
-                                            className="w-5 h-5 rounded text-blue-600 focus:ring-blue-500 border-slate-300 dark:border-slate-700 cursor-pointer disabled:cursor-not-allowed"
-                                        />
-                                        <span className="font-bold text-base">التحضير للدرس</span>
-                                    </label>
-                                </div>
-                            </>
-                        )}
+                                            {/* 4. التحضير للدرس */}
+                                            <label className={`flex items-center gap-3 p-4 rounded-xl border transition-all cursor-pointer select-none ${
+                                                servant.weeklyFollowUp?.[selectedWeekKey]?.preparation
+                                                ? 'bg-emerald-50/50 border-emerald-200 dark:bg-emerald-950/20 dark:border-emerald-900/50 text-emerald-800 dark:text-emerald-400'
+                                                : 'bg-slate-50 border-slate-200 dark:bg-[#0f172a]/60 dark:border-slate-800 text-slate-600 dark:text-slate-400'
+                                            } ${!(selectedWeekKey === weeksList[0].key && isSelfFollowUpAllowed) ? 'opacity-60 cursor-not-allowed' : 'hover:scale-[1.01]'}`}>
+                                                <input
+                                                    type="checkbox"
+                                                    checked={!!servant.weeklyFollowUp?.[selectedWeekKey]?.preparation}
+                                                    onChange={() => (selectedWeekKey === weeksList[0].key && isSelfFollowUpAllowed) && handleToggleWeeklyFollowUp(selectedWeekKey, 'preparation', !!servant.weeklyFollowUp?.[selectedWeekKey]?.preparation)}
+                                                    disabled={!(selectedWeekKey === weeksList[0].key && isSelfFollowUpAllowed)}
+                                                    className="w-5 h-5 rounded text-blue-600 focus:ring-blue-500 border-slate-300 dark:border-slate-700 cursor-pointer disabled:cursor-not-allowed"
+                                                />
+                                                <span className="font-bold text-base">التحضير للدرس</span>
+                                            </label>
+                                        </div>
+
+                                        {/* زر/بنر التقرير الشامل مباشرة تحت خيار تحضير الدرس */}
+                                        <div className="bg-gradient-to-r from-blue-600 via-indigo-600 to-blue-700 rounded-2xl p-5 text-white shadow-md flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                                            <div className="flex items-center gap-3">
+                                                <div className="p-3 bg-white/15 rounded-2xl text-white">
+                                                    <ClipboardList size={26} />
+                                                </div>
+                                                <div>
+                                                    <h4 className="text-lg font-black text-white">سجل المتابعة والتقارير الشاملة لخدمتي</h4>
+                                                    <p className="text-blue-100 text-xs font-semibold mt-0.5">
+                                                        استعراض وتعديل الحضور والغياب الأسبوعي والشهري، تقييمك الذاتي، وتفاصيل نشاط الافتقاد
+                                                    </p>
+                                                </div>
+                                            </div>
+                                            <Link
+                                                to="/servant/reports"
+                                                className="shrink-0 inline-flex items-center gap-2 px-5 py-2.5 bg-white text-blue-700 hover:bg-blue-50 dark:bg-slate-900 dark:text-white dark:hover:bg-slate-800 rounded-xl font-black text-sm shadow-sm transition-all active:scale-95"
+                                            >
+                                                <span>عرض التقرير الشامل والمتابعة الذاتية</span>
+                                                <ChevronLeft size={18} />
+                                            </Link>
+                                        </div>
+                                    </>
+                                )}
                     </div>
 
                             <div className="bg-white dark:bg-[#1e293b] p-8 rounded-2xl shadow-md border border-slate-200 dark:border-slate-800">

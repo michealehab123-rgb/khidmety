@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect } from 'react';
-import { db, doc, collection, writeBatch } from '../firebase';
+import { db, doc, collection, writeBatch, increment, arrayUnion } from '../firebase';
 import { 
   X, Search, CheckCircle, AlertTriangle, XCircle, Calendar, 
   Sparkles, Users, AlertCircle, Filter, BellOff
@@ -9,11 +9,24 @@ import {
   calculateNameMatchScore 
 } from '../utils/arabicSearch';
 import { isStoreVisibleForStudent } from '../utils/storeConfig';
+import { getSafeClassId, calculateStreak, normalizeArabic } from '../utils/dashboardHelpers';
 import { logAuditEvent, AUDIT_CATEGORIES } from '../services/auditLogger';
 
-const getSafeClassId = (cls) => {
-  if (!cls) return 'default';
-  return cls.trim().replace(/[\/\s]/g, '_');
+const isValidFridayStr = (val) => {
+  if (!val) return false;
+  const match = String(val).trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return false;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const d = Number(match[3]);
+  const date = new Date(y, m - 1, d);
+  return (
+    !Number.isNaN(date.getTime()) &&
+    date.getFullYear() === y &&
+    date.getMonth() === m - 1 &&
+    date.getDate() === d &&
+    date.getDay() === 5
+  );
 };
 
 export default function BulkAttendanceModal({
@@ -142,9 +155,10 @@ export default function BulkAttendanceModal({
 
   const availableClasses = useMemo(() => {
     const classes = new Set();
+    const normFilter = normalizeArabic(stageFilter);
     students.forEach(s => {
-      const studentStage = (s.stage || s.schoolGrade || '').trim();
-      if (stageFilter === 'الكل' || studentStage === stageFilter.trim()) {
+      const studentStage = s.stage || s.schoolGrade || '';
+      if (stageFilter === 'الكل' || normalizeArabic(studentStage) === normFilter) {
         if (s.assignedClass && s.assignedClass.trim()) {
           classes.add(s.assignedClass.trim());
         }
@@ -155,9 +169,10 @@ export default function BulkAttendanceModal({
 
   // Candidates pool filtered by stage and multi-selected classes
   const candidateStudentsPool = useMemo(() => {
+    const normFilter = normalizeArabic(stageFilter);
     return students.filter(s => {
-      const studentStage = (s.stage || s.schoolGrade || '').trim();
-      if (stageFilter !== 'الكل' && studentStage !== stageFilter.trim()) {
+      const studentStage = s.stage || s.schoolGrade || '';
+      if (stageFilter !== 'الكل' && normalizeArabic(studentStage) !== normFilter) {
         return false;
       }
       if (selectedClasses.length > 0) {
@@ -186,12 +201,12 @@ export default function BulkAttendanceModal({
     if (!rawLine) return { nameText: '', pointsOverride: null };
 
     // Convert Arabic-Indic digits ٠-٩ to English 0-9
-    let normalized = rawLine.replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
+    const normalized = rawLine.replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
 
     // Trailing number e.g. "ميخائيل ايهاب 10" or "ميخائيل ايهاب +10" or "ميخائيل ايهاب (10)" or "ميخائيل ايهاب: 10"
-    const trailingMatch = normalized.match(/^(.*?)(?:\s*[\(\[\:\-+]?\s*(\d+)\s*[\)\]]?)\s*$/);
+    const trailingMatch = normalized.match(/^(.*?)(?:\s*[([:+-]?\s*(\d+)\s*[)\]]?)\s*$/);
     if (trailingMatch && trailingMatch[1].trim()) {
-      const namePart = trailingMatch[1].replace(/[\(\[\:\-+]$/, '').trim();
+      const namePart = trailingMatch[1].replace(/[([:+-]$/, '').trim();
       const pts = parseInt(trailingMatch[2], 10);
       if (namePart.length >= 2 && !isNaN(pts)) {
         return { nameText: namePart, pointsOverride: pts };
@@ -199,10 +214,10 @@ export default function BulkAttendanceModal({
     }
 
     // Leading number e.g. "10 ميخائيل ايهاب" or "+10 ميخائيل ايهاب"
-    const leadingMatch = normalized.match(/^\s*([\+]?\d+)\s*[\)\[\:\-+ ]?\s*(.*)$/);
+    const leadingMatch = normalized.match(/^\s*(\+?\d+)\s*[)[:+-]?\s*(.*)$/);
     if (leadingMatch && leadingMatch[2].trim()) {
       const pts = parseInt(leadingMatch[1], 10);
-      const namePart = leadingMatch[2].replace(/^[\)\[\:\-+]/, '').trim();
+      const namePart = leadingMatch[2].replace(/^[)[:+-]/, '').trim();
       if (namePart.length >= 2 && !isNaN(pts)) {
         return { nameText: namePart, pointsOverride: pts };
       }
@@ -348,6 +363,11 @@ export default function BulkAttendanceModal({
 
   // Bulk Submit to Firestore with Batch Chunking (Point 1 & Point 2)
   const handleSubmitBatch = async () => {
+    if (!isValidFridayStr(selectedDate)) {
+      alert('تنبيه: يجب اختيار يوم جمعة صالح فقط لتسجيل الحضور ⚠️');
+      return;
+    }
+
     const itemsToProcess = matchedItems.filter(item => 
       item.selectedStudentId && item.action !== 'skip'
     );
@@ -384,19 +404,14 @@ export default function BulkAttendanceModal({
           const historyRef = doc(collection(db, 'pointsHistory'));
 
           const pointsToAdd = Number(item.customPoints || 0);
-          const currentAttendance = student.attendance || [];
-          const currentLiturgy = student.liturgyAttendance || [];
+          const currentAttendance = Array.isArray(student.attendance) ? student.attendance : [];
+          const currentLiturgy = Array.isArray(student.liturgyAttendance) ? student.liturgyAttendance : [];
 
-          let newAttendance = currentAttendance;
-          if (item.action === 'mark' && !currentAttendance.includes(selectedDate)) {
-            newAttendance = [...currentAttendance, selectedDate];
-          }
+          const shouldMarkService = item.action === 'mark' && markService && !currentAttendance.includes(selectedDate);
+          const shouldMarkLiturgy = item.action === 'mark' && markLiturgy && !currentLiturgy.includes(selectedDate);
 
-          let newLiturgy = currentLiturgy;
-          if (item.action === 'mark' && markLiturgy && !currentLiturgy.includes(selectedDate)) {
-            newLiturgy = [...currentLiturgy, selectedDate];
-          }
-
+          const newAttendance = shouldMarkService ? [...currentAttendance, selectedDate] : currentAttendance;
+          const newLiturgy = shouldMarkLiturgy ? [...currentLiturgy, selectedDate] : currentLiturgy;
           const newPoints = (student.points || 0) + pointsToAdd;
 
           // Streak logic
@@ -405,40 +420,54 @@ export default function BulkAttendanceModal({
           let newStreak = student.attendanceStreak || 0;
           let newGifts = student.pendingGifts || 0;
 
-          if (consecutiveGiftEnabled && item.action === 'mark' && !currentAttendance.includes(selectedDate)) {
-            newStreak += 1;
-            if (newStreak > 0 && newStreak % 4 === 0) {
+          if (consecutiveGiftEnabled && shouldMarkService) {
+            const oldStreak = student.attendanceStreak || 0;
+            newStreak = calculateStreak(newAttendance);
+            if (newStreak > 0 && newStreak % 4 === 0 && newStreak > oldStreak) {
               newGifts += 1;
             }
           }
 
-          // 1. Update Student document
-          const studentUpdates = {
-            attendance: newAttendance,
-            liturgyAttendance: newLiturgy,
-            points: newPoints
-          };
-          if (consecutiveGiftEnabled && item.action === 'mark') {
-            studentUpdates.attendanceStreak = newStreak;
-            studentUpdates.pendingGifts = newGifts;
+          // 1. Update Student document atomically
+          const studentUpdates = {};
+          if (pointsToAdd > 0) {
+            studentUpdates.points = increment(pointsToAdd);
           }
-          batch.update(studentRef, studentUpdates);
+          if (shouldMarkService) {
+            studentUpdates.attendance = arrayUnion(selectedDate);
+            if (consecutiveGiftEnabled) {
+              studentUpdates.attendanceStreak = newStreak;
+              studentUpdates.pendingGifts = newGifts;
+            }
+          }
+          if (shouldMarkLiturgy) {
+            studentUpdates.liturgyAttendance = arrayUnion(selectedDate);
+          }
+          if (Object.keys(studentUpdates).length > 0) {
+            batch.update(studentRef, studentUpdates);
+          }
 
           // 2. Set Attendance Record document (Point 2: attendanceDate vs createdAt)
-          if (item.action === 'mark') {
-            batch.set(attendanceRef, {
+          if (item.action === 'mark' && (markService || markLiturgy)) {
+            const attendancePayload = {
               studentId: student.id,
               studentName: student.name,
+              class: student.assignedClass || '',
               assignedClass: student.assignedClass || '',
-              stage: student.stage || '',
+              stage: student.schoolGrade || student.stage || '',
               servantName,
               date: selectedDate, // attendanceDate
               attendedService: markService,
               attendedLiturgy: markLiturgy,
               pointsAdded: pointsToAdd,
               isLateAttendance: isLateMode,
+              updatedAt: new Date(),
               createdAt: new Date() // system timestamp
-            }, { merge: true });
+            };
+            if (markService) {
+              attendancePayload.status = 'present';
+            }
+            batch.set(attendanceRef, attendancePayload, { merge: true });
           }
 
           // 3. Set Points History document (Point 2: createdAt vs attendanceDate)
@@ -478,7 +507,7 @@ export default function BulkAttendanceModal({
       logAuditEvent({
         action: isLateMode ? 'رصد حضور متأخر' : 'رصد حضور جماعي',
         category: AUDIT_CATEGORIES.ATTENDANCE,
-        details: `تم رصد حضور عدد (${rows.filter(r => r.action === 'mark').length}) مخدوم لتاريخ (${selectedDate}) بواسطة (${servantName})`,
+        details: `تم رصد حضور عدد (${itemsToProcess.filter(r => r.action === 'mark').length}) مخدوم لتاريخ (${selectedDate}) بواسطة (${servantName})`,
         targetName: selectedDate,
         performerName: servantName
       });
@@ -571,12 +600,13 @@ export default function BulkAttendanceModal({
                         const val = e.target.value;
                         setSelectedDate(val);
                         if (val) {
-                          const d = new Date(val);
-                          if (d.getDay() !== 5) {
+                          if (!isValidFridayStr(val)) {
                             setDateErrorMsg('تنبيه: يجب اختيار يوم جمعة فقط ⚠️');
                           } else {
                             setDateErrorMsg('');
                           }
+                        } else {
+                          setDateErrorMsg('');
                         }
                       }}
                       className="mt-2 w-full p-2 bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-bold"
@@ -934,7 +964,7 @@ export default function BulkAttendanceModal({
             {!analysisStep ? (
               <button
                 onClick={handleAnalyzeNames}
-                disabled={!rawInputText.trim()}
+                disabled={!rawInputText.trim() || !isValidFridayStr(selectedDate)}
                 className="py-2.5 px-6 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-sm transition-all shadow-md shadow-blue-500/20 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer flex items-center gap-2"
               >
                 <Search size={16} />

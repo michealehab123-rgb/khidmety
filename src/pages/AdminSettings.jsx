@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { 
   Building2, 
   Lock, 
@@ -6,14 +7,50 @@ import {
   ShieldAlert, 
   SlidersHorizontal,
   Sparkles,
-  History
+  History,
+  Loader2
 } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
 import AdvancedSettingsTab from '../components/AdvancedSettingsTab';
 import AuditLogTab from '../components/AuditLogTab';
 
 export default function AdminSettings() {
+  const { isGeneralAdmin, loading } = useAuth();
+  const navigate = useNavigate();
   // Active Navigation Tab: 'general' | 'audit' | 'locks' | 'cleanup' | 'danger'
   const [activeTab, setActiveTab] = useState('general');
+
+  if (loading) {
+    return (
+      <div className="flex flex-col items-center justify-center min-h-[60vh] gap-3" dir="rtl">
+        <Loader2 size={28} className="animate-spin text-blue-600" />
+        <p className="text-sm font-bold text-slate-500 dark:text-slate-400">جاري التحقق من الصلاحيات...</p>
+      </div>
+    );
+  }
+
+  if (!isGeneralAdmin) {
+    return (
+      <div className="max-w-lg mx-auto px-4 py-16 text-center" dir="rtl">
+        <div className="bg-white dark:bg-[#1e293b] border border-rose-200 dark:border-rose-900/40 rounded-3xl p-8 shadow-sm space-y-4">
+          <div className="w-16 h-16 mx-auto rounded-2xl bg-rose-100 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 flex items-center justify-center">
+            <ShieldAlert size={32} />
+          </div>
+          <h2 className="text-xl font-black text-slate-900 dark:text-white">غير مصرح بالوصول لإعدادات المنصة العامة</h2>
+          <p className="text-sm font-bold text-slate-500 dark:text-slate-400">
+            هذه اللوحة مخصصة للأمين العام فقط لحماية بيانات المنصة والصفحات.
+          </p>
+          <button
+            type="button"
+            onClick={() => navigate('/admin')}
+            className="px-6 py-2.5 bg-blue-600 hover:bg-blue-700 text-white text-sm font-black rounded-xl shadow transition cursor-pointer"
+          >
+            العودة إلى لوحة التحكم
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   const TABS = [
     {

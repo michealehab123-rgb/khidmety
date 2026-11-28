@@ -1,67 +1,52 @@
 import { createContext, useState, useContext, useEffect } from 'react';
-import { 
-    db, 
-    serverTimestamp, 
-    collection, 
-    onSnapshot, 
-    query, 
-    where, 
-    doc, 
-    runTransaction, 
+import {
+    db,
+    serverTimestamp,
+    collection,
+    onSnapshot,
+    query,
+    where,
+    doc,
+    runTransaction,
     increment,
-    setDoc,
-    deleteDoc,
     getDocs,
     writeBatch
 } from '../firebase';
+import { useAuth } from './AuthContext';
 
 const CartContext = createContext();
 
+// eslint-disable-next-line react-refresh/only-export-components
 export const useCart = () => useContext(CartContext);
 
 export const CartProvider = ({ children }) => {
-    const [cart, setCart] = useState([]);
-    const [loading, setLoading] = useState(true);
-    const [studentId, setStudentId] = useState(localStorage.getItem('studentId'));
+    const { studentId } = useAuth();
+    const [cartState, setCartState] = useState({ forStudentId: null, items: [] });
+
+    const cart = studentId && cartState.forStudentId === studentId ? cartState.items : [];
+    const loading = Boolean(studentId) && cartState.forStudentId !== studentId;
 
     useEffect(() => {
-        // Handle changes to localStorage studentId (e.g. from login/logout)
-        const handleSync = () => {
-            const sid = localStorage.getItem('studentId');
-            if (sid !== studentId) {
-                setStudentId(sid);
-            }
-        };
-
-        window.addEventListener('storage', handleSync);
-        // Fallback for same-window updates during navigate()
-        const syncInterval = setInterval(handleSync, 1000);
-
-        if (!studentId) {
-            setCart([]);
-            setLoading(false);
-            return () => {
-                window.removeEventListener('storage', handleSync);
-                clearInterval(syncInterval);
-            };
-        }
+        if (!studentId) return undefined;
 
         // Listen to student's cart in Firestore
         const q = query(collection(db, 'carts'), where('studentId', '==', studentId));
-        const unsubscribe = onSnapshot(q, (snapshot) => {
-            const items = snapshot.docs.map(doc => ({ 
-                cartDocId: doc.id, 
-                ...doc.data() 
-            }));
-            setCart(items);
-            setLoading(false);
-        });
+        const unsubscribe = onSnapshot(
+            q,
+            (snapshot) => {
+                const items = snapshot.docs.map((docSnap) => ({
+                    cartDocId: docSnap.id,
+                    ...docSnap.data()
+                }));
+                setCartState({ forStudentId: studentId, items });
+            },
+            (err) => {
+                console.error('Cart listener error:', err);
+                setCartState({ forStudentId: studentId, items: [] });
+            }
+        );
 
-        return () => {
-            unsubscribe();
-            window.removeEventListener('storage', handleSync);
-            clearInterval(syncInterval);
-        };
+        return () => unsubscribe();
     }, [studentId]);
 
     const addToCart = async (product, quantity) => {
@@ -74,7 +59,7 @@ export const CartProvider = ({ children }) => {
 
                 if (!productSnap.exists()) throw new Error("المنتج غير موجود");
 
-                const currentStock = productSnap.data().stock || 0;
+                const currentStock = Number(productSnap.data().stock) || 0;
                 if (currentStock < quantity) throw new Error("الكمية المطلوبة غير متوفرة في المخزن");
 
                 // Check if already in cart to update existing or add new
@@ -121,13 +106,21 @@ export const CartProvider = ({ children }) => {
                 const cartRef = doc(db, 'carts', cartDocId);
                 const productRef = doc(db, 'products', productId);
 
+                const cartSnap = await transaction.get(cartRef);
+                if (!cartSnap.exists()) return;
+
+                const qtyToRefund = Number(cartSnap.data().quantity ?? currentQuantity) || 0;
+                const productSnap = qtyToRefund > 0 ? await transaction.get(productRef) : null;
+
                 // Delete from cart
                 transaction.delete(cartRef);
 
-                // Return to stock
-                transaction.update(productRef, {
-                    stock: increment(currentQuantity)
-                });
+                // Return to stock only if product still exists
+                if (productSnap && productSnap.exists() && qtyToRefund > 0) {
+                    transaction.update(productRef, {
+                        stock: increment(qtyToRefund)
+                    });
+                }
             });
         } catch (error) {
             console.error("Remove from cart failed:", error);
@@ -137,21 +130,33 @@ export const CartProvider = ({ children }) => {
     const updateQuantity = async (productId, newQuantity, oldQuantity) => {
         if (!studentId) return;
         if (newQuantity <= 0) {
-            removeFromCart(productId, oldQuantity);
+            await removeFromCart(productId, oldQuantity);
             return;
         }
-
-        const diff = newQuantity - oldQuantity;
 
         try {
             await runTransaction(db, async (transaction) => {
                 const productRef = doc(db, 'products', productId);
                 const cartDocId = `${studentId}_${productId}`;
                 const cartRef = doc(db, 'carts', cartDocId);
-                
-                const productSnap = await transaction.get(productRef);
-                const currentStock = productSnap.data().stock || 0;
 
+                const [cartSnap, productSnap] = await Promise.all([
+                    transaction.get(cartRef),
+                    transaction.get(productRef)
+                ]);
+
+                if (!cartSnap.exists()) {
+                    throw new Error("المنتج غير موجود في السلة");
+                }
+                if (!productSnap.exists()) {
+                    throw new Error("المنتج لم يعد متوفراً في المتجر");
+                }
+
+                const authoritativeOldQty = Number(cartSnap.data().quantity ?? oldQuantity) || 0;
+                const diff = newQuantity - authoritativeOldQty;
+                if (diff === 0) return;
+
+                const currentStock = Number(productSnap.data().stock) || 0;
                 if (diff > 0 && currentStock < diff) {
                     throw new Error("لا توجد كمية كافية في المخزن");
                 }
@@ -179,7 +184,7 @@ export const CartProvider = ({ children }) => {
             const q = query(collection(db, 'carts'), where('studentId', '==', studentId));
             const snapshot = await getDocs(q);
             const batch = writeBatch(db);
-            snapshot.docs.forEach(doc => batch.delete(doc.ref));
+            snapshot.docs.forEach(docSnap => batch.delete(docSnap.ref));
             await batch.commit();
         } catch (error) {
             console.error("Clear cart failed:", error);

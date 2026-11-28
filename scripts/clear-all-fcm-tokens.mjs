@@ -1,40 +1,55 @@
 ﻿/**
  * clear-all-fcm-tokens.mjs
  * -----------------------------------------------------------------
- * سكريبت لمسح جميع توكنات FCM من جداول servants و students
- * في Firestore علشان نبدأ من نظافة.
+ * سكريبت إداري لمسح جميع توكنات FCM من جداول servants و students
+ * في Firestore باستخدام صلاحيات Firebase Admin SDK.
  *
  * تشغيل:  node scripts/clear-all-fcm-tokens.mjs
  * -----------------------------------------------------------------
  */
 
-import { initializeApp } from 'firebase/app';
-import { getFirestore, collection, getDocs, updateDoc, doc, deleteField } from 'firebase/firestore';
+import { readFileSync, existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const firebaseConfig = {
-  apiKey: "AIzaSyD5j3-Gvs3fBkbkFCQypFQ4uZBB3nhAWeI",
-  authDomain: "sunday-school-1ecad.firebaseapp.com",
-  projectId: "sunday-school-1ecad",
-  storageBucket: "sunday-school-1ecad.firebasestorage.app",
-  messagingSenderId: "226413393015",
-  appId: "1:226413393015:web:c6dde83def51958b748272",
-};
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const requireFromServer = createRequire(new URL('../server/package.json', import.meta.url));
 
-const app = initializeApp(firebaseConfig);
-const db = getFirestore(app);
+const { initializeApp, cert } = requireFromServer('firebase-admin/app');
+const { getFirestore, FieldValue } = requireFromServer('firebase-admin/firestore');
+
+function loadServiceAccount() {
+  if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+    return JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+  }
+
+  const saPath = path.resolve(__dirname, '../server/service-account.json');
+  if (existsSync(saPath)) {
+    return JSON.parse(readFileSync(saPath, 'utf-8'));
+  }
+
+  throw new Error(
+    'Missing Firebase Admin credentials. Set FIREBASE_SERVICE_ACCOUNT env var or place service-account.json in server/.'
+  );
+}
+
+const serviceAccount = loadServiceAccount();
+initializeApp({ credential: cert(serviceAccount) });
+const db = getFirestore();
 
 async function clearTokensInCollection(collectionName) {
   console.log(`\n[Scanning] collection: ${collectionName}`);
-  const snapshot = await getDocs(collection(db, collectionName));
+  const snapshot = await db.collection(collectionName).get();
   let cleared = 0;
 
   for (const docSnap of snapshot.docs) {
     const data = docSnap.data();
-    const hasTokens = data.fcmTokens || data.fcmToken;
+    const hasTokens = Boolean(data.fcmTokens || data.fcmToken);
     if (hasTokens) {
-      await updateDoc(doc(db, collectionName, docSnap.id), {
-        fcmTokens: deleteField(),
-        fcmToken: deleteField(),
+      await docSnap.ref.update({
+        fcmTokens: FieldValue.delete(),
+        fcmToken: FieldValue.delete(),
       });
       console.log(`  [OK] Cleared: ${docSnap.id} (${data.name || data.email || 'no name'})`);
       cleared++;
@@ -51,7 +66,7 @@ async function clearTokensInCollection(collectionName) {
     console.log('\n[SUCCESS] All FCM tokens cleared! Ready for a clean start.\n');
     process.exit(0);
   } catch (err) {
-    console.error('[ERROR] Could not clear tokens:', err);
+    console.error('[ERROR] Could not clear tokens:', err.message || err);
     process.exit(1);
   }
 })();

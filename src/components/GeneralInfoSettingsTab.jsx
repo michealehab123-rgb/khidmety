@@ -19,6 +19,8 @@ import {
   MessageCircle
 } from 'lucide-react';
 import { db, doc, getDoc, setDoc } from '../firebase';
+import { useAuth } from '../context/AuthContext';
+import { logAuditEvent, AUDIT_CATEGORIES } from '../services/auditLogger';
 
 const CURRENT_YEAR = new Date().getFullYear();
 const ACADEMIC_YEARS = Array.from({ length: 5 }, (_, i) => {
@@ -27,6 +29,62 @@ const ACADEMIC_YEARS = Array.from({ length: 5 }, (_, i) => {
 });
 
 const IMGBB_API_KEY = import.meta.env.VITE_IMGBB_API_KEY || '';
+
+const sanitizeExternalUrl = (raw) => {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (/^(javascript|data|vbscript):/i.test(trimmed)) return '';
+  if (/^(https?:\/\/|mailto:|tel:|\/)/i.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
+};
+
+const sanitizeWhatsAppUrl = (raw) => {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (/^(javascript|data|vbscript):/i.test(trimmed)) return '';
+  const digits = trimmed.replace(/\D/g, '');
+  if (!/[a-zA-Z]/.test(trimmed) && digits.length >= 8) {
+    const waDigits = digits.startsWith('01') && digits.length === 11
+      ? `2${digits}`
+      : digits.startsWith('0020')
+      ? digits.slice(2)
+      : digits;
+    return `https://wa.me/${waDigits}`;
+  }
+  return sanitizeExternalUrl(trimmed);
+};
+
+const compressLogoToDataUrl = (file, maxWidth = 320, maxHeight = 320) => {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.readAsDataURL(file);
+    reader.onload = (event) => {
+      const img = new window.Image();
+      img.src = event.target.result;
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        let width = img.width;
+        let height = img.height;
+        if (width > height) {
+          if (width > maxWidth) {
+            height = Math.round((height * maxWidth) / width);
+            width = maxWidth;
+          }
+        } else if (height > maxHeight) {
+          width = Math.round((width * maxHeight) / height);
+          height = maxHeight;
+        }
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL('image/png'));
+      };
+      img.onerror = (err) => reject(err);
+    };
+    reader.onerror = (err) => reject(err);
+  });
+};
 
 const DEFAULT_INFO = {
   churchName: '',
@@ -46,10 +104,11 @@ const DEFAULT_SOCIAL = {
 };
 
 export default function GeneralInfoSettingsTab() {
+  const { isGeneralAdmin, servant, user } = useAuth();
   // ── General Info State ──
   const [info, setInfo] = useState(DEFAULT_INFO);
   const [social, setSocial] = useState(DEFAULT_SOCIAL);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(Boolean(isGeneralAdmin));
   const [savingInfo, setSavingInfo] = useState(false);
   const [savingSocial, setSavingSocial] = useState(false);
   const [infoMsg, setInfoMsg] = useState(null);
@@ -63,6 +122,7 @@ export default function GeneralInfoSettingsTab() {
 
   // ── Fetch settings/general_info on mount ──
   useEffect(() => {
+    if (!isGeneralAdmin) return;
     const fetchSettings = async () => {
       try {
         const docSnap = await getDoc(doc(db, 'settings', 'general_info'));
@@ -70,7 +130,7 @@ export default function GeneralInfoSettingsTab() {
           const data = docSnap.data();
           setInfo({
             churchName: data.churchName || '',
-            schoolName: data.schoolName || '',
+            schoolName: data.schoolName || data.serviceName || '',
             academicYear: data.academicYear || DEFAULT_INFO.academicYear,
             logoUrl: data.logoUrl || '',
           });
@@ -100,11 +160,11 @@ export default function GeneralInfoSettingsTab() {
       }
     };
     fetchSettings();
-  }, []);
+  }, [isGeneralAdmin]);
 
-  // ── Upload logo to imgbb ──
+  // ── Upload logo to imgbb (with compressed Data-URL fallback if API key is unset) ──
   const handleLogoUpload = async (file) => {
-    if (!file) return;
+    if (!isGeneralAdmin || !file) return;
     if (!file.type.startsWith('image/')) {
       setInfoMsg({ type: 'error', text: 'يرجى اختيار ملف صورة صالحة 🖼️' });
       return;
@@ -115,30 +175,36 @@ export default function GeneralInfoSettingsTab() {
     }
 
     setLogoUploading(true);
-    setInfoMsg({ type: 'info', text: 'جاري رفع الشعار على imgbb...' });
+    setInfoMsg({ type: 'info', text: IMGBB_API_KEY ? 'جاري رفع الشعار على imgbb...' : 'جاري ضغط وتجهيز الشعار محلياً...' });
 
     try {
-      const formData = new FormData();
-      formData.append('image', file);
+      let uploadedUrl = '';
 
-      const response = await fetch(
-        `https://api.imgbb.com/1/upload?key=${IMGBB_API_KEY}`,
-        { method: 'POST', body: formData }
-      );
+      if (IMGBB_API_KEY) {
+        const formData = new FormData();
+        formData.append('image', file);
 
-      const result = await response.json();
+        const response = await fetch(
+          `https://api.imgbb.com/1/upload?key=${IMGBB_API_KEY}`,
+          { method: 'POST', body: formData }
+        );
 
-      if (result.success) {
-        const uploadedUrl = result.data.url;
-        setInfo(prev => ({ ...prev, logoUrl: uploadedUrl }));
-        setLogoPreview(uploadedUrl);
-        setShowLogoPreview(true);
-        setInfoMsg({ type: 'success', text: 'تم رفع الشعار بنجاح! اضغط "حفظ الهوية" لتأكيد التغييرات ✅' });
+        const result = await response.json();
+        if (result.success) {
+          uploadedUrl = result.data.url;
+        } else {
+          throw new Error(result.error?.message || 'فشل رفع الصورة على imgbb');
+        }
       } else {
-        throw new Error(result.error?.message || 'فشل رفع الصورة على imgbb');
+        uploadedUrl = await compressLogoToDataUrl(file, 320, 320);
       }
+
+      setInfo(prev => ({ ...prev, logoUrl: uploadedUrl }));
+      setLogoPreview(uploadedUrl);
+      setShowLogoPreview(true);
+      setInfoMsg({ type: 'success', text: 'تم تجهيز الشعار بنجاح! اضغط "حفظ الهوية العامة" لتأكيد التغييرات ✅' });
     } catch (err) {
-      console.error('imgbb upload error:', err);
+      console.error('Logo upload error:', err);
       setInfoMsg({ type: 'error', text: `فشل رفع الشعار: ${err.message}` });
     } finally {
       setLogoUploading(false);
@@ -148,14 +214,32 @@ export default function GeneralInfoSettingsTab() {
 
   // ── Save General Info ──
   const handleSaveInfo = async () => {
-    if (savingInfo) return;
+    if (!isGeneralAdmin || savingInfo) return;
     setSavingInfo(true);
     setInfoMsg({ type: 'info', text: 'جاري حفظ الإعدادات العامة...' });
     try {
+      const cleanedChurchName = info.churchName.trim();
+      const cleanedSchoolName = info.schoolName.trim();
+      const cleanedLogoUrl = /^(javascript|vbscript):/i.test(info.logoUrl.trim()) ? '' : info.logoUrl.trim();
+
       await setDoc(doc(db, 'settings', 'general_info'), {
-        ...info,
+        churchName: cleanedChurchName,
+        schoolName: cleanedSchoolName,
+        serviceName: cleanedSchoolName,
+        academicYear: info.academicYear,
+        logoUrl: cleanedLogoUrl,
         updatedAt: new Date().toISOString(),
       }, { merge: true });
+
+      logAuditEvent({
+        action: 'تحديث الهوية العامة للمنصة',
+        category: AUDIT_CATEGORIES.SETTINGS,
+        details: `الكنيسة: ${cleanedChurchName || '—'} | الخدمة: ${cleanedSchoolName || '—'} | العام: ${info.academicYear}`,
+        performerName: servant?.name || user?.email || 'الأمين العام',
+        performerId: servant?.id || user?.uid || 'admin',
+        performerRole: 'أمين عام'
+      });
+
       setInfoMsg({ type: 'success', text: 'تم حفظ الهوية العامة للمنصة بنجاح! ✅' });
     } catch (err) {
       console.error('Error saving general info:', err);
@@ -217,7 +301,7 @@ export default function GeneralInfoSettingsTab() {
 
   // ── Save Social Links ──
   const handleSaveSocial = async () => {
-    if (savingSocial) return;
+    if (!isGeneralAdmin || savingSocial) return;
     setSavingSocial(true);
     setSocialMsg({ type: 'info', text: 'جاري حفظ لينكات التواصل...' });
     try {
@@ -226,25 +310,38 @@ export default function GeneralInfoSettingsTab() {
         .map(p => ({ ...p, title: p.title?.trim() || 'هاتف الكنيسة', number: p.number?.trim() || '' }))
         .filter(p => Boolean(p.number));
 
-      // Filter out empty whatsapp items
+      // Filter and sanitize whatsapp items
       const cleanWhatsApp = social.whatsappLinks
-        .map(w => ({ ...w, title: w.title?.trim() || 'واتساب الكنيسة', url: w.url?.trim() || '' }))
+        .map(w => ({ ...w, title: w.title?.trim() || 'واتساب الكنيسة', url: sanitizeWhatsAppUrl(w.url) }))
         .filter(w => Boolean(w.url));
 
+      const sanitizedLinks = {
+        facebook: sanitizeExternalUrl(social.facebook),
+        youtube: sanitizeExternalUrl(social.youtube),
+        instagram: sanitizeExternalUrl(social.instagram),
+        website: sanitizeExternalUrl(social.website),
+        mapsUrl: sanitizeExternalUrl(social.mapsUrl),
+        phoneNumbers: cleanPhones,
+        whatsappLinks: cleanWhatsApp,
+        // Backward compatibility: first whatsapp link
+        whatsapp: cleanWhatsApp[0]?.url || '',
+      };
+
       await setDoc(doc(db, 'settings', 'general_info'), {
-        socialLinks: {
-          facebook: social.facebook.trim(),
-          youtube: social.youtube.trim(),
-          instagram: social.instagram.trim(),
-          website: social.website.trim(),
-          mapsUrl: social.mapsUrl.trim(),
-          phoneNumbers: cleanPhones,
-          whatsappLinks: cleanWhatsApp,
-          // Backward compatibility: first whatsapp link
-          whatsapp: cleanWhatsApp[0]?.url || '',
-        },
+        socialLinks: sanitizedLinks,
         updatedAt: new Date().toISOString(),
       }, { merge: true });
+
+      setSocial(sanitizedLinks);
+      logAuditEvent({
+        action: 'تحديث روابط وأرقام التواصل للكنيسة',
+        category: AUDIT_CATEGORIES.SETTINGS,
+        details: `عدد الهواتف: ${cleanPhones.length} | روابط واتساب: ${cleanWhatsApp.length}`,
+        performerName: servant?.name || user?.email || 'الأمين العام',
+        performerId: servant?.id || user?.uid || 'admin',
+        performerRole: 'أمين عام'
+      });
+
       setSocialMsg({ type: 'success', text: 'تم حفظ لينكات التواصل بنجاح! ستظهر فوراً في القائمة الجانبية (التلات شرط) 🌐✅' });
     } catch (err) {
       console.error('Error saving social links:', err);
@@ -253,6 +350,12 @@ export default function GeneralInfoSettingsTab() {
       setSavingSocial(false);
     }
   };
+
+  if (!isGeneralAdmin) return null;
+
+  const yearOptions = info.academicYear && !ACADEMIC_YEARS.includes(info.academicYear)
+    ? [info.academicYear, ...ACADEMIC_YEARS]
+    : ACADEMIC_YEARS;
 
   const inputClass =
     'w-full bg-slate-50 dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-sm font-bold transition-colors';
@@ -322,7 +425,7 @@ export default function GeneralInfoSettingsTab() {
               onChange={e => setInfo(prev => ({ ...prev, academicYear: e.target.value }))}
               className={inputClass}
             >
-              {ACADEMIC_YEARS.map(y => (
+              {yearOptions.map(y => (
                 <option key={y} value={y}>{y}</option>
               ))}
             </select>

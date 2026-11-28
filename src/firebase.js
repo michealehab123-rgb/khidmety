@@ -28,7 +28,7 @@ import {
   deleteField
 } from "firebase/firestore";
 // 👇 ضفنا الإضافات دي هنا عشان المتصفح يفضل فاكر حساب الخادم وما يخرجش أوتوماتيك
-import { getAuth, setPersistence, browserLocalPersistence } from "firebase/auth";
+import { getAuth } from "firebase/auth";
 import { getAnalytics, isSupported } from "firebase/analytics";
 
 const firebaseConfig = {
@@ -43,10 +43,9 @@ const firebaseConfig = {
 
 // 1. تهيئة التطبيق والأنااليتكس بشكل آمن
 const app = initializeApp(firebaseConfig);
-let analytics = null;
 if (typeof window !== 'undefined') {
   isSupported().then((supported) => {
-    if (supported) analytics = getAnalytics(app);
+    if (supported) getAnalytics(app);
   }).catch(() => {});
 }
 

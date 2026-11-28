@@ -1,9 +1,11 @@
-import { useState, useEffect, useMemo } from 'react';
-import { db, collection, query, where, onSnapshot, deleteDoc, addDoc, limit, doc, updateDoc, setDoc, getDocs } from '../firebase';
+import { useState, useEffect, useMemo, useRef } from 'react';
+import { db, collection, query, onSnapshot, deleteDoc, addDoc, limit, doc, updateDoc, setDoc } from '../firebase';
 import { useAuth } from '../context/AuthContext';
+import AiAssistantTab from '../components/AiAssistantTab';
+import { DEFAULT_COPTIC_SOURCES } from '../services/aiAssistantService';
 import { 
-    Sparkles, Clock, Check, List, Trash2, MessageSquare, Info, AlertCircle, Plus, Send, X, Ban, Search, ShieldAlert, PhoneOff, Edit3, CheckCircle, History, FileText, CheckCircle2, Link as LinkIcon, AlertTriangle, Wrench, Building2, Laptop, RotateCcw,
-    Key, Users, Smartphone, Copy, ShieldCheck, ToggleLeft, ToggleRight, Eye, RefreshCw, Lock, HelpCircle
+    Sparkles, Clock, Check, List, Trash2, MessageSquare, Info, AlertCircle, Plus, Send, X, Ban, Search, ShieldAlert, PhoneOff, Edit3, CheckCircle, History, FileText, CheckCircle2, Link as LinkIcon, Wrench, Building2, Laptop, RotateCcw,
+    Key, Users, Smartphone, Copy, ToggleLeft, ToggleRight, RefreshCw, BookOpen, Upload, ExternalLink, Globe
 } from 'lucide-react';
 
 const DEFAULT_PARENT_BOT_CONFIG = {
@@ -15,10 +17,12 @@ const DEFAULT_PARENT_BOT_CONFIG = {
 };
 
 export default function AiDashboard() {
-    const { servant } = useAuth();
+    const { servant, isGeneralAdmin } = useAuth();
+    const seededSafetyRef = useRef(false);
+    const seededCopticRef = useRef(false);
 
-    // Active Sub-Tab: 'review' | 'kb' | 'history' | 'blocked' | 'parent_bot'
-    const [subTab, setSubTab] = useState('review');
+    // Active Sub-Tab: 'assistant' | 'review' | 'kb' | 'history' | 'blocked' | 'parent_bot'
+    const [subTab, setSubTab] = useState('assistant');
 
     // Review Sub-Section: 'unanswered' | 'answered' | 'service_issues' | 'tech_issues'
     const [reviewSection, setReviewSection] = useState('unanswered');
@@ -43,6 +47,22 @@ export default function AiDashboard() {
     const [newAnswer, setNewAnswer] = useState('');
     const [editingKbItem, setEditingKbItem] = useState(null); // { id, question, answer }
 
+    // ── Coptic Knowledge Base States ──────────────────────────────────────────
+    const [copticKbTab, setCopticKbTab] = useState('qa'); // 'qa' | 'sources'
+    const [copticSources, setCopticSources] = useState([]);
+    const [loadingCopticSources, setLoadingCopticSources] = useState(true);
+    const [copticCategoryFilter, setCopticCategoryFilter] = useState('all');
+    const [copticSearchQuery, setCopticSearchQuery] = useState('');
+    const [showAddCopticModal, setShowAddCopticModal] = useState(false);
+    const [editingCopticSource, setEditingCopticSource] = useState(null);
+    const [copticTitleInput, setCopticTitleInput] = useState('');
+    const [copticAuthorInput, setCopticAuthorInput] = useState('');
+    const [copticCategoryInput, setCopticCategoryInput] = useState('طقوس كنسية وألحان');
+    const [copticTypeInput, setCopticTypeInput] = useState('book_text'); // 'book_text' | 'church_link'
+    const [copticUrlInput, setCopticUrlInput] = useState('');
+    const [copticContentInput, setCopticContentInput] = useState('');
+    const [isFileLoading, setIsFileLoading] = useState(false);
+
     // Blocked Numbers States
     const [blockedNumbers, setBlockedNumbers] = useState([]);
     const [loadingBlocked, setLoadingBlocked] = useState(true);
@@ -55,7 +75,6 @@ export default function AiDashboard() {
 
     // ── Parent Bot Hub States ───────────────────────────────────────────────
     const [botParentConfig, setBotParentConfig] = useState(DEFAULT_PARENT_BOT_CONFIG);
-    const [loadingBotConfig, setLoadingBotConfig] = useState(true);
     const [isSavingBotConfig, setIsSavingBotConfig] = useState(false);
     const [allStudents, setAllStudents] = useState([]);
     const [loadingStudents, setLoadingStudents] = useState(true);
@@ -73,20 +92,26 @@ export default function AiDashboard() {
         }, 4500);
     };
 
-    // 0. Sync Bot Parent Auth Config & Students
+    // 0. Sync Bot Parent Auth Config & Students (General Admin Only)
     useEffect(() => {
+        if (!isGeneralAdmin) {
+            setAllStudents([]);
+            setLoadingStudents(false);
+            return;
+        }
+
         const unsubConfig = onSnapshot(doc(db, 'settings', 'bot_parent_auth'), (snap) => {
             if (snap.exists()) {
                 setBotParentConfig(prev => ({ ...prev, ...snap.data() }));
             }
-            setLoadingBotConfig(false);
         }, (err) => {
             console.error("Error loading bot parent config:", err);
-            setLoadingBotConfig(false);
         });
 
         const unsubStudents = onSnapshot(collection(db, 'students'), (snap) => {
-            const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+            const list = snap.docs
+                .map(d => ({ id: d.id, ...d.data() }))
+                .filter(s => s.isDeleted !== true);
             setAllStudents(list);
             setLoadingStudents(false);
         }, (err) => {
@@ -98,27 +123,33 @@ export default function AiDashboard() {
             unsubConfig();
             unsubStudents();
         };
-    }, []);
+    }, [isGeneralAdmin]);
 
-    // 1. Sync Knowledge Base
+    // 1. Sync Knowledge Base & Coptic Sources (General Admin Only for management/logs)
     useEffect(() => {
+        if (!isGeneralAdmin) {
+            setKbItems([]);
+            setLoadingKB(false);
+            return;
+        }
         setLoadingKB(true);
         const unsubKB = onSnapshot(collection(db, 'botKnowledgeBase'), async (snap) => {
             const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
             
-            // Auto-add safety & moderation item if not already present in the list
+            // Auto-add safety & moderation item idempotently (once, General Admin only)
             const hasSafetyItem = list.some(item => 
                 (item.question && (item.question.includes('غير اللائقة') || item.question.includes('الشتائم') || item.question.includes('الإساءة')))
             );
 
-            if (!hasSafetyItem) {
+            if (!hasSafetyItem && isGeneralAdmin && !seededSafetyRef.current) {
+                seededSafetyRef.current = true;
                 try {
-                    await addDoc(collection(db, 'botKnowledgeBase'), {
+                    await setDoc(doc(db, 'botKnowledgeBase', 'default_safety_rule'), {
                         question: "التعامل مع الرسائل غير اللائقة أو الشتائم والإساءة للخدمة والكنيسة",
                         answer: "سلام ونعمة يا فندم. نرجو الالتزام باللياقة والذوق العام في التعامل. هذه القناة مخصصة لخدمة مدارس الأحد وشؤون الكنيسة بكل احترام ومحبة. تم تسجيل الرسالة وتوجيهها للإدارة. ⛪",
                         addedBy: "النظام (قواعد اللياقة والوقاية)",
                         timestamp: new Date().toISOString()
-                    });
+                    }, { merge: true });
                 } catch (seedErr) {
                     console.error("Error auto-seeding safety item:", seedErr);
                 }
@@ -133,10 +164,52 @@ export default function AiDashboard() {
         });
 
         return () => unsubKB();
-    }, []);
+    }, [isGeneralAdmin]);
 
-    // 2. Sync All AI & Webhook Query Logs
+    // 1.1 Sync Coptic Knowledge Sources & Auto-Seed default references
     useEffect(() => {
+        if (!isGeneralAdmin) {
+            setCopticSources([]);
+            setLoadingCopticSources(false);
+            return;
+        }
+        setLoadingCopticSources(true);
+        const unsubCoptic = onSnapshot(collection(db, 'copticKnowledgeSources'), async (snap) => {
+            const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+
+            if (snap.empty && isGeneralAdmin && !seededCopticRef.current && DEFAULT_COPTIC_SOURCES?.length > 0) {
+                seededCopticRef.current = true;
+                try {
+                    for (const defaultSrc of DEFAULT_COPTIC_SOURCES) {
+                        await setDoc(doc(db, 'copticKnowledgeSources', defaultSrc.id), {
+                            ...defaultSrc,
+                            addedBy: 'النظام (المراجع الكنسية المعتمدة)',
+                            timestamp: new Date().toISOString()
+                        }, { merge: true });
+                    }
+                } catch (seedErr) {
+                    console.error("Error auto-seeding Coptic sources:", seedErr);
+                }
+            }
+
+            const sorted = list.sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
+            setCopticSources(sorted);
+            setLoadingCopticSources(false);
+        }, (err) => {
+            console.error("Error loading coptic sources:", err);
+            setLoadingCopticSources(false);
+        });
+
+        return () => unsubCoptic();
+    }, [isGeneralAdmin]);
+
+    // 2. Sync All AI & Webhook Query Logs (General Admin Only)
+    useEffect(() => {
+        if (!isGeneralAdmin) {
+            setAiQueryLogs([]);
+            setAiQueryLogsLoading(false);
+            return;
+        }
         setAiQueryLogsLoading(true);
         const q = query(
             collection(db, 'webhookQueryLogs'),
@@ -154,10 +227,15 @@ export default function AiDashboard() {
         });
         
         return () => unsub();
-    }, []);
+    }, [isGeneralAdmin]);
 
-    // 3. Sync Blocked Numbers List
+    // 3. Sync Blocked Numbers List (General Admin Only)
     useEffect(() => {
+        if (!isGeneralAdmin) {
+            setBlockedNumbers([]);
+            setLoadingBlocked(false);
+            return;
+        }
         setLoadingBlocked(true);
         const unsub = onSnapshot(collection(db, 'blockedNumbers'), (snap) => {
             const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
@@ -169,7 +247,7 @@ export default function AiDashboard() {
             setLoadingBlocked(false);
         });
         return () => unsub();
-    }, []);
+    }, [isGeneralAdmin]);
 
     // Filter Active Logs (Decoupled: Reply Review vs Issues Resolution)
     const isServiceIssue = (log) => {
@@ -562,6 +640,124 @@ export default function AiDashboard() {
         }
     };
 
+    // ── Coptic Knowledge Sources Handlers (General Admin Only) ──
+    const handleAddCopticSource = async (e) => {
+        e.preventDefault();
+        if (!isGeneralAdmin) {
+            showToast("هذه الصلاحية متاحة للأمين العام فقط 🔒", "error");
+            return;
+        }
+        if (!copticTitleInput.trim() || (!copticContentInput.trim() && !copticUrlInput.trim())) {
+            showToast("يرجى إدخال عنوان المرجع ومحتواه أو رابطه! ⚠️", "error");
+            return;
+        }
+
+        try {
+            await addDoc(collection(db, 'copticKnowledgeSources'), {
+                title: copticTitleInput.trim(),
+                author: copticAuthorInput.trim() || 'الكنيسة القبطية الأرثوذكسية',
+                category: copticCategoryInput,
+                type: copticTypeInput,
+                url: copticUrlInput.trim(),
+                content: copticContentInput.trim(),
+                addedBy: servant?.name || 'خادم',
+                timestamp: new Date().toISOString()
+            });
+
+            setCopticTitleInput('');
+            setCopticAuthorInput('');
+            setCopticUrlInput('');
+            setCopticContentInput('');
+            setShowAddCopticModal(false);
+            showToast("تمت إضافة المرجع الكنسي بنجاح وتغذية عقل البوت به! 📚✨", "success");
+        } catch (err) {
+            console.error("Error adding coptic source:", err);
+            showToast("حدث خطأ أثناء إضافة المرجع الكنسي", "error");
+        }
+    };
+
+    const handleUpdateCopticSource = async (e) => {
+        e.preventDefault();
+        if (!isGeneralAdmin) {
+            showToast("هذه الصلاحية متاحة للأمين العام فقط 🔒", "error");
+            return;
+        }
+        if (!editingCopticSource || !editingCopticSource.title?.trim()) {
+            showToast("يرجى إدخال عنوان المرجع! ⚠️", "error");
+            return;
+        }
+
+        try {
+            await updateDoc(doc(db, 'copticKnowledgeSources', editingCopticSource.id), {
+                title: editingCopticSource.title.trim(),
+                author: editingCopticSource.author?.trim() || 'الكنيسة القبطية الأرثوذكسية',
+                category: editingCopticSource.category || 'طقوس كنسية وألحان',
+                type: editingCopticSource.type || 'book_text',
+                url: editingCopticSource.url?.trim() || '',
+                content: editingCopticSource.content?.trim() || '',
+                updatedBy: servant?.name || 'خادم',
+                updatedAt: new Date().toISOString()
+            });
+
+            setEditingCopticSource(null);
+            showToast("تم تحديث المرجع الكنسي بنجاح! 📚✨", "success");
+        } catch (err) {
+            console.error("Error updating coptic source:", err);
+            showToast("حدث خطأ أثناء تحديث المرجع", "error");
+        }
+    };
+
+    const handleDeleteCopticSource = async (id, title) => {
+        if (!isGeneralAdmin) {
+            showToast("هذه الصلاحية متاحة للأمين العام فقط 🔒", "error");
+            return;
+        }
+        if (!window.confirm(`هل أنت متأكد من حذف المرجع "${title || ''}" من قاعدة مراجع البوت؟`)) return;
+        try {
+            await deleteDoc(doc(db, 'copticKnowledgeSources', id));
+            showToast("تم حذف المرجع الكنسي بنجاح", "info");
+        } catch (err) {
+            console.error("Error deleting coptic source:", err);
+            showToast("حدث خطأ أثناء حذف المرجع", "error");
+        }
+    };
+
+    const handleCopticFileUpload = (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+
+        setIsFileLoading(true);
+        const reader = new FileReader();
+        reader.onload = (event) => {
+            const text = event.target?.result || '';
+            setCopticContentInput(text);
+            if (!copticTitleInput) {
+                const nameWithoutExt = file.name.replace(/\.[^/.]+$/, "");
+                setCopticTitleInput(nameWithoutExt);
+            }
+            setIsFileLoading(false);
+            showToast("تم قراءة محتوى الملف بنجاح! 📄✨", "success");
+        };
+        reader.onerror = () => {
+            setIsFileLoading(false);
+            showToast("حدث خطأ أثناء قراءة الملف النصي", "error");
+        };
+        reader.readAsText(file);
+    };
+
+    const filteredCopticSources = useMemo(() => {
+        return copticSources.filter(src => {
+            const matchesCat = copticCategoryFilter === 'all' || src.category === copticCategoryFilter;
+            if (!matchesCat) return false;
+            if (!copticSearchQuery.trim()) return true;
+            const q = copticSearchQuery.trim().toLowerCase();
+            return (src.title && src.title.toLowerCase().includes(q)) ||
+                   (src.author && src.author.toLowerCase().includes(q)) ||
+                   (src.content && src.content.toLowerCase().includes(q)) ||
+                   (src.url && src.url.toLowerCase().includes(q));
+        });
+    }, [copticSources, copticCategoryFilter, copticSearchQuery]);
+
     const formatQuestionText = (log) => {
         if (log.questionText && log.questionText.trim()) {
             return log.questionText.trim();
@@ -604,6 +800,10 @@ export default function AiDashboard() {
 
     const handleAddBlockedNumber = async (e) => {
         e.preventDefault();
+        if (!isGeneralAdmin) {
+            showToast("هذه الصلاحية متاحة للأمين العام فقط 🔒", "error");
+            return;
+        }
         const phoneClean = blockPhoneInput.trim().replace(/\D/g, '');
         if (!phoneClean || phoneClean.length < 8) {
             showToast("برجاء كتابة رقم هاتف صحيح للحظر! ⚠️", "error");
@@ -629,6 +829,10 @@ export default function AiDashboard() {
     };
 
     const handleUnblockNumber = async (docId, phone) => {
+        if (!isGeneralAdmin) {
+            showToast("هذه الصلاحية متاحة للأمين العام فقط 🔒", "error");
+            return;
+        }
         if (!window.confirm(`هل أنت متأكد من إلغاء حظر الرقم (${phone})؟`)) return;
         try {
             await deleteDoc(doc(db, 'blockedNumbers', docId));
@@ -661,17 +865,17 @@ export default function AiDashboard() {
 
     const getValidParentPhonesForStudent = (data) => {
         const explicitParentPhones = [];
-        if (data.parentPhone && String(data.parentPhone).trim()) {
-            const p = cleanParentPhone(data.parentPhone);
-            if (p) explicitParentPhones.push(p);
-        }
+        const addExplicit = (raw) => {
+            if (raw && String(raw).trim()) {
+                const p = cleanParentPhone(raw);
+                if (p && !explicitParentPhones.includes(p)) explicitParentPhones.push(p);
+            }
+        };
+        addExplicit(data.parentPhone);
+        addExplicit(data.fatherPhone);
+        addExplicit(data.motherPhone);
         if (Array.isArray(data.parentsContacts)) {
-            data.parentsContacts.forEach(c => {
-                if (c && c.phone && String(c.phone).trim()) {
-                    const p = cleanParentPhone(c.phone);
-                    if (p) explicitParentPhones.push(p);
-                }
-            });
+            data.parentsContacts.forEach(c => addExplicit(c?.phone));
         }
 
         if (explicitParentPhones.length > 0) {
@@ -679,23 +883,25 @@ export default function AiDashboard() {
         }
 
         const fallbackPhones = [];
-        if (data.phone && String(data.phone).trim()) {
-            const p = cleanParentPhone(data.phone);
-            if (p) fallbackPhones.push(p);
-        }
+        const addFallback = (raw) => {
+            if (raw && String(raw).trim()) {
+                const p = cleanParentPhone(raw);
+                if (p && !fallbackPhones.includes(p)) fallbackPhones.push(p);
+            }
+        };
+        addFallback(data.phone);
         if (Array.isArray(data.phones)) {
-            data.phones.forEach(p => {
-                if (p && String(p).trim()) {
-                    const cp = cleanParentPhone(p);
-                    if (cp) fallbackPhones.push(cp);
-                }
-            });
+            data.phones.forEach(addFallback);
         }
         return fallbackPhones;
     };
 
     const handleSaveBotParentConfig = async (e) => {
         if (e) e.preventDefault();
+        if (!isGeneralAdmin) {
+            showToast("هذه الصلاحية متاحة للأمين العام فقط 🔒", "error");
+            return;
+        }
         setIsSavingBotConfig(true);
         try {
             await setDoc(doc(db, 'settings', 'bot_parent_auth'), botParentConfig, { merge: true });
@@ -800,13 +1006,13 @@ export default function AiDashboard() {
             )}
 
             {/* Header Banner */}
-            <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-lg">
+            <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-lg">
                 <div className="flex items-center gap-3">
                     <div className="p-3.5 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 rounded-2xl">
                         <Sparkles className="animate-pulse" size={28} />
                     </div>
                     <div>
-                        <h1 className="text-2xl sm:text-3xl font-black text-slate-850 dark:text-slate-100 tracking-tight">
+                        <h1 className="text-2xl sm:text-3xl font-black text-slate-800 dark:text-slate-100 tracking-tight">
                             عقل الذكاء الاصطناعي وحلقة التعلم المستمر
                         </h1>
                         <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1 font-bold">
@@ -819,90 +1025,113 @@ export default function AiDashboard() {
             {/* Sub-Tabs Navigation Header */}
             <div className="flex border-b border-slate-200 dark:border-slate-800 gap-2 overflow-x-auto whitespace-nowrap scrollbar-none pb-1">
                 <button
-                    onClick={() => setSubTab('review')}
+                    onClick={() => setSubTab('assistant')}
                     className={`py-3 px-5 font-extrabold text-sm border-b-2 transition-all cursor-pointer bg-transparent border-none flex items-center gap-2 flex-shrink-0 ${
-                        subTab === 'review'
+                        subTab === 'assistant'
                         ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400 font-black'
-                        : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-350'
+                        : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
                     }`}
                 >
-                    <MessageSquare size={18} className="text-indigo-600" />
-                    <span>مراجعة وتصحيح استفسارات الـ AI النشطة</span>
-                    {activeReviewLogsCount > 0 && (
-                        <span className="bg-indigo-600 text-white text-xs px-2.5 py-0.5 rounded-full font-black animate-pulse">
-                            {activeReviewLogsCount}
-                        </span>
-                    )}
+                    <Sparkles size={18} className="text-indigo-600 dark:text-indigo-400" />
+                    <span>✨ مساعد الخدمة الذكي (Copilot)</span>
                 </button>
 
-                <button
-                    onClick={() => setSubTab('kb')}
-                    className={`py-3 px-5 font-extrabold text-sm border-b-2 transition-all cursor-pointer bg-transparent border-none flex items-center gap-2 flex-shrink-0 ${
-                        subTab === 'kb'
-                        ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400 font-black'
-                        : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-350'
-                    }`}
-                >
-                    <List size={18} className="text-indigo-600" />
-                    <span>قاعدة المعرفة الرسمية للبوت</span>
-                    <span className="bg-indigo-100 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300 text-xs px-2.5 py-0.5 rounded-full font-black border border-indigo-200 dark:border-indigo-800">
-                        {kbItems.length}
-                    </span>
-                </button>
+                {isGeneralAdmin && (
+                    <>
+                        <button
+                            onClick={() => setSubTab('review')}
+                            className={`py-3 px-5 font-extrabold text-sm border-b-2 transition-all cursor-pointer bg-transparent border-none flex items-center gap-2 flex-shrink-0 ${
+                                subTab === 'review'
+                                ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400 font-black'
+                                : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
+                            }`}
+                        >
+                            <MessageSquare size={18} className="text-indigo-600" />
+                            <span>مراجعة وتصحيح استفسارات الـ AI النشطة</span>
+                            {activeReviewLogsCount > 0 && (
+                                <span className="bg-indigo-600 text-white text-xs px-2.5 py-0.5 rounded-full font-black animate-pulse">
+                                    {activeReviewLogsCount}
+                                </span>
+                            )}
+                        </button>
 
-                <button
-                    onClick={() => setSubTab('history')}
-                    className={`py-3 px-5 font-extrabold text-sm border-b-2 transition-all cursor-pointer bg-transparent border-none flex items-center gap-2 flex-shrink-0 ${
-                        subTab === 'history'
-                        ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400 font-black'
-                        : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-350'
-                    }`}
-                >
-                    <History size={18} className="text-emerald-600 dark:text-emerald-400" />
-                    <span>📜 السجل المعتمد والأرشيف</span>
-                    {historyLogs.length > 0 && (
-                        <span className="bg-emerald-100 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 text-xs px-2.5 py-0.5 rounded-full font-black border border-emerald-200 dark:border-emerald-800">
-                            {historyLogs.length}
-                        </span>
-                    )}
-                </button>
+                        <button
+                            onClick={() => setSubTab('kb')}
+                            className={`py-3 px-5 font-extrabold text-sm border-b-2 transition-all cursor-pointer bg-transparent border-none flex items-center gap-2 flex-shrink-0 ${
+                                subTab === 'kb'
+                                ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400 font-black'
+                                : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
+                            }`}
+                        >
+                            <List size={18} className="text-indigo-600" />
+                            <span>قاعدة المعرفة الرسمية للبوت</span>
+                            <span className="bg-indigo-100 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300 text-xs px-2.5 py-0.5 rounded-full font-black border border-indigo-200 dark:border-indigo-800">
+                                {kbItems.length}
+                            </span>
+                        </button>
 
-                <button
-                    onClick={() => setSubTab('blocked')}
-                    className={`py-3 px-5 font-extrabold text-sm border-b-2 transition-all cursor-pointer bg-transparent border-none flex items-center gap-2 flex-shrink-0 ${
-                        subTab === 'blocked'
-                        ? 'border-rose-600 text-rose-600 dark:text-rose-400 font-black'
-                        : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-350'
-                    }`}
-                >
-                    <Ban size={18} className={subTab === 'blocked' ? 'text-rose-600 dark:text-rose-400' : 'text-slate-400'} />
-                    <span>🚫 حظر الأرقام</span>
-                    {blockedNumbers.length > 0 && (
-                        <span className="bg-rose-500 text-white text-xs px-2.5 py-0.5 rounded-full font-black">
-                            {blockedNumbers.length}
-                        </span>
-                    )}
-                </button>
+                        <button
+                            onClick={() => setSubTab('history')}
+                            className={`py-3 px-5 font-extrabold text-sm border-b-2 transition-all cursor-pointer bg-transparent border-none flex items-center gap-2 flex-shrink-0 ${
+                                subTab === 'history'
+                                ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400 font-black'
+                                : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
+                            }`}
+                        >
+                            <History size={18} className="text-emerald-600 dark:text-emerald-400" />
+                            <span>📜 السجل المعتمد والأرشيف</span>
+                            {historyLogs.length > 0 && (
+                                <span className="bg-emerald-100 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 text-xs px-2.5 py-0.5 rounded-full font-black border border-emerald-200 dark:border-emerald-800">
+                                    {historyLogs.length}
+                                </span>
+                            )}
+                        </button>
 
-                <button
-                    onClick={() => setSubTab('parent_bot')}
-                    className={`py-3 px-5 font-extrabold text-sm border-b-2 transition-all cursor-pointer bg-transparent border-none flex items-center gap-2 flex-shrink-0 ${
-                        subTab === 'parent_bot'
-                        ? 'border-blue-600 text-blue-600 dark:text-blue-400 font-black'
-                        : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-350'
-                    }`}
-                >
-                    <Key size={18} className={subTab === 'parent_bot' ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400'} />
-                    <span>🔑 بوابة ولي الأمر والرد الآلي</span>
-                </button>
+                        <button
+                            onClick={() => setSubTab('blocked')}
+                            className={`py-3 px-5 font-extrabold text-sm border-b-2 transition-all cursor-pointer bg-transparent border-none flex items-center gap-2 flex-shrink-0 ${
+                                subTab === 'blocked'
+                                ? 'border-rose-600 text-rose-600 dark:text-rose-400 font-black'
+                                : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
+                            }`}
+                        >
+                            <Ban size={18} className={subTab === 'blocked' ? 'text-rose-600 dark:text-rose-400' : 'text-slate-400'} />
+                            <span>🚫 حظر الأرقام</span>
+                            {blockedNumbers.length > 0 && (
+                                <span className="bg-rose-500 text-white text-xs px-2.5 py-0.5 rounded-full font-black">
+                                    {blockedNumbers.length}
+                                </span>
+                            )}
+                        </button>
+
+                        <button
+                            onClick={() => setSubTab('parent_bot')}
+                            className={`py-3 px-5 font-extrabold text-sm border-b-2 transition-all cursor-pointer bg-transparent border-none flex items-center gap-2 flex-shrink-0 ${
+                                subTab === 'parent_bot'
+                                ? 'border-blue-600 text-blue-600 dark:text-blue-400 font-black'
+                                : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
+                            }`}
+                        >
+                            <Key size={18} className={subTab === 'parent_bot' ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400'} />
+                            <span>🔑 بوابة ولي الأمر والرد الآلي</span>
+                        </button>
+                    </>
+                )}
             </div>
 
-            {/* Tab 1: Active Answered, Unanswered, Service Issues, and Tech Issues AI Review */}
-            {subTab === 'review' && (
+            {/* Tab 0: Smart AI Servant Assistant (Copilot) — Available to ALL Servants */}
+            {subTab === 'assistant' && (
                 <div className="space-y-6 animate-in fade-in duration-300">
-                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-6">
+                    <AiAssistantTab allStudents={allStudents} />
+                </div>
+            )}
+
+            {/* Tab 1: Active Answered, Unanswered, Service Issues, and Tech Issues AI Review */}
+            {isGeneralAdmin && subTab === 'review' && (
+                <div className="space-y-6 animate-in fade-in duration-300">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md space-y-6">
                         <div>
-                            <h3 className="text-lg font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
+                            <h3 className="text-lg font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
                                 <MessageSquare className="text-indigo-600" size={22} /> مراجعة وتصحيح استفسارات الـ AI النشطة ({activeReviewLogsCount})
                             </h3>
                             <p className="text-xs text-slate-400 dark:text-slate-500 font-bold mt-1">
@@ -1047,7 +1276,7 @@ export default function AiDashboard() {
                                                             </button>
                                                             <button
                                                                 onClick={() => handleDeleteHistoryLog(log.id)}
-                                                                className="px-3.5 py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-600 dark:bg-rose-955/40 dark:hover:bg-rose-900/60 dark:text-rose-400 font-bold rounded-xl border border-rose-200 dark:border-rose-900/40 text-xs cursor-pointer transition-all flex items-center justify-center gap-1.5 active:scale-95"
+                                                                className="px-3.5 py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-600 dark:bg-rose-950/40 dark:hover:bg-rose-900/60 dark:text-rose-400 font-bold rounded-xl border border-rose-200 dark:border-rose-900/40 text-xs cursor-pointer transition-all flex items-center justify-center gap-1.5 active:scale-95"
                                                                 title="تجاهل أو حذف هذا السؤال"
                                                             >
                                                                 <Trash2 size={14} />
@@ -1065,7 +1294,7 @@ export default function AiDashboard() {
                                                         </button>
 
                                                         {showKbLinkDropdown[log.id] && (
-                                                            <div className="mt-2.5 p-3 bg-indigo-50/50 dark:bg-indigo-950/30 rounded-xl border border-indigo-150 dark:border-indigo-900/40 space-y-2 animate-in fade-in duration-200">
+                                                            <div className="mt-2.5 p-3 bg-indigo-50/50 dark:bg-indigo-950/30 rounded-xl border border-indigo-200 dark:border-indigo-900/40 space-y-2 animate-in fade-in duration-200">
                                                                 <label className="block text-[11px] font-black text-indigo-900 dark:text-indigo-200">اختر المعلومة المسجلة مسبقاً لربطها بهذا السؤال:</label>
                                                                 <select
                                                                     value={selectedKbForLog[log.id] || ''}
@@ -1159,7 +1388,7 @@ export default function AiDashboard() {
                                                             </button>
                                                             <button
                                                                 onClick={() => handleDeleteHistoryLog(log.id)}
-                                                                className="p-1.5 bg-slate-200 hover:bg-rose-100 text-slate-600 hover:text-rose-600 dark:bg-slate-800 dark:hover:bg-rose-955/40 dark:text-slate-300 dark:hover:text-rose-400 font-bold rounded-xl border-none cursor-pointer text-xs transition-all flex items-center gap-1 active:scale-95"
+                                                                className="p-1.5 bg-slate-200 hover:bg-rose-100 text-slate-600 hover:text-rose-600 dark:bg-slate-800 dark:hover:bg-rose-950/40 dark:text-slate-300 dark:hover:text-rose-400 font-bold rounded-xl border-none cursor-pointer text-xs transition-all flex items-center gap-1 active:scale-95"
                                                                 title="حذف أو تجاهل هذه الرسالة من المراجعة"
                                                             >
                                                                 <Trash2 size={14} />
@@ -1212,7 +1441,7 @@ export default function AiDashboard() {
                                 ) : (
                                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                         {serviceIssuesReviewLogs.map((log) => (
-                                            <div key={log.id} className="p-5 bg-amber-50/40 dark:bg-amber-955/20 rounded-2xl border border-amber-200 dark:border-amber-900/40 space-y-3.5 shadow-sm flex flex-col justify-between transition-all hover:border-amber-400">
+                                            <div key={log.id} className="p-5 bg-amber-50/40 dark:bg-amber-950/20 rounded-2xl border border-amber-200 dark:border-amber-900/40 space-y-3.5 shadow-sm flex flex-col justify-between transition-all hover:border-amber-400">
                                                 <div className="space-y-2.5">
                                                     <div className="flex justify-between items-start gap-2">
                                                         <div>
@@ -1250,7 +1479,7 @@ export default function AiDashboard() {
                                                         </button>
                                                         <button
                                                             onClick={() => handleDeleteHistoryLog(log.id)}
-                                                            className="p-1.5 bg-slate-200 hover:bg-rose-100 text-slate-600 hover:text-rose-600 dark:bg-slate-800 dark:hover:bg-rose-955/40 dark:text-slate-300 dark:hover:text-rose-400 font-bold rounded-xl border-none cursor-pointer text-xs transition-all flex items-center gap-1 active:scale-95"
+                                                            className="p-1.5 bg-slate-200 hover:bg-rose-100 text-slate-600 hover:text-rose-600 dark:bg-slate-800 dark:hover:bg-rose-950/40 dark:text-slate-300 dark:hover:text-rose-400 font-bold rounded-xl border-none cursor-pointer text-xs transition-all flex items-center gap-1 active:scale-95"
                                                             title="حذف هذه الشكوى"
                                                         >
                                                             <Trash2 size={14} />
@@ -1285,7 +1514,7 @@ export default function AiDashboard() {
                                 ) : (
                                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                         {techIssuesReviewLogs.map((log) => (
-                                            <div key={log.id} className="p-5 bg-rose-50/40 dark:bg-rose-955/20 rounded-2xl border border-rose-200 dark:border-rose-900/40 space-y-3.5 shadow-sm flex flex-col justify-between transition-all hover:border-rose-400">
+                                            <div key={log.id} className="p-5 bg-rose-50/40 dark:bg-rose-950/20 rounded-2xl border border-rose-200 dark:border-rose-900/40 space-y-3.5 shadow-sm flex flex-col justify-between transition-all hover:border-rose-400">
                                                 <div className="space-y-2.5">
                                                     <div className="flex justify-between items-start gap-2">
                                                         <div>
@@ -1323,7 +1552,7 @@ export default function AiDashboard() {
                                                         </button>
                                                         <button
                                                             onClick={() => handleDeleteHistoryLog(log.id)}
-                                                            className="p-1.5 bg-slate-200 hover:bg-rose-100 text-slate-600 hover:text-rose-600 dark:bg-slate-800 dark:hover:bg-rose-955/40 dark:text-slate-300 dark:hover:text-rose-400 font-bold rounded-xl border-none cursor-pointer text-xs transition-all flex items-center gap-1 active:scale-95"
+                                                            className="p-1.5 bg-slate-200 hover:bg-rose-100 text-slate-600 hover:text-rose-600 dark:bg-slate-800 dark:hover:bg-rose-950/40 dark:text-slate-300 dark:hover:text-rose-400 font-bold rounded-xl border-none cursor-pointer text-xs transition-all flex items-center gap-1 active:scale-95"
                                                             title="حذف هذا الخطأ التقني"
                                                         >
                                                             <Trash2 size={14} />
@@ -1340,180 +1569,566 @@ export default function AiDashboard() {
                 </div>
             )}
 
-            {/* Tab 2: Knowledge Base Items */}
-            {subTab === 'kb' && (
+            {/* Tab 2: Knowledge Base Items & Coptic Orthodox Sources */}
+            {isGeneralAdmin && subTab === 'kb' && (
                 <div className="space-y-4 animate-in fade-in duration-300">
-                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md">
-                        <div className="flex justify-between items-center mb-4 gap-3 flex-wrap">
-                            <div>
-                                <h3 className="text-lg font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
-                                    <List className="text-indigo-600" size={22} /> قاعدة المعرفة الرسمية للبوت ({kbItems.length})
-                                </h3>
-                                <p className="text-xs text-slate-400 dark:text-slate-500 font-bold mt-1">
-                                    هذه هي الأسئلة والمعلومات التي يرجع إليها البوت سحابياً ليصيغ منها إجاباته الدقيقة للأهالي.
-                                </p>
-                            </div>
+                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md">
+                        
+                        {/* Sub-navigation inside KB: Q&A vs Coptic Orthodox Sources */}
+                        <div className="flex items-center gap-2 p-1.5 bg-slate-100 dark:bg-slate-900/80 rounded-2xl w-fit mb-6 border border-slate-200 dark:border-slate-800 flex-wrap">
                             <button
-                                onClick={() => setShowAddKbModal(!showAddKbModal)}
-                                className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs rounded-xl flex items-center gap-2 transition-all shadow-md shadow-indigo-600/10 cursor-pointer border-none active:scale-95"
+                                onClick={() => setCopticKbTab('qa')}
+                                className={`px-4 py-2 rounded-xl text-xs font-black transition-all flex items-center gap-2 border-none cursor-pointer ${
+                                    copticKbTab === 'qa'
+                                        ? 'bg-white dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 shadow-sm'
+                                        : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 bg-transparent'
+                                }`}
                             >
-                                {showAddKbModal ? <X size={16} /> : <Plus size={16} />}
-                                {showAddKbModal ? 'إلغاء النافذة' : '➕ إضافة معلومة مباشرة'}
+                                <MessageSquare size={15} />
+                                <span>أسئلة وأجوبة الأهالي والخدمة ({kbItems.length})</span>
+                            </button>
+                            <button
+                                onClick={() => setCopticKbTab('sources')}
+                                className={`px-4 py-2 rounded-xl text-xs font-black transition-all flex items-center gap-2 border-none cursor-pointer ${
+                                    copticKbTab === 'sources'
+                                        ? 'bg-white dark:bg-slate-800 text-amber-600 dark:text-amber-400 shadow-sm'
+                                        : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 bg-transparent'
+                                }`}
+                            >
+                                <BookOpen size={15} />
+                                <span>المصادر والمراجع والمناهج الكنسية ({copticSources.length})</span>
                             </button>
                         </div>
 
-                        {/* Direct Add KB Form */}
-                        {showAddKbModal && (
-                            <form onSubmit={handleAddDirectKB} className="mb-6 p-5 bg-indigo-50/60 dark:bg-indigo-950/30 rounded-2xl border border-indigo-150 dark:border-indigo-900/40 space-y-4 animate-in fade-in duration-200">
-                                <h4 className="text-sm font-black text-indigo-900 dark:text-indigo-300 flex items-center gap-2">
-                                    <Sparkles size={16} /> إضافة سؤال وإجابة رسمية لقاعدة المعرفة
-                                </h4>
-                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        {/* ── Sub-Tab 1: Q&A Items ── */}
+                        {copticKbTab === 'qa' && (
+                            <div className="space-y-4">
+                                <div className="flex justify-between items-center mb-4 gap-3 flex-wrap">
                                     <div>
-                                        <label className="block text-xs font-black text-slate-600 dark:text-slate-400 mb-1.5">السؤال أو المعنى المتوقع من الأهالي:</label>
-                                        <input
-                                            type="text"
-                                            placeholder="مثال: ايه مواعيد مدارس الاحد والقداس؟"
-                                            value={newQuestion}
-                                            onChange={(e) => setNewQuestion(e.target.value)}
-                                            className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-indigo-500/40"
-                                        />
+                                        <h3 className="text-lg font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                                            <List className="text-indigo-600" size={22} /> قاعدة المعرفة الرسمية للبوت ({kbItems.length})
+                                        </h3>
+                                        <p className="text-xs text-slate-400 dark:text-slate-500 font-bold mt-1">
+                                            هذه هي الأسئلة والمعلومات التي يرجع إليها البوت سحابياً ليصيغ منها إجاباته الدقيقة للأهالي.
+                                        </p>
                                     </div>
-                                    <div>
-                                        <label className="block text-xs font-black text-slate-600 dark:text-slate-400 mb-1.5">الإجابة المعتمدة التي سيرد بها البوت:</label>
-                                        <textarea
-                                            placeholder="اكتب الإجابة التفصيلية الرسمية هنا..."
-                                            value={newAnswer}
-                                            onChange={(e) => setNewAnswer(e.target.value)}
-                                            rows={2}
-                                            className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-indigo-500/40 resize-none"
-                                        />
-                                    </div>
+                                    <button
+                                        onClick={() => setShowAddKbModal(!showAddKbModal)}
+                                        className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs rounded-xl flex items-center gap-2 transition-all shadow-md shadow-indigo-600/10 cursor-pointer border-none active:scale-95"
+                                    >
+                                        {showAddKbModal ? <X size={16} /> : <Plus size={16} />}
+                                        {showAddKbModal ? 'إلغاء النافذة' : '➕ إضافة معلومة مباشرة'}
+                                    </button>
                                 </div>
-                                <button
-                                    type="submit"
-                                    className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-black rounded-xl text-xs transition-all flex items-center justify-center gap-2 border-none cursor-pointer shadow-md shadow-indigo-600/10 active:scale-98"
-                                >
-                                    <Send size={14} />
-                                    حفظ وتغذية عقل البوت 🧠✨
-                                </button>
-                            </form>
-                        )}
 
-                        {/* Edit KB Modal */}
-                        {editingKbItem && (
-                            <form onSubmit={handleUpdateKBItem} className="mb-6 p-5 bg-amber-50/60 dark:bg-amber-950/30 rounded-2xl border border-amber-200 dark:border-amber-900/40 space-y-4 animate-in fade-in duration-200">
-                                <div className="flex justify-between items-center">
-                                    <h4 className="text-sm font-black text-amber-900 dark:text-amber-300 flex items-center gap-2">
-                                        <Edit3 size={16} /> تعديل المعلومة في قاعدة معرفة البوت
-                                    </h4>
-                                    <button
-                                        type="button"
-                                        onClick={() => setEditingKbItem(null)}
-                                        className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 border-none cursor-pointer bg-transparent"
-                                    >
-                                        <X size={18} />
-                                    </button>
-                                </div>
-                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                    <div>
-                                        <label className="block text-xs font-black text-slate-600 dark:text-slate-400 mb-1.5">السؤال / موضوع الاستفسار:</label>
-                                        <input
-                                            type="text"
-                                            value={editingKbItem.question}
-                                            onChange={(e) => setEditingKbItem(prev => ({ ...prev, question: e.target.value }))}
-                                            className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-amber-500/40"
-                                        />
-                                    </div>
-                                    <div>
-                                        <label className="block text-xs font-black text-slate-600 dark:text-slate-400 mb-1.5">الإجابة المعتمدة الرسمية:</label>
-                                        <textarea
-                                            value={editingKbItem.answer}
-                                            onChange={(e) => setEditingKbItem(prev => ({ ...prev, answer: e.target.value }))}
-                                            rows={3}
-                                            className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-amber-500/40 resize-none"
-                                        />
-                                    </div>
-                                </div>
-                                <div className="flex gap-2">
-                                    <button
-                                        type="submit"
-                                        className="px-6 py-2.5 bg-amber-600 hover:bg-amber-700 text-white font-black rounded-xl text-xs transition-all flex items-center justify-center gap-2 border-none cursor-pointer shadow-md shadow-amber-600/10 active:scale-98"
-                                    >
-                                        <Check size={15} />
-                                        حفظ التعديلات في عقل البوت 🧠✨
-                                    </button>
-                                    <button
-                                        type="button"
-                                        onClick={() => setEditingKbItem(null)}
-                                        className="px-4 py-2.5 bg-slate-200 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold rounded-xl text-xs border-none cursor-pointer"
-                                    >
-                                        إلغاء
-                                    </button>
-                                </div>
-                            </form>
-                        )}
-
-                        {loadingKB ? (
-                            <div className="flex flex-col items-center justify-center py-16 gap-3">
-                                <div className="w-10 h-10 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin"></div>
-                                <span className="text-sm text-slate-400 font-bold">جاري تحميل قاعدة المعرفة...</span>
-                            </div>
-                        ) : kbItems.length === 0 ? (
-                            <div className="text-center py-16 text-slate-400 dark:text-slate-500 font-bold space-y-2">
-                                <Info size={32} className="mx-auto text-slate-350" />
-                                <p className="text-sm">قاعدة المعرفة فارغة حالياً</p>
-                                <p className="text-xs">اضغط زر "إضافة معلومة مباشرة" بالخيار العلوي للبدء بتغذية عقل البوت.</p>
-                            </div>
-                        ) : (
-                            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                                {kbItems.map((item) => (
-                                    <div key={item.id} className="p-4 bg-slate-50/70 dark:bg-slate-900/50 rounded-2xl border border-slate-200/80 dark:border-slate-800 space-y-3 relative group shadow-sm flex flex-col justify-between transition-all hover:border-indigo-300 dark:hover:border-indigo-800">
-                                        <div className="absolute top-3 left-3 flex items-center gap-1">
-                                            <button
-                                                onClick={() => setEditingKbItem({ id: item.id, question: item.question, answer: item.answer })}
-                                                className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-950/30 rounded-lg border-none cursor-pointer transition-all"
-                                                title="تعديل المعلومة"
-                                            >
-                                                <Edit3 size={15} />
-                                            </button>
-                                            <button
-                                                onClick={() => handleDeleteKBItem(item.id)}
-                                                className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-955/30 rounded-lg border-none cursor-pointer transition-all"
-                                                title="حذف من المعرفة"
-                                            >
-                                                <Trash2 size={15} />
-                                            </button>
-                                        </div>
-                                        
-                                        <div className="pl-14 space-y-2 break-all [overflow-wrap:anywhere]">
-                                            <div className="text-xs font-black text-slate-850 dark:text-slate-100 leading-snug">
-                                                ❓ السؤال: <span className="font-semibold text-slate-700 dark:text-slate-300 break-all [overflow-wrap:anywhere]">{item.question}</span>
+                                {/* Direct Add KB Form */}
+                                {showAddKbModal && (
+                                    <form onSubmit={handleAddDirectKB} className="mb-6 p-5 bg-indigo-50/60 dark:bg-indigo-950/30 rounded-2xl border border-indigo-200 dark:border-indigo-900/40 space-y-4 animate-in fade-in duration-200">
+                                        <h4 className="text-sm font-black text-indigo-900 dark:text-indigo-300 flex items-center gap-2">
+                                            <Sparkles size={16} /> إضافة سؤال وإجابة رسمية لقاعدة المعرفة
+                                        </h4>
+                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                            <div>
+                                                <label className="block text-xs font-black text-slate-600 dark:text-slate-400 mb-1.5">السؤال أو المعنى المتوقع من الأهالي:</label>
+                                                <input
+                                                    type="text"
+                                                    placeholder="مثال: ايه مواعيد مدارس الاحد والقداس؟"
+                                                    value={newQuestion}
+                                                    onChange={(e) => setNewQuestion(e.target.value)}
+                                                    className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-indigo-500/40"
+                                                />
                                             </div>
-                                            <div className="text-xs font-black text-indigo-600 dark:text-indigo-400 leading-snug">
-                                                💡 الإجابة: <span className="font-semibold text-slate-700 dark:text-slate-300 break-all [overflow-wrap:anywhere]">{item.answer}</span>
+                                            <div>
+                                                <label className="block text-xs font-black text-slate-600 dark:text-slate-400 mb-1.5">الإجابة المعتمدة التي سيرد بها البوت:</label>
+                                                <textarea
+                                                    placeholder="اكتب الإجابة التفصيلية الرسمية هنا..."
+                                                    value={newAnswer}
+                                                    onChange={(e) => setNewAnswer(e.target.value)}
+                                                    rows={2}
+                                                    className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-indigo-500/40 resize-none"
+                                                />
                                             </div>
                                         </div>
+                                        <button
+                                            type="submit"
+                                            className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-black rounded-xl text-xs transition-all flex items-center justify-center gap-2 border-none cursor-pointer shadow-md shadow-indigo-600/10 active:scale-95"
+                                        >
+                                            <Send size={14} />
+                                            حفظ وتغذية عقل البوت 🧠✨
+                                        </button>
+                                    </form>
+                                )}
 
-                                        <div className="flex justify-between items-center text-[10px] text-slate-400 font-bold pt-2 border-t border-dashed border-slate-200 dark:border-slate-800">
-                                            <span>بواسطة: {item.addedBy || item.updatedBy || 'خادم'}</span>
-                                            <span>{item.timestamp ? new Date(item.timestamp).toLocaleDateString('ar-EG') : ''}</span>
+                                {/* Edit KB Modal */}
+                                {editingKbItem && (
+                                    <form onSubmit={handleUpdateKBItem} className="mb-6 p-5 bg-amber-50/60 dark:bg-amber-950/30 rounded-2xl border border-amber-200 dark:border-amber-900/40 space-y-4 animate-in fade-in duration-200">
+                                        <div className="flex justify-between items-center">
+                                            <h4 className="text-sm font-black text-amber-900 dark:text-amber-300 flex items-center gap-2">
+                                                <Edit3 size={16} /> تعديل المعلومة في قاعدة معرفة البوت
+                                            </h4>
+                                            <button
+                                                type="button"
+                                                onClick={() => setEditingKbItem(null)}
+                                                className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 border-none cursor-pointer bg-transparent"
+                                            >
+                                                <X size={18} />
+                                            </button>
                                         </div>
+                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                            <div>
+                                                <label className="block text-xs font-black text-slate-600 dark:text-slate-400 mb-1.5">السؤال / موضوع الاستفسار:</label>
+                                                <input
+                                                    type="text"
+                                                    value={editingKbItem.question}
+                                                    onChange={(e) => setEditingKbItem(prev => ({ ...prev, question: e.target.value }))}
+                                                    className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-amber-500/40"
+                                                />
+                                            </div>
+                                            <div>
+                                                <label className="block text-xs font-black text-slate-600 dark:text-slate-400 mb-1.5">الإجابة المعتمدة الرسمية:</label>
+                                                <textarea
+                                                    value={editingKbItem.answer}
+                                                    onChange={(e) => setEditingKbItem(prev => ({ ...prev, answer: e.target.value }))}
+                                                    rows={3}
+                                                    className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-amber-500/40 resize-none"
+                                                />
+                                            </div>
+                                        </div>
+                                        <div className="flex gap-2">
+                                            <button
+                                                type="submit"
+                                                className="px-6 py-2.5 bg-amber-600 hover:bg-amber-700 text-white font-black rounded-xl text-xs transition-all flex items-center justify-center gap-2 border-none cursor-pointer shadow-md shadow-amber-600/10 active:scale-95"
+                                            >
+                                                <Check size={15} />
+                                                حفظ التعديلات في عقل البوت 🧠✨
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => setEditingKbItem(null)}
+                                                className="px-4 py-2.5 bg-slate-200 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold rounded-xl text-xs border-none cursor-pointer"
+                                            >
+                                                إلغاء
+                                            </button>
+                                        </div>
+                                    </form>
+                                )}
+
+                                {loadingKB ? (
+                                    <div className="flex flex-col items-center justify-center py-16 gap-3">
+                                        <div className="w-10 h-10 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin"></div>
+                                        <span className="text-sm text-slate-400 font-bold">جاري تحميل قاعدة المعرفة...</span>
                                     </div>
-                                ))}
+                                ) : kbItems.length === 0 ? (
+                                    <div className="text-center py-16 text-slate-400 dark:text-slate-500 font-bold space-y-2">
+                                        <Info size={32} className="mx-auto text-slate-300" />
+                                        <p className="text-sm">قاعدة المعرفة فارغة حالياً</p>
+                                        <p className="text-xs">اضغط زر &quot;إضافة معلومة مباشرة&quot; بالخيار العلوي للبدء بتغذية عقل البوت.</p>
+                                    </div>
+                                ) : (
+                                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                                        {kbItems.map((item) => (
+                                            <div key={item.id} className="p-4 bg-slate-50/70 dark:bg-slate-900/50 rounded-2xl border border-slate-200/80 dark:border-slate-800 space-y-3 relative group shadow-sm flex flex-col justify-between transition-all hover:border-indigo-300 dark:hover:border-indigo-800">
+                                                <div className="absolute top-3 left-3 flex items-center gap-1">
+                                                    <button
+                                                        onClick={() => setEditingKbItem({ id: item.id, question: item.question, answer: item.answer })}
+                                                        className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-950/30 rounded-lg border-none cursor-pointer transition-all"
+                                                        title="تعديل المعلومة"
+                                                    >
+                                                        <Edit3 size={15} />
+                                                    </button>
+                                                    <button
+                                                        onClick={() => handleDeleteKBItem(item.id)}
+                                                        className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg border-none cursor-pointer transition-all"
+                                                        title="حذف من المعرفة"
+                                                    >
+                                                        <Trash2 size={15} />
+                                                    </button>
+                                                </div>
+                                                
+                                                <div className="pl-14 space-y-2 break-all [overflow-wrap:anywhere]">
+                                                    <div className="text-xs font-black text-slate-800 dark:text-slate-100 leading-snug">
+                                                        ❓ السؤال: <span className="font-semibold text-slate-700 dark:text-slate-300 break-all [overflow-wrap:anywhere]">{item.question}</span>
+                                                    </div>
+                                                    <div className="text-xs font-black text-indigo-600 dark:text-indigo-400 leading-snug">
+                                                        💡 الإجابة: <span className="font-semibold text-slate-700 dark:text-slate-300 break-all [overflow-wrap:anywhere]">{item.answer}</span>
+                                                    </div>
+                                                </div>
+
+                                                <div className="flex justify-between items-center text-[10px] text-slate-400 font-bold pt-2 border-t border-dashed border-slate-200 dark:border-slate-800">
+                                                    <span>بواسطة: {item.addedBy || item.updatedBy || 'خادم'}</span>
+                                                    <span>{item.timestamp ? new Date(item.timestamp).toLocaleDateString('ar-EG') : ''}</span>
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
                             </div>
                         )}
+
+                        {/* ── Sub-Tab 2: Coptic Orthodox Sources & Curriculum ── */}
+                        {copticKbTab === 'sources' && (
+                            <div className="space-y-5 animate-in fade-in duration-200">
+                                <div className="flex justify-between items-center gap-3 flex-wrap">
+                                    <div>
+                                        <h3 className="text-lg font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                                            <BookOpen className="text-amber-600 dark:text-amber-400" size={22} /> المصادر والمراجع والمناهج الكنسية المعتمدة ({copticSources.length})
+                                        </h3>
+                                        <p className="text-xs text-slate-400 dark:text-slate-500 font-bold mt-1">
+                                            هنا يتم رفع وإدارة كتب الطقس والعقيدة ومناهج مدارس الأحد والروابط الرسمية التي يستشهد بها المساعد الذكي بدقة دون تخمين.
+                                        </p>
+                                    </div>
+                                    <button
+                                        onClick={() => setShowAddCopticModal(!showAddCopticModal)}
+                                        className="px-4 py-2.5 bg-amber-600 hover:bg-amber-700 text-white font-black text-xs rounded-xl flex items-center gap-2 transition-all shadow-md shadow-amber-600/10 cursor-pointer border-none active:scale-95"
+                                    >
+                                        {showAddCopticModal ? <X size={16} /> : <Plus size={16} />}
+                                        {showAddCopticModal ? 'إلغاء النافذة' : '➕ إضافة كتاب / مرجع / رابط كنسي'}
+                                    </button>
+                                </div>
+
+                                {/* Add Coptic Source Form */}
+                                {showAddCopticModal && (
+                                    <form onSubmit={handleAddCopticSource} className="p-5 bg-amber-50/60 dark:bg-amber-950/30 rounded-2xl border border-amber-200 dark:border-amber-900/40 space-y-4 animate-in fade-in duration-200">
+                                        <div className="flex justify-between items-center">
+                                            <h4 className="text-sm font-black text-amber-900 dark:text-amber-300 flex items-center gap-2">
+                                                <Sparkles size={16} /> إضافة مرجع كنسي جديد لتغذية عقل البوت
+                                            </h4>
+                                            <div className="flex items-center gap-1.5 p-1 bg-white dark:bg-slate-900 rounded-xl border border-amber-200 dark:border-amber-800/60">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setCopticTypeInput('book_text')}
+                                                    className={`px-2.5 py-1 text-xs font-bold rounded-lg transition-all border-none cursor-pointer ${
+                                                        copticTypeInput === 'book_text'
+                                                            ? 'bg-amber-600 text-white shadow-sm'
+                                                            : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 bg-transparent'
+                                                    }`}
+                                                >
+                                                    كتاب / نص معتمد 📖
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setCopticTypeInput('church_link')}
+                                                    className={`px-2.5 py-1 text-xs font-bold rounded-lg transition-all border-none cursor-pointer ${
+                                                        copticTypeInput === 'church_link'
+                                                            ? 'bg-amber-600 text-white shadow-sm'
+                                                            : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 bg-transparent'
+                                                    }`}
+                                                >
+                                                    رابط كنسي رسمي 🔗
+                                                </button>
+                                            </div>
+                                        </div>
+
+                                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                                            <div>
+                                                <label className="block text-xs font-black text-slate-600 dark:text-slate-400 mb-1.5">عنوان الكتاب / المرجع:</label>
+                                                <input
+                                                    type="text"
+                                                    placeholder="مثال: كتاب طقس أصوام الكنيسة القبطية"
+                                                    value={copticTitleInput}
+                                                    onChange={(e) => setCopticTitleInput(e.target.value)}
+                                                    required
+                                                    className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-amber-500/40"
+                                                />
+                                            </div>
+                                            <div>
+                                                <label className="block text-xs font-black text-slate-600 dark:text-slate-400 mb-1.5">المؤلف أو الجهة الكنسية المعتمدة:</label>
+                                                <input
+                                                    type="text"
+                                                    placeholder="مثال: قداسة البابا شنودة الثالث / أسقفية الشباب"
+                                                    value={copticAuthorInput}
+                                                    onChange={(e) => setCopticAuthorInput(e.target.value)}
+                                                    className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-amber-500/40"
+                                                />
+                                            </div>
+                                            <div>
+                                                <label className="block text-xs font-black text-slate-600 dark:text-slate-400 mb-1.5">التصنيف الكنسي:</label>
+                                                <select
+                                                    value={copticCategoryInput}
+                                                    onChange={(e) => setCopticCategoryInput(e.target.value)}
+                                                    className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-amber-500/40"
+                                                >
+                                                    <option value="طقوس كنسية وألحان">طقوس كنسية وألحان</option>
+                                                    <option value="عقيدة ولاهوت">عقيدة ولاهوت</option>
+                                                    <option value="مناهج مدارس الأحد">مناهج مدارس الأحد</option>
+                                                    <option value="قراءات وسنكسار">قراءات وسنكسار</option>
+                                                    <option value="روابط رسمية ومواقع">روابط رسمية ومواقع</option>
+                                                </select>
+                                            </div>
+                                        </div>
+
+                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                            <div>
+                                                <label className="block text-xs font-black text-slate-600 dark:text-slate-400 mb-1.5">الرابط الرسمي إن وُجد (URL):</label>
+                                                <input
+                                                    type="url"
+                                                    placeholder="مثال: https://copticorthodox.church"
+                                                    value={copticUrlInput}
+                                                    onChange={(e) => setCopticUrlInput(e.target.value)}
+                                                    className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-amber-500/40 ltr text-left"
+                                                />
+                                            </div>
+                                            <div className="flex items-end">
+                                                <label 
+                                                    htmlFor="coptic-file-upload-input"
+                                                    className="w-full px-4 py-2.5 bg-white dark:bg-slate-900 hover:bg-amber-100/50 dark:hover:bg-slate-800 border border-dashed border-amber-300 dark:border-amber-700/60 rounded-xl text-xs font-black text-amber-800 dark:text-amber-300 flex items-center justify-center gap-2 cursor-pointer transition-all shadow-sm"
+                                                >
+                                                    <Upload size={15} />
+                                                    <span>{isFileLoading ? 'جاري قراءة الملف...' : '📂 رفع ملف نصي معتمد (.txt) لملء المحتوى'}</span>
+                                                </label>
+                                                <input
+                                                    id="coptic-file-upload-input"
+                                                    type="file"
+                                                    accept=".txt,text/*"
+                                                    onChange={handleCopticFileUpload}
+                                                    className="hidden"
+                                                />
+                                            </div>
+                                        </div>
+
+                                        <div>
+                                            <label className="block text-xs font-black text-slate-600 dark:text-slate-400 mb-1.5">محتوى أو خلاصة المرجع المعتمد (التي يستند إليها البوت في الرد والاستشهاد):</label>
+                                            <textarea
+                                                placeholder="اكتب هنا نص المرجع، أو القواعد الطقسية، أو تفاصيل الدرس المعتمد ليحفظها عقل البوت ويستشهد بها..."
+                                                value={copticContentInput}
+                                                onChange={(e) => setCopticContentInput(e.target.value)}
+                                                rows={4}
+                                                className="w-full p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-amber-500/40 leading-relaxed"
+                                            />
+                                        </div>
+
+                                        <div className="flex justify-end gap-2">
+                                            <button
+                                                type="submit"
+                                                className="px-6 py-2.5 bg-amber-600 hover:bg-amber-700 text-white font-black rounded-xl text-xs transition-all flex items-center justify-center gap-2 border-none cursor-pointer shadow-md shadow-amber-600/10 active:scale-95"
+                                            >
+                                                <Send size={14} />
+                                                حفظ المرجع الكنسي وتغذية البوت 📚✨
+                                            </button>
+                                        </div>
+                                    </form>
+                                )}
+
+                                {/* Edit Coptic Source Modal */}
+                                {editingCopticSource && (
+                                    <form onSubmit={handleUpdateCopticSource} className="p-5 bg-amber-100/60 dark:bg-amber-950/40 rounded-2xl border border-amber-300 dark:border-amber-800/80 space-y-4 animate-in fade-in duration-200">
+                                        <div className="flex justify-between items-center">
+                                            <h4 className="text-sm font-black text-amber-900 dark:text-amber-200 flex items-center gap-2">
+                                                <Edit3 size={16} /> تعديل المرجع الكنسي في عقل البوت
+                                            </h4>
+                                            <button
+                                                type="button"
+                                                onClick={() => setEditingCopticSource(null)}
+                                                className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 border-none cursor-pointer bg-transparent"
+                                            >
+                                                <X size={18} />
+                                            </button>
+                                        </div>
+
+                                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                                            <div>
+                                                <label className="block text-xs font-black text-slate-600 dark:text-slate-400 mb-1.5">عنوان الكتاب / المرجع:</label>
+                                                <input
+                                                    type="text"
+                                                    value={editingCopticSource.title || ''}
+                                                    onChange={(e) => setEditingCopticSource(prev => ({ ...prev, title: e.target.value }))}
+                                                    required
+                                                    className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-amber-500/40"
+                                                />
+                                            </div>
+                                            <div>
+                                                <label className="block text-xs font-black text-slate-600 dark:text-slate-400 mb-1.5">المؤلف أو الجهة الكنسية المعتمدة:</label>
+                                                <input
+                                                    type="text"
+                                                    value={editingCopticSource.author || ''}
+                                                    onChange={(e) => setEditingCopticSource(prev => ({ ...prev, author: e.target.value }))}
+                                                    className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-amber-500/40"
+                                                />
+                                            </div>
+                                            <div>
+                                                <label className="block text-xs font-black text-slate-600 dark:text-slate-400 mb-1.5">التصنيف الكنسي:</label>
+                                                <select
+                                                    value={editingCopticSource.category || 'طقوس كنسية وألحان'}
+                                                    onChange={(e) => setEditingCopticSource(prev => ({ ...prev, category: e.target.value }))}
+                                                    className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-amber-500/40"
+                                                >
+                                                    <option value="طقوس كنسية وألحان">طقوس كنسية وألحان</option>
+                                                    <option value="عقيدة ولاهوت">عقيدة ولاهوت</option>
+                                                    <option value="مناهج مدارس الأحد">مناهج مدارس الأحد</option>
+                                                    <option value="قراءات وسنكسار">قراءات وسنكسار</option>
+                                                    <option value="روابط رسمية ومواقع">روابط رسمية ومواقع</option>
+                                                </select>
+                                            </div>
+                                        </div>
+
+                                        <div>
+                                            <label className="block text-xs font-black text-slate-600 dark:text-slate-400 mb-1.5">الرابط الرسمي (إن وُجد):</label>
+                                            <input
+                                                type="url"
+                                                value={editingCopticSource.url || ''}
+                                                onChange={(e) => setEditingCopticSource(prev => ({ ...prev, url: e.target.value }))}
+                                                className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-amber-500/40 ltr text-left"
+                                            />
+                                        </div>
+
+                                        <div>
+                                            <label className="block text-xs font-black text-slate-600 dark:text-slate-400 mb-1.5">محتوى أو خلاصة المرجع المعتمد:</label>
+                                            <textarea
+                                                value={editingCopticSource.content || ''}
+                                                onChange={(e) => setEditingCopticSource(prev => ({ ...prev, content: e.target.value }))}
+                                                rows={4}
+                                                className="w-full p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-amber-500/40 leading-relaxed"
+                                            />
+                                        </div>
+
+                                        <div className="flex justify-end gap-2">
+                                            <button
+                                                type="submit"
+                                                className="px-6 py-2.5 bg-amber-600 hover:bg-amber-700 text-white font-black rounded-xl text-xs transition-all flex items-center justify-center gap-2 border-none cursor-pointer shadow-md shadow-amber-600/10 active:scale-95"
+                                            >
+                                                <Check size={14} />
+                                                تحديث المرجع 💾✨
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => setEditingCopticSource(null)}
+                                                className="px-4 py-2.5 bg-slate-200 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold rounded-xl text-xs border-none cursor-pointer"
+                                            >
+                                                إلغاء
+                                            </button>
+                                        </div>
+                                    </form>
+                                )}
+
+                                {/* Filter Chips & Search Bar */}
+                                <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
+                                    <div className="flex items-center gap-1.5 overflow-x-auto pb-1 w-full sm:w-auto scrollbar-none">
+                                        {[
+                                            { id: 'all', label: 'الكل' },
+                                            { id: 'طقوس كنسية وألحان', label: 'طقوس وألحان' },
+                                            { id: 'عقيدة ولاهوت', label: 'عقيدة ولاهوت' },
+                                            { id: 'مناهج مدارس الأحد', label: 'مناهج مدارس الأحد' },
+                                            { id: 'قراءات وسنكسار', label: 'قراءات وسنكسار' },
+                                            { id: 'روابط رسمية ومواقع', label: 'روابط ومواقع' }
+                                        ].map(cat => (
+                                            <button
+                                                key={cat.id}
+                                                onClick={() => setCopticCategoryFilter(cat.id)}
+                                                className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all whitespace-nowrap border-none cursor-pointer ${
+                                                    copticCategoryFilter === cat.id
+                                                        ? 'bg-amber-600 text-white shadow-sm'
+                                                        : 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-900/60 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300'
+                                                }`}
+                                            >
+                                                {cat.label}
+                                            </button>
+                                        ))}
+                                    </div>
+
+                                    <div className="relative w-full sm:w-64">
+                                        <Search size={14} className="absolute right-3 top-3 text-slate-400" />
+                                        <input
+                                            type="text"
+                                            placeholder="بحث في المراجع والكتب..."
+                                            value={copticSearchQuery}
+                                            onChange={(e) => setCopticSearchQuery(e.target.value)}
+                                            className="w-full pr-8 pl-3 py-2 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-amber-500/40"
+                                        />
+                                    </div>
+                                </div>
+
+                                {/* Sources Cards Grid */}
+                                {loadingCopticSources ? (
+                                    <div className="flex flex-col items-center justify-center py-16 gap-3">
+                                        <div className="w-10 h-10 border-4 border-amber-600 border-t-transparent rounded-full animate-spin"></div>
+                                        <span className="text-sm text-slate-400 font-bold">جاري تحميل المراجع الكنسية المعتمدة...</span>
+                                    </div>
+                                ) : filteredCopticSources.length === 0 ? (
+                                    <div className="text-center py-16 text-slate-400 dark:text-slate-500 font-bold space-y-2">
+                                        <BookOpen size={36} className="mx-auto text-amber-500/50" />
+                                        <p className="text-sm">لم يتم العثور على مراجع تطابق البحث والتصنيف المحدد</p>
+                                        <p className="text-xs">يمكنك إضافة مراجع جديدة أو تغيير خيارات التصفية.</p>
+                                    </div>
+                                ) : (
+                                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                                        {filteredCopticSources.map((src) => (
+                                            <div 
+                                                key={src.id}
+                                                className="p-5 bg-gradient-to-br from-slate-50 to-amber-50/20 dark:from-slate-900/60 dark:to-slate-900/40 rounded-2xl border border-slate-200/80 dark:border-slate-800 space-y-3.5 relative group shadow-sm flex flex-col justify-between transition-all hover:border-amber-300 dark:hover:border-amber-800/80"
+                                            >
+                                                <div>
+                                                    <div className="flex items-start justify-between gap-2 mb-2">
+                                                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-amber-100/80 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[10px] font-black rounded-lg">
+                                                            {src.type === 'church_link' ? <Globe size={12} /> : <BookOpen size={12} />}
+                                                            {src.category || 'مرجع كنسي'}
+                                                        </span>
+                                                        <div className="flex items-center gap-1">
+                                                            <button
+                                                                onClick={() => setEditingCopticSource(src)}
+                                                                className="p-1.5 text-slate-400 hover:text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/40 rounded-lg border-none cursor-pointer transition-all"
+                                                                title="تعديل المرجع"
+                                                            >
+                                                                <Edit3 size={15} />
+                                                            </button>
+                                                            <button
+                                                                onClick={() => handleDeleteCopticSource(src.id, src.title)}
+                                                                className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg border-none cursor-pointer transition-all"
+                                                                title="حذف المرجع"
+                                                            >
+                                                                <Trash2 size={15} />
+                                                            </button>
+                                                        </div>
+                                                    </div>
+
+                                                    <h4 className="text-sm font-black text-slate-900 dark:text-slate-100 leading-snug">
+                                                        {src.title}
+                                                    </h4>
+                                                    <p className="text-xs font-bold text-amber-700 dark:text-amber-400 mt-1">
+                                                        ✍️ {src.author || 'الكنيسة القبطية الأرثوذكسية'}
+                                                    </p>
+
+                                                    {src.content && (
+                                                        <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-4 mt-2.5 leading-relaxed bg-white/70 dark:bg-slate-950/40 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800/60 whitespace-pre-line">
+                                                            {src.content}
+                                                        </p>
+                                                    )}
+                                                </div>
+
+                                                <div className="pt-2 border-t border-dashed border-slate-200 dark:border-slate-800 space-y-2">
+                                                    {src.url && (
+                                                        <a
+                                                            href={src.url}
+                                                            target="_blank"
+                                                            rel="noopener noreferrer"
+                                                            className="inline-flex items-center gap-1.5 text-xs font-black text-indigo-600 dark:text-indigo-400 hover:underline"
+                                                        >
+                                                            <ExternalLink size={13} />
+                                                            <span>فتح الرابط المعتمد</span>
+                                                        </a>
+                                                    )}
+                                                    <div className="flex justify-between items-center text-[10px] text-slate-400 font-bold">
+                                                        <span>بواسطة: {src.addedBy || 'النظام'}</span>
+                                                        <span>{src.timestamp ? new Date(src.timestamp).toLocaleDateString('ar-EG') : ''}</span>
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
                     </div>
                 </div>
             )}
 
             {/* Tab 3: History & Audit Log */}
-            {subTab === 'history' && (
+            {isGeneralAdmin && subTab === 'history' && (
                 <div className="space-y-6 animate-in fade-in duration-300">
-                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-6">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md space-y-6">
                         <div className="flex justify-between items-center flex-wrap gap-3">
                             <div>
-                                <h3 className="text-lg font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
+                                <h3 className="text-lg font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
                                     <History className="text-emerald-600 dark:text-emerald-400" size={22} /> سجل الاستفسارات المعتمدة والأرشيف ({currentHistoryList.length})
                                 </h3>
                                 <p className="text-xs text-slate-400 dark:text-slate-500 font-bold mt-1">
@@ -1602,7 +2217,7 @@ export default function AiDashboard() {
                             </div>
                         ) : currentHistoryList.length === 0 ? (
                             <div className="text-center py-16 text-slate-400 dark:text-slate-500 font-bold space-y-2">
-                                <Info size={32} className="mx-auto text-slate-350" />
+                                <Info size={32} className="mx-auto text-slate-300" />
                                 <p className="text-sm">لا توجد رسائل سابقة معتمدة مطابقة في هذا القسم.</p>
                                 <p className="text-xs text-slate-400">عند حسم أو اعتماد الرسائل، ستنتقل تلقائياً لحفظها هنا.</p>
                             </div>
@@ -1697,11 +2312,11 @@ export default function AiDashboard() {
             )}
 
             {/* Tab 4: Blocked Numbers Management */}
-            {subTab === 'blocked' && (
+            {subTab === 'blocked' && isGeneralAdmin && (
                 <div className="space-y-6 animate-in fade-in duration-300">
-                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-6">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md space-y-6">
                         <div>
-                            <h3 className="text-lg font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
+                            <h3 className="text-lg font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
                                 <Ban className="text-rose-600 dark:text-rose-400" size={22} /> إدارة حظر الأرقام (القائمة السوداء)
                             </h3>
                             <p className="text-xs text-slate-400 dark:text-slate-500 font-bold mt-1">
@@ -1710,7 +2325,7 @@ export default function AiDashboard() {
                         </div>
 
                         {/* Add Blocked Number Form */}
-                        <form onSubmit={handleAddBlockedNumber} className="p-5 bg-rose-50/40 dark:bg-rose-955/20 rounded-2xl border border-rose-150 dark:border-rose-900/30 space-y-4">
+                        <form onSubmit={handleAddBlockedNumber} className="p-5 bg-rose-50/40 dark:bg-rose-950/20 rounded-2xl border border-rose-200 dark:border-rose-900/30 space-y-4">
                             <h4 className="text-sm font-black text-rose-800 dark:text-rose-300 flex items-center gap-2">
                                 <PhoneOff size={16} /> حظر رقم هاتف جديد
                             </h4>
@@ -1748,8 +2363,8 @@ export default function AiDashboard() {
                         {/* Search & List of Blocked Numbers */}
                         <div className="space-y-4 pt-2">
                             <div className="flex justify-between items-center flex-wrap gap-3">
-                                <h4 className="text-base font-black text-slate-850 dark:text-slate-200 flex items-center gap-2">
-                                    <ShieldAlert size={18} className="text-rose-50" /> الأرقام المحظورة حالياً ({filteredBlockedNumbers.length})
+                                <h4 className="text-base font-black text-slate-800 dark:text-slate-200 flex items-center gap-2">
+                                    <ShieldAlert size={18} className="text-rose-500" /> الأرقام المحظورة حالياً ({filteredBlockedNumbers.length})
                                 </h4>
 
                                 <div className="relative min-w-[240px]">
@@ -1812,18 +2427,18 @@ export default function AiDashboard() {
             )}
 
             {/* Tab 5: Parent Portal Bot & Auto-Reply Hub */}
-            {subTab === 'parent_bot' && (
+            {subTab === 'parent_bot' && isGeneralAdmin && (
                 <div className="space-y-6 animate-in fade-in duration-300">
                     
                     {/* Top Overview & Instructions */}
-                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-4">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md space-y-4">
                         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
                             <div className="flex items-center gap-3">
                                 <div className="p-3 bg-blue-100 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 rounded-2xl">
                                     <Key size={26} />
                                 </div>
                                 <div>
-                                    <h3 className="text-xl font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
+                                    <h3 className="text-xl font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
                                         نظام استعادة وتفعيل كلمات سر أولياء الأمور عبر البوت 🤖
                                     </h3>
                                     <p className="text-xs text-slate-500 dark:text-slate-400 font-bold mt-0.5">
@@ -1842,9 +2457,9 @@ export default function AiDashboard() {
                     </div>
 
                     {/* Section 1: Bot Settings & Verification Controls */}
-                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-6">
-                        <div className="flex items-center justify-between border-b border-slate-150 dark:border-slate-800 pb-4">
-                            <h4 className="text-base font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md space-y-6">
+                        <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-4">
+                            <h4 className="text-base font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
                                 <Smartphone className="text-blue-600 dark:text-blue-400" size={20} />
                                 <span>إعدادات رقم هاتف البوت والتحقق الأمني</span>
                             </h4>
@@ -1939,10 +2554,10 @@ export default function AiDashboard() {
                     </div>
 
                     {/* Section 2: System Message Templates Customization */}
-                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-6">
-                        <div className="flex items-center justify-between border-b border-slate-150 dark:border-slate-800 pb-4 flex-wrap gap-3">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md space-y-6">
+                        <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-4 flex-wrap gap-3">
                             <div>
-                                <h4 className="text-base font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
+                                <h4 className="text-base font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
                                     <FileText className="text-indigo-600 dark:text-indigo-400" size={20} />
                                     <span>تخصيص قوالب رسائل البوت النظامية</span>
                                 </h4>
@@ -2003,7 +2618,7 @@ export default function AiDashboard() {
                     </div>
 
                     {/* Section 3: Live Bot Tester & Simulator */}
-                    <div className="bg-gradient-to-tr from-blue-50/60 to-indigo-50/60 dark:from-blue-955/20 dark:to-indigo-955/20 p-6 sm:p-8 rounded-3xl border border-blue-200/80 dark:border-blue-900/40 shadow-md space-y-6">
+                    <div className="bg-gradient-to-tr from-blue-50/60 to-indigo-50/60 dark:from-blue-950/20 dark:to-indigo-950/20 p-6 sm:p-8 rounded-3xl border border-blue-200/80 dark:border-blue-900/40 shadow-md space-y-6">
                         <div className="flex items-center justify-between border-b border-blue-200/60 dark:border-blue-800/40 pb-4">
                             <div>
                                 <h4 className="text-base font-black text-blue-950 dark:text-blue-100 flex items-center gap-2">
@@ -2038,7 +2653,7 @@ export default function AiDashboard() {
                         {testResult && (
                             <div className="animate-in fade-in duration-200 space-y-4">
                                 {testResult.error ? (
-                                    <div className="p-4 bg-rose-50 dark:bg-rose-955/30 border border-rose-200 dark:border-rose-900/40 rounded-2xl text-xs font-bold text-rose-700 dark:text-rose-300 flex items-center gap-2">
+                                    <div className="p-4 bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/40 rounded-2xl text-xs font-bold text-rose-700 dark:text-rose-300 flex items-center gap-2">
                                         <AlertCircle size={18} className="shrink-0" />
                                         <span>{testResult.error}</span>
                                     </div>
@@ -2061,7 +2676,7 @@ export default function AiDashboard() {
 
                                         {/* Linked Children List */}
                                         <div className="flex items-center gap-2 flex-wrap">
-                                            <span className="text-xs font-black text-slate-650 dark:text-slate-350">الأبناء المرتبطين:</span>
+                                            <span className="text-xs font-black text-slate-600 dark:text-slate-300">الأبناء المرتبطين:</span>
                                             {testResult.students.map(s => (
                                                 <span key={s.id} className="px-2.5 py-1 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 rounded-lg text-xs font-bold">
                                                     👤 {s.name} ({s.schoolGrade || s.assignedClass || 'فصل الخدمة'})
@@ -2070,7 +2685,7 @@ export default function AiDashboard() {
                                         </div>
 
                                         {/* Exact Message Preview Box */}
-                                        <div className="p-4 bg-slate-50 dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-medium whitespace-pre-wrap text-slate-850 dark:text-slate-100 leading-relaxed font-mono">
+                                        <div className="p-4 bg-slate-50 dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-medium whitespace-pre-wrap text-slate-800 dark:text-slate-100 leading-relaxed font-mono">
                                             {testResult.message}
                                         </div>
 
@@ -2116,7 +2731,7 @@ export default function AiDashboard() {
                                         <p className="text-xs text-slate-600 dark:text-slate-300 font-medium">
                                             النظام طبق قاعدة الأمان ولن يقوم بتسليم كلمة السر لهذا الرقم. هذه هي الرسالة النظامية التي سيتم الرد بها تلقائياً:
                                         </p>
-                                        <div className="p-4 bg-rose-50/40 dark:bg-rose-955/20 rounded-xl border border-rose-200/80 dark:border-rose-900/30 text-xs font-medium whitespace-pre-wrap text-rose-900 dark:text-rose-200 leading-relaxed font-mono">
+                                        <div className="p-4 bg-rose-50/40 dark:bg-rose-950/20 rounded-xl border border-rose-200/80 dark:border-rose-900/30 text-xs font-medium whitespace-pre-wrap text-rose-900 dark:text-rose-200 leading-relaxed font-mono">
                                             {testResult.message}
                                         </div>
                                     </div>
@@ -2126,10 +2741,10 @@ export default function AiDashboard() {
                     </div>
 
                     {/* Section 4: Quick Lookup & Direct WhatsApp Sender Tool */}
-                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-150 dark:border-slate-800/80 shadow-md space-y-6">
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-150 dark:border-slate-800 pb-4">
+                    <div className="bg-white dark:bg-[#1e293b] p-6 sm:p-8 rounded-3xl border border-slate-200 dark:border-slate-800/80 shadow-md space-y-6">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
                             <div>
-                                <h4 className="text-base font-black text-slate-850 dark:text-slate-100 flex items-center gap-2">
+                                <h4 className="text-base font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
                                     <Users className="text-blue-600 dark:text-blue-400" size={20} />
                                     <span>استعلام وإرسال كلمات السر السريع للمخدومين وأولياء الأمور</span>
                                 </h4>

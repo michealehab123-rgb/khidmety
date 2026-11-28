@@ -11,6 +11,7 @@ export default function PrintCardsTab({
     setSelectedStudentsPrint,
     isGeneralAdmin = false,
     allowedStages = [],
+    allowedClasses = null,
     handleBulkPrint,
     isAllPrintSelected,
     handleToggleSelectAllPrint,
@@ -18,6 +19,12 @@ export default function PrintCardsTab({
     handleToggleSelectStudentPrint,
     profileBasePath = 'admin'
 }) {
+    const classOptions = Array.isArray(allowedClasses)
+        ? allowedClasses
+        : (STAGE_CLASS_MAP[selectedStagePrint] || []);
+
+    const isClassRestrictedSingle = Array.isArray(allowedClasses) && allowedClasses.length <= 1;
+
     return (
         <div className="space-y-6 animate-in fade-in duration-300">
             <div className="flex flex-col lg:flex-row gap-4 items-center justify-between">
@@ -45,10 +52,12 @@ export default function PrintCardsTab({
                             setSelectedStudentsPrint([]);
                         }}
                         className="w-full sm:w-48 p-3 bg-white dark:bg-[#0f172a] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-800 rounded-xl font-bold outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50 transition-colors duration-300"
-                        disabled={selectedStagePrint === 'الكل'}
+                        disabled={selectedStagePrint === 'الكل' || isClassRestrictedSingle}
                     >
-                        <option value="الكل">{selectedStagePrint === 'الكل' ? 'كل الفصول' : 'كل فصول المرحلة'}</option>
-                        {(STAGE_CLASS_MAP[selectedStagePrint] || []).map(cls => (
+                        {(!Array.isArray(allowedClasses) || allowedClasses.length > 1) && (
+                            <option value="الكل">{selectedStagePrint === 'الكل' ? 'كل الفصول' : 'كل فصول المرحلة'}</option>
+                        )}
+                        {classOptions.map(cls => (
                             <option key={cls} value={cls}>{cls}</option>
                         ))}
                     </select>

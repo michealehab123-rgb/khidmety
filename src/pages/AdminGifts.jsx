@@ -1,52 +1,57 @@
 import { useState, useEffect, useMemo } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { db, doc, collection, onSnapshot, updateDoc, setDoc, getDocs, writeBatch, query, where } from '../firebase';
-import { Gift, Flame, ArrowLeft, Users, Cake, CalendarDays, RotateCcw, Check, FileSpreadsheet, RefreshCcw } from 'lucide-react';
+import { db, doc, collection, onSnapshot, updateDoc, setDoc, writeBatch } from '../firebase';
+import { Gift, Flame, ArrowLeft, Cake, RotateCcw, FileSpreadsheet, RefreshCcw } from 'lucide-react';
 import { exportToExcelGeneric } from '../utils/excelExport';
+import { STAGE_CLASS_MAP } from '../constants';
+import { normalizeArabic } from '../utils/dashboardHelpers';
+import { getSafeClassId, getStudentStage } from '../utils/storeConfig';
+import { logAuditEvent, AUDIT_CATEGORIES } from '../services/auditLogger';
 
-const STAGE_CLASS_MAP = {
-    'ابتدائي': [
-        'حضانة/ملائكة',
-        'أولى ابتدائى',
-        'ثانية ابتدائى',
-        'ثالثة ابتدائى',
-        'رابعة ابتدائى',
-        'خامسة ابتدائى',
-        'سادسة ابتدائي'
-    ],
-    'اعدادي': [
-        'اولي اعدادي',
-        'تانيه اعدادي',
-        'تالته اعدادي'
-    ],
-    'ثانوي': [
-        'اولي ثانوي',
-        'تانيه ثانوي',
-        'تالته ثانوي'
-    ]
-};
+const MONTHS = [
+    { value: 1, label: 'يناير (1)' },
+    { value: 2, label: 'فبراير (2)' },
+    { value: 3, label: 'مارس (3)' },
+    { value: 4, label: 'أبريل (4)' },
+    { value: 5, label: 'مايو (5)' },
+    { value: 6, label: 'يونيو (6)' },
+    { value: 7, label: 'يوليو (7)' },
+    { value: 8, label: 'أغسطس (8)' },
+    { value: 9, label: 'سبتمبر (9)' },
+    { value: 10, label: 'أكتوبر (10)' },
+    { value: 11, label: 'نوفمبر (11)' },
+    { value: 12, label: 'ديسمبر (12)' }
+];
 
-const normalizeArabic = (str) => {
-    if (!str) return '';
-    return str
-        .replace(/[أإآا]/g, 'ا')
-        .replace(/[ىي]/g, 'ي')
-        .replace(/[ةه]/g, 'ه')
-        .trim();
+const getStudentStreak = (st) => Number(st?.currentStreak ?? st?.attendanceStreak ?? 0);
+
+const getFormattedBirthday = (dateStr) => {
+    if (!dateStr) return '';
+    const parts = dateStr.split('-');
+    if (parts.length < 3) return dateStr;
+    const day = parseInt(parts[2], 10);
+    const monthNum = parseInt(parts[1], 10);
+
+    const arabicMonthNames = [
+        'يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو',
+        'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'
+    ];
+
+    const monthName = arabicMonthNames[monthNum - 1] || '';
+    return `${day} ${monthName}`;
 };
 
 export default function AdminGifts() {
-    const { servant, isGeneralAdmin, isServant, authorizedClasses } = useAuth();
+    const { user, servant, isGeneralAdmin, isServant, isStageServant, loading: authLoading, authorizedClasses } = useAuth();
     const navigate = useNavigate();
     const location = useLocation();
 
-    const roleNorm = servant?.role ? normalizeArabic(servant.role) : '';
-    const isStageServant = roleNorm.includes('مرحله');
+    const isAuthorized = isGeneralAdmin || isServant;
     const isClassServant = isServant && !isStageServant;
 
-    const [selectedStage, setSelectedStage] = useState('');
-    const [selectedClass, setSelectedClass] = useState('');
+    const [filterOverrides, setFilterOverrides] = useState({ key: '', stage: undefined, className: undefined });
+    const [tabOverride, setTabOverride] = useState({ key: '', tab: undefined });
     const [students, setStudents] = useState([]);
     const [attendanceConfigs, setAttendanceConfigs] = useState({});
     const [loading, setLoading] = useState(true);
@@ -54,9 +59,8 @@ export default function AdminGifts() {
 
     const prefilledStage = location.state?.prefilledStage || '';
     const prefilledClass = location.state?.prefilledClass || '';
-
-    // Tab state: 'four_weeks' or 'birthdays'
-    const [activeTab, setActiveTab] = useState(location.state?.activeTab || 'four_weeks');
+    const currentUserId = (isGeneralAdmin && user?.uid) || servant?.id || 'guest';
+    const navKey = `${location.key}|${currentUserId}`;
 
     // Birthday tracking states
     const today = new Date();
@@ -83,6 +87,15 @@ export default function AdminGifts() {
         return stages.length > 0 ? stages : Object.keys(STAGE_CLASS_MAP);
     }, [isGeneralAdmin, servant, authorizedClasses]);
 
+    const defaultStage = useMemo(() => {
+        if (prefilledStage && allowedStages.includes(prefilledStage)) return prefilledStage;
+        return allowedStages[0] || 'ابتدائي';
+    }, [prefilledStage, allowedStages]);
+
+    const selectedStage = filterOverrides.key === navKey && filterOverrides.stage !== undefined
+        ? filterOverrides.stage
+        : defaultStage;
+
     const allowedClasses = useMemo(() => {
         if (isGeneralAdmin) {
             return selectedStage ? (STAGE_CLASS_MAP[selectedStage] || []) : Object.values(STAGE_CLASS_MAP).flat();
@@ -92,20 +105,26 @@ export default function AdminGifts() {
         return (authorizedClasses || []).filter(cls => classesForStage.includes(cls));
     }, [isGeneralAdmin, servant, selectedStage, authorizedClasses]);
 
-    const MONTHS = [
-        { value: 1, label: 'يناير (1)' },
-        { value: 2, label: 'فبراير (2)' },
-        { value: 3, label: 'مارس (3)' },
-        { value: 4, label: 'أبريل (4)' },
-        { value: 5, label: 'مايو (5)' },
-        { value: 6, label: 'يونيو (6)' },
-        { value: 7, label: 'يوليو (7)' },
-        { value: 8, label: 'أغسطس (8)' },
-        { value: 9, label: 'سبتمبر (9)' },
-        { value: 10, label: 'أكتوبر (10)' },
-        { value: 11, label: 'نوفمبر (11)' },
-        { value: 12, label: 'ديسمبر (12)' }
-    ];
+    const defaultClass = useMemo(() => {
+        if (prefilledClass && (isGeneralAdmin || (authorizedClasses || []).includes(prefilledClass))) {
+            return prefilledClass;
+        }
+        if (!isGeneralAdmin && allowedClasses.length === 1) {
+            return allowedClasses[0];
+        }
+        if (isClassServant && (authorizedClasses || []).length === 1) {
+            return authorizedClasses[0];
+        }
+        return '';
+    }, [prefilledClass, isGeneralAdmin, authorizedClasses, allowedClasses, isClassServant]);
+
+    const selectedClass = filterOverrides.key === navKey && filterOverrides.className !== undefined
+        ? filterOverrides.className
+        : defaultClass;
+
+    const activeTab = tabOverride.key === navKey && tabOverride.tab !== undefined
+        ? tabOverride.tab
+        : (location.state?.activeTab || 'four_weeks');
 
     const yearsList = useMemo(() => {
         const startYear = 2026;
@@ -117,55 +136,20 @@ export default function AdminGifts() {
         return years;
     }, []);
 
-    // Handle initial state setup
+    // Sync configs and students (only when authorized)
     useEffect(() => {
-        if (isGeneralAdmin) {
-            setSelectedStage(prefilledStage || (allowedStages[0] || 'ابتدائي'));
-            setSelectedClass(prefilledClass || '');
-        } else if (isServant && servant) {
-            const initialStage = prefilledStage || (allowedStages.includes(selectedStage) ? selectedStage : (allowedStages[0] || 'ابتدائي'));
-            setSelectedStage(initialStage);
+        if (authLoading || !isAuthorized) return undefined;
 
-            if (isClassServant) {
-                if (prefilledClass && authorizedClasses.includes(prefilledClass)) {
-                    setSelectedClass(prefilledClass);
-                } else if (authorizedClasses.length === 1) {
-                    setSelectedClass(authorizedClasses[0]);
-                } else {
-                    setSelectedClass('');
-                }
-            } else {
-                setSelectedClass(prefilledClass || '');
-            }
-        }
-    }, [servant, isGeneralAdmin, isServant, prefilledStage, prefilledClass, authorizedClasses, isClassServant, allowedStages]);
-
-    // Sync tab state from navigation state
-    useEffect(() => {
-        if (location.state?.activeTab) {
-            setActiveTab(location.state.activeTab);
-        }
-    }, [location.state?.activeTab]);
-
-    // Auto-select class if there is only one allowed class
-    useEffect(() => {
-        if (!isGeneralAdmin && allowedClasses.length === 1) {
-            setSelectedClass(allowedClasses[0]);
-        }
-    }, [allowedClasses, isGeneralAdmin]);
-
-    // Sync configs and students
-    useEffect(() => {
         const unsubConfig = onSnapshot(collection(db, 'attendance_config'), (snapshot) => {
             const configMap = {};
-            snapshot.docs.forEach(doc => {
-                configMap[doc.id] = doc.data();
+            snapshot.docs.forEach(docSnap => {
+                configMap[docSnap.id] = docSnap.data();
             });
             setAttendanceConfigs(configMap);
         });
 
         const unsubStudents = onSnapshot(collection(db, 'students'), (snapshot) => {
-            const list = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            const list = snapshot.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() }));
             setStudents(list);
             setLoading(false);
         }, (error) => {
@@ -177,29 +161,41 @@ export default function AdminGifts() {
             unsubConfig();
             unsubStudents();
         };
-    }, []);
+    }, [authLoading, isAuthorized]);
+
+    const normAllowedClasses = useMemo(
+        () => new Set(allowedClasses.map(c => normalizeArabic(c))),
+        [allowedClasses]
+    );
 
     // 4-weeks streak student filtering & sorting
     const filteredStudents = useMemo(() => {
         if (!selectedStage || !selectedClass) return [];
+        const targetStageNorm = normalizeArabic(selectedStage);
+        const targetClassNorm = normalizeArabic(selectedClass);
+
         return students.filter(st => {
-            const studentStage = st.schoolGrade || st.stage || '';
-            const studentClass = st.assignedClass || st.class || '';
-            return normalizeArabic(studentStage) === normalizeArabic(selectedStage) && 
-                   normalizeArabic(studentClass) === normalizeArabic(selectedClass);
+            const stClass = st.assignedClass || st.schoolGrade || st.class || '';
+            const stClassNorm = normalizeArabic(stClass);
+            if (!stClassNorm || stClassNorm !== targetClassNorm) return false;
+
+            if (!isGeneralAdmin && !normAllowedClasses.has(stClassNorm)) return false;
+
+            const stStage = getStudentStage(st);
+            return !stStage || normalizeArabic(stStage) === targetStageNorm;
         });
-    }, [students, selectedStage, selectedClass]);
+    }, [students, selectedStage, selectedClass, isGeneralAdmin, normAllowedClasses]);
 
     const sortedStudents = useMemo(() => {
         return [...filteredStudents].sort((a, b) => {
             const aGifts = a.pendingGifts || 0;
             const bGifts = b.pendingGifts || 0;
             if (bGifts !== aGifts) return bGifts - aGifts;
-            
-            const aStreak = a.attendanceStreak || 0;
-            const bStreak = b.attendanceStreak || 0;
+
+            const aStreak = getStudentStreak(a);
+            const bStreak = getStudentStreak(b);
             if (bStreak !== aStreak) return bStreak - aStreak;
-            
+
             return (a.name || '').localeCompare(b.name || '', 'ar');
         });
     }, [filteredStudents]);
@@ -207,20 +203,14 @@ export default function AdminGifts() {
     // Birthday student filtering & sorting
     const birthdayStudents = useMemo(() => {
         if (!selectedStage || !selectedClass) return [];
-        return students.filter(st => {
-            const studentStage = st.schoolGrade || st.stage || '';
-            const studentClass = st.assignedClass || st.class || '';
-            const isMatch = normalizeArabic(studentStage) === normalizeArabic(selectedStage) && 
-                            normalizeArabic(studentClass) === normalizeArabic(selectedClass);
-            if (!isMatch) return false;
-
+        return filteredStudents.filter(st => {
             if (!st.birthDate) return false;
             const parts = st.birthDate.split('-');
             if (parts.length < 2) return false;
             const birthMonth = parseInt(parts[1], 10);
             return birthMonth === selectedMonth;
         });
-    }, [students, selectedStage, selectedClass, selectedMonth]);
+    }, [filteredStudents, selectedStage, selectedClass, selectedMonth]);
 
     const sortedBirthdayStudents = useMemo(() => {
         return [...birthdayStudents].sort((a, b) => {
@@ -236,15 +226,34 @@ export default function AdminGifts() {
         });
     }, [birthdayStudents]);
 
-    const safeClassId = selectedClass ? selectedClass.replace(/\//g, '-') : '';
+    if (authLoading) {
+        return (
+            <div className="flex flex-col items-center justify-center min-h-[60vh] gap-4">
+                <div className="animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-blue-600 dark:border-blue-400"></div>
+                <p className="text-lg font-medium text-gray-600 dark:text-slate-400">جاري التحقق من الصلاحيات...</p>
+            </div>
+        );
+    }
+
+    if (!isAuthorized) {
+        return <Navigate to="/admin/login" replace />;
+    }
+
+    const safeClassId = getSafeClassId(selectedClass);
     const isConsecutiveGiftEnabled = !!attendanceConfigs[safeClassId]?.consecutiveGiftEnabled;
 
     const handleToggleConsecutiveGift = async () => {
-        if (!selectedClass) return;
-        const safeId = selectedClass.replace(/\//g, '-');
+        if (!selectedClass || !safeClassId) return;
         const newValue = !isConsecutiveGiftEnabled;
         try {
-            await setDoc(doc(db, 'attendance_config', safeId), { consecutiveGiftEnabled: newValue }, { merge: true });
+            await setDoc(doc(db, 'attendance_config', safeClassId), { consecutiveGiftEnabled: newValue }, { merge: true });
+            logAuditEvent({
+                action: newValue ? 'تفعيل نظام مكافآت الـ 4 أسابيع' : 'إيقاف نظام مكافآت الـ 4 أسابيع',
+                category: AUDIT_CATEGORIES.SETTINGS,
+                details: `تم ${newValue ? 'تفعيل' : 'إيقاف'} نظام هدايا الالتزام (4 أسابيع) لفصل (${selectedClass})`,
+                targetName: selectedClass,
+                targetId: safeClassId
+            });
         } catch (error) {
             console.error("Error toggling consecutive gift setting:", error);
             alert("حدث خطأ أثناء تغيير الإعدادات");
@@ -257,10 +266,9 @@ export default function AdminGifts() {
 
         setIsResettingStreaks(true);
         try {
-            const studentsToReset = filteredStudents.filter(s => (s.attendanceStreak || 0) > 0 || (s.pendingGifts || 0) > 0);
+            const studentsToReset = filteredStudents.filter(s => getStudentStreak(s) > 0 || (s.pendingGifts || 0) > 0);
             if (studentsToReset.length === 0) {
                 alert('لا يوجد طلاب لديهم استريك أو هدايا مستحقة لتصفيرها.');
-                setIsResettingStreaks(false);
                 return;
             }
 
@@ -269,15 +277,24 @@ export default function AdminGifts() {
             for (let i = 0; i < studentsToReset.length; i += batchSize) {
                 const batch = writeBatch(db);
                 const chunk = studentsToReset.slice(i, i + batchSize);
-                chunk.forEach(student => {
-                    const ref = doc(db, 'students', student.id);
+                chunk.forEach(st => {
+                    const ref = doc(db, 'students', st.id);
                     batch.update(ref, {
+                        currentStreak: 0,
                         attendanceStreak: 0,
                         pendingGifts: 0
                     });
                 });
                 await batch.commit();
             }
+
+            logAuditEvent({
+                action: 'تصفير الاستريك والهدايا المستحقة لفصل',
+                category: AUDIT_CATEGORIES.ATTENDANCE,
+                details: `تم تصفير الاستريك والهدايا المستحقة لعدد ${studentsToReset.length} طالب في فصل (${selectedClass})`,
+                targetName: selectedClass,
+                targetId: safeClassId
+            });
 
             alert(`✅ تم تصفير الاستريك والهدايا المستحقة لعدد ${studentsToReset.length} طالب في فصل (${selectedClass}) بنجاح.`);
         } catch (error) {
@@ -290,7 +307,7 @@ export default function AdminGifts() {
 
     const handleExportConsecutiveExcel = () => {
         if (sortedStudents.length === 0) return;
-        
+
         const headers = [
             'م',
             'كود التعريف',
@@ -301,15 +318,16 @@ export default function AdminGifts() {
             'الهدايا المستحقة'
         ];
 
-        const rows = sortedStudents.map((student, idx) => {
+        const rows = sortedStudents.map((st, idx) => {
+            const streak = getStudentStreak(st);
             return [
                 idx + 1,
-                student.code || '',
-                student.name || '',
-                student.schoolGrade || selectedStage || '',
-                student.assignedClass || selectedClass || '',
-                student.attendanceStreak ? `${student.attendanceStreak} أسابيع` : '—',
-                student.pendingGifts ? `${student.pendingGifts} هدايا` : '—'
+                st.code || '',
+                st.name || '',
+                getStudentStage(st) || selectedStage || '',
+                st.assignedClass || st.schoolGrade || selectedClass || '',
+                streak > 0 ? `${streak} أسابيع` : '—',
+                st.pendingGifts ? `${st.pendingGifts} هدايا` : '—'
             ];
         });
 
@@ -322,7 +340,7 @@ export default function AdminGifts() {
 
     const handleExportBirthdayExcel = () => {
         if (sortedBirthdayStudents.length === 0) return;
-        
+
         const headers = [
             'م',
             'كود التعريف',
@@ -333,16 +351,16 @@ export default function AdminGifts() {
             'حالة استلام الهدية'
         ];
 
-        const rows = sortedBirthdayStudents.map((student, idx) => {
-            const claimedMap = student.birthdayGiftsClaimed || {};
+        const rows = sortedBirthdayStudents.map((st, idx) => {
+            const claimedMap = st.birthdayGiftsClaimed || {};
             const hasClaimed = !!claimedMap[selectedYear];
             return [
                 idx + 1,
-                student.code || '',
-                student.name || '',
-                student.schoolGrade || selectedStage || '',
-                student.assignedClass || selectedClass || '',
-                getFormattedBirthday(student.birthDate) || student.birthDate || '',
+                st.code || '',
+                st.name || '',
+                getStudentStage(st) || selectedStage || '',
+                st.assignedClass || st.schoolGrade || selectedClass || '',
+                getFormattedBirthday(st.birthDate) || st.birthDate || '',
                 hasClaimed ? `تم التسليم لعام ${selectedYear} 🎁` : 'لم يستلم ❌'
             ];
         });
@@ -354,13 +372,20 @@ export default function AdminGifts() {
         exportToExcelGeneric(headers, rows, sheetTitle, fileName);
     };
 
-    const claimGift = async (studentId, currentPendingGifts) => {
+    const claimGift = async (studentDocId, currentPendingGifts, studentName) => {
         if (currentPendingGifts <= 0) return;
         if (!window.confirm('هل أنت متأكد من تسليم الهدية للمخدوم؟ سيتم خصم هدية واحدة من الهدايا المستحقة.')) return;
         try {
-            const studentRef = doc(db, 'students', studentId);
+            const studentRef = doc(db, 'students', studentDocId);
             await updateDoc(studentRef, {
                 pendingGifts: Math.max(0, currentPendingGifts - 1)
+            });
+            logAuditEvent({
+                action: 'تسليم هدية التزام 4 أسابيع',
+                category: AUDIT_CATEGORIES.STUDENTS,
+                details: `تم تسليم هدية التزام للمخدوم "${studentName || studentDocId}" (${selectedClass})`,
+                targetName: studentName || studentDocId,
+                targetId: studentDocId
             });
             alert('تم تسليم الهدية للمخدوم بنجاح 🎁');
         } catch (error) {
@@ -369,16 +394,23 @@ export default function AdminGifts() {
         }
     };
 
-    const claimBirthdayGift = async (studentId, currentMap) => {
+    const claimBirthdayGift = async (studentDocId, currentMap, studentName) => {
         if (!window.confirm(`هل أنت متأكد من تسليم هدية عيد الميلاد لعام ${selectedYear} للمخدوم؟`)) return;
         try {
-            const studentRef = doc(db, 'students', studentId);
+            const studentRef = doc(db, 'students', studentDocId);
             const updatedMap = {
                 ...(currentMap || {}),
                 [selectedYear]: true
             };
             await updateDoc(studentRef, {
                 birthdayGiftsClaimed: updatedMap
+            });
+            logAuditEvent({
+                action: 'تسليم هدية عيد ميلاد',
+                category: AUDIT_CATEGORIES.STUDENTS,
+                details: `تم تسليم هدية عيد الميلاد لعام ${selectedYear} للمخدوم "${studentName || studentDocId}" (${selectedClass})`,
+                targetName: studentName || studentDocId,
+                targetId: studentDocId
             });
             alert('تم تسليم هدية عيد الميلاد بنجاح 🎁');
         } catch (error) {
@@ -387,36 +419,27 @@ export default function AdminGifts() {
         }
     };
 
-    const unclaimBirthdayGift = async (studentId, currentMap) => {
+    const unclaimBirthdayGift = async (studentDocId, currentMap, studentName) => {
         if (!window.confirm(`هل أنت متأكد من إلغاء تسليم هدية عيد الميلاد لعام ${selectedYear} للمخدوم؟`)) return;
         try {
-            const studentRef = doc(db, 'students', studentId);
+            const studentRef = doc(db, 'students', studentDocId);
             const updatedMap = { ...(currentMap || {}) };
             delete updatedMap[selectedYear];
             await updateDoc(studentRef, {
                 birthdayGiftsClaimed: updatedMap
+            });
+            logAuditEvent({
+                action: 'إلغاء تسليم هدية عيد ميلاد',
+                category: AUDIT_CATEGORIES.STUDENTS,
+                details: `تم التراجع عن تسليم هدية عيد الميلاد لعام ${selectedYear} للمخدوم "${studentName || studentDocId}"`,
+                targetName: studentName || studentDocId,
+                targetId: studentDocId
             });
             alert('تم إلغاء تسليم هدية عيد الميلاد بنجاح ↩️');
         } catch (error) {
             console.error("Error unclaiming birthday gift:", error);
             alert('حدث خطأ أثناء إلغاء تسليم الهدية');
         }
-    };
-
-    const getFormattedBirthday = (dateStr) => {
-        if (!dateStr) return '';
-        const parts = dateStr.split('-');
-        if (parts.length < 3) return dateStr;
-        const day = parseInt(parts[2], 10);
-        const monthNum = parseInt(parts[1], 10);
-        
-        const arabicMonthNames = [
-            'يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو',
-            'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'
-        ];
-        
-        const monthName = arabicMonthNames[monthNum - 1] || '';
-        return `${day} ${monthName}`;
     };
 
     const handleBack = () => {
@@ -451,7 +474,7 @@ export default function AdminGifts() {
             {loading ? (
                 <div className="flex flex-col items-center justify-center min-h-[40vh] gap-4">
                     <div className="animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-blue-600"></div>
-                    <p className="text-lg font-bold text-slate-400 dark:text-slate-505">تحميل البيانات...</p>
+                    <p className="text-lg font-bold text-slate-400 dark:text-slate-500">تحميل البيانات...</p>
                 </div>
             ) : (
                 <div className="space-y-6">
@@ -459,10 +482,10 @@ export default function AdminGifts() {
                     <div className="flex bg-slate-100 dark:bg-[#1e293b] p-1.5 rounded-2xl w-full sm:w-fit border border-slate-200/50 dark:border-slate-800 mb-6">
                         <button
                             type="button"
-                            onClick={() => setActiveTab('four_weeks')}
+                            onClick={() => setTabOverride({ key: navKey, tab: 'four_weeks' })}
                             className={`flex items-center justify-center gap-2 px-6 py-2.5 rounded-xl font-bold text-sm transition-all cursor-pointer border-none flex-1 sm:flex-initial ${
                                 activeTab === 'four_weeks'
-                                    ? 'bg-white dark:bg-[#0f172a] text-blue-600 dark:text-blue-450 shadow-sm'
+                                    ? 'bg-white dark:bg-[#0f172a] text-blue-600 dark:text-blue-400 shadow-sm'
                                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-300'
                             }`}
                         >
@@ -471,10 +494,10 @@ export default function AdminGifts() {
                         </button>
                         <button
                             type="button"
-                            onClick={() => setActiveTab('birthdays')}
+                            onClick={() => setTabOverride({ key: navKey, tab: 'birthdays' })}
                             className={`flex items-center justify-center gap-2 px-6 py-2.5 rounded-xl font-bold text-sm transition-all cursor-pointer border-none flex-1 sm:flex-initial ${
                                 activeTab === 'birthdays'
-                                    ? 'bg-white dark:bg-[#0f172a] text-blue-600 dark:text-blue-450 shadow-sm'
+                                    ? 'bg-white dark:bg-[#0f172a] text-blue-600 dark:text-blue-400 shadow-sm'
                                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-300'
                             }`}
                         >
@@ -491,8 +514,7 @@ export default function AdminGifts() {
                                 <select
                                     value={selectedStage}
                                     onChange={(e) => {
-                                        setSelectedStage(e.target.value);
-                                        setSelectedClass('');
+                                        setFilterOverrides({ key: navKey, stage: e.target.value, className: '' });
                                     }}
                                     disabled={!isGeneralAdmin && allowedStages.length <= 1}
                                     className="w-full p-3 bg-slate-50 dark:bg-[#0f172a] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-800 rounded-xl font-bold outline-none focus:ring-2 focus:ring-blue-500 transition-colors disabled:opacity-60 cursor-pointer"
@@ -507,7 +529,7 @@ export default function AdminGifts() {
                             <div className="flex-1">
                                 <select
                                     value={selectedClass}
-                                    onChange={(e) => setSelectedClass(e.target.value)}
+                                    onChange={(e) => setFilterOverrides({ key: navKey, stage: selectedStage, className: e.target.value })}
                                     disabled={!selectedStage || (!isGeneralAdmin && !isStageServant && allowedClasses.length <= 1)}
                                     className="w-full p-3 bg-slate-50 dark:bg-[#0f172a] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-800 rounded-xl font-bold outline-none focus:ring-2 focus:ring-blue-500 transition-colors disabled:opacity-60 cursor-pointer"
                                 >
@@ -553,7 +575,7 @@ export default function AdminGifts() {
                                 {/* Settings Configuration Card */}
                                 <div className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 shadow-sm rounded-2xl p-6 transition-all">
                                     <div className="max-w-xl space-y-3">
-                                        <div className="flex justify-between items-center bg-slate-50 dark:bg-[#0f172a]/55 border border-slate-200/50 dark:border-slate-800 p-4 rounded-xl transition-all">
+                                        <div className="flex justify-between items-center bg-slate-50 dark:bg-[#0f172a]/50 border border-slate-200/50 dark:border-slate-800 p-4 rounded-xl transition-all">
                                             <div className="flex flex-col gap-1 text-right">
                                                 <span className="text-sm font-bold text-slate-800 dark:text-slate-200">
                                                     تفعيل نظام المكافآت (4 أسابيع متتالية) لفصل ({selectedClass})
@@ -564,7 +586,7 @@ export default function AdminGifts() {
                                             </div>
                                             <button
                                                 onClick={handleToggleConsecutiveGift}
-                                                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-205 ease-in-out focus:outline-none ${isConsecutiveGiftEnabled ? 'bg-emerald-500' : 'bg-slate-600'}`}
+                                                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${isConsecutiveGiftEnabled ? 'bg-emerald-500' : 'bg-slate-600'}`}
                                                 type="button"
                                                 dir="ltr"
                                             >
@@ -590,7 +612,7 @@ export default function AdminGifts() {
                                                     disabled={isResettingStreaks || sortedStudents.length === 0}
                                                     className={`flex items-center gap-2 px-4 py-2 rounded-xl font-bold text-sm transition-all border cursor-pointer ${
                                                         isResettingStreaks
-                                                            ? 'bg-slate-100 dark:bg-slate-800 text-slate-400 dark:text-slate-555 border-slate-200 dark:border-slate-700 cursor-not-allowed'
+                                                            ? 'bg-slate-100 dark:bg-slate-800 text-slate-400 dark:text-slate-500 border-slate-200 dark:border-slate-700 cursor-not-allowed'
                                                             : 'bg-rose-500 hover:bg-rose-600 text-white border-rose-500 hover:border-rose-600 shadow-sm'
                                                     }`}
                                                     type="button"
@@ -605,7 +627,7 @@ export default function AdminGifts() {
 
                                 {/* Roster Table Card */}
                                 <div className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 shadow-sm rounded-2xl p-6 transition-all">
-                                    <h3 className="text-lg font-black text-slate-805 dark:text-slate-150 mb-6 pb-2 border-b border-slate-100 dark:border-slate-800 flex justify-between items-center">
+                                    <h3 className="text-lg font-black text-slate-800 dark:text-slate-100 mb-6 pb-2 border-b border-slate-100 dark:border-slate-800 flex justify-between items-center">
                                         <span>قائمة التزام الطلاب والهدايا - ({selectedClass})</span>
                                         <div className="flex items-center gap-3">
                                             {sortedStudents.length > 0 && (
@@ -624,7 +646,7 @@ export default function AdminGifts() {
                                     </h3>
 
                                     {sortedStudents.length === 0 ? (
-                                        <div className="py-12 text-center text-slate-450 dark:text-slate-500 font-bold border border-dashed border-slate-200 dark:border-slate-800 rounded-xl">
+                                        <div className="py-12 text-center text-slate-400 dark:text-slate-500 font-bold border border-dashed border-slate-200 dark:border-slate-800 rounded-xl">
                                             لا يوجد طلاب مسجلين في هذا الفصل حالياً
                                         </div>
                                     ) : (
@@ -640,24 +662,25 @@ export default function AdminGifts() {
                                                     </tr>
                                                 </thead>
                                                 <tbody>
-                                                    {sortedStudents.map(student => {
-                                                        const hasStreak = (student.attendanceStreak || 0) > 0;
-                                                        const hasGifts = (student.pendingGifts || 0) > 0;
-                                                        const studentProfileUrl = isGeneralAdmin ? `/admin/student/${student.id}` : `/servant/student/${student.id}`;
+                                                    {sortedStudents.map(st => {
+                                                        const streakCount = getStudentStreak(st);
+                                                        const hasStreak = streakCount > 0;
+                                                        const hasGifts = (st.pendingGifts || 0) > 0;
+                                                        const studentProfileUrl = isGeneralAdmin ? `/admin/student/${st.id}` : `/servant/student/${st.id}`;
                                                         return (
-                                                            <tr key={student.id} className="border-b border-slate-150 dark:border-slate-800/60 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors">
+                                                            <tr key={st.id} className="border-b border-slate-200 dark:border-slate-800/60 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors">
                                                                 <td className="p-3 font-bold text-slate-800 dark:text-slate-200">
-                                                                    <a href={studentProfileUrl} className="text-blue-500 hover:underline hover:text-blue-600 transition-colors">
-                                                                        {student.name}
-                                                                    </a>
+                                                                    <Link to={studentProfileUrl} className="text-blue-500 hover:underline hover:text-blue-600 transition-colors">
+                                                                        {st.name}
+                                                                    </Link>
                                                                 </td>
-                                                                <td className="p-3 font-mono text-sm text-slate-550 dark:text-slate-450 font-bold">
-                                                                    #{student.code}
+                                                                <td className="p-3 font-mono text-sm text-slate-500 dark:text-slate-400 font-bold">
+                                                                    #{st.code}
                                                                 </td>
                                                                 <td className="p-3 text-center">
                                                                     {hasStreak ? (
                                                                         <span className="inline-flex items-center gap-1 px-3 py-1 bg-orange-100 dark:bg-orange-950/40 text-orange-600 dark:text-orange-400 rounded-full font-bold text-xs" dir="ltr">
-                                                                            🔥 {student.attendanceStreak} أسابيع
+                                                                            🔥 {streakCount} أسابيع
                                                                         </span>
                                                                     ) : (
                                                                         <span className="text-slate-400 dark:text-slate-600 font-medium">—</span>
@@ -666,7 +689,7 @@ export default function AdminGifts() {
                                                                 <td className="p-3 text-center">
                                                                     {hasGifts ? (
                                                                         <span className="inline-flex items-center gap-1 px-3 py-1 bg-amber-100 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400 rounded-full font-bold text-xs" dir="ltr">
-                                                                            🎁 {student.pendingGifts} هدايا
+                                                                            🎁 {st.pendingGifts} هدايا
                                                                         </span>
                                                                     ) : (
                                                                         <span className="text-slate-400 dark:text-slate-600 font-medium">—</span>
@@ -675,7 +698,7 @@ export default function AdminGifts() {
                                                                 <td className="p-3 text-center">
                                                                     {hasGifts ? (
                                                                         <button
-                                                                            onClick={() => claimGift(student.id, student.pendingGifts)}
+                                                                            onClick={() => claimGift(st.id, st.pendingGifts, st.name)}
                                                                             className="bg-amber-500 hover:bg-amber-600 text-white px-3 py-1.5 rounded-lg text-xs font-bold transition-colors shadow-md inline-flex items-center gap-1 cursor-pointer border-none"
                                                                         >
                                                                             🎁 تسليم الهدية
@@ -696,7 +719,7 @@ export default function AdminGifts() {
                         ) : (
                             /* Birthday Roster Table Card */
                             <div className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 shadow-sm rounded-2xl p-6 transition-all">
-                                <h3 className="text-lg font-black text-slate-800 dark:text-slate-150 mb-6 pb-2 border-b border-slate-100 dark:border-slate-800 flex justify-between items-center">
+                                <h3 className="text-lg font-black text-slate-800 dark:text-slate-100 mb-6 pb-2 border-b border-slate-100 dark:border-slate-800 flex justify-between items-center">
                                     <span>قائمة أعياد ميلاد المخدومين - ({selectedClass})</span>
                                     <div className="flex items-center gap-3">
                                         {sortedBirthdayStudents.length > 0 && (
@@ -715,7 +738,7 @@ export default function AdminGifts() {
                                 </h3>
 
                                 {sortedBirthdayStudents.length === 0 ? (
-                                    <div className="py-12 text-center text-slate-450 dark:text-slate-500 font-bold border border-dashed border-slate-200 dark:border-slate-800 rounded-xl">
+                                    <div className="py-12 text-center text-slate-400 dark:text-slate-500 font-bold border border-dashed border-slate-200 dark:border-slate-800 rounded-xl">
                                         لا يوجد مخدومين لديهم أعياد ميلاد في هذا الشهر بالفصل المختار
                                     </div>
                                 ) : (
@@ -731,22 +754,22 @@ export default function AdminGifts() {
                                                 </tr>
                                             </thead>
                                             <tbody>
-                                                {sortedBirthdayStudents.map(student => {
-                                                    const claimedMap = student.birthdayGiftsClaimed || {};
+                                                {sortedBirthdayStudents.map(st => {
+                                                    const claimedMap = st.birthdayGiftsClaimed || {};
                                                     const hasClaimed = !!claimedMap[selectedYear];
-                                                    const studentProfileUrl = isGeneralAdmin ? `/admin/student/${student.id}` : `/servant/student/${student.id}`;
+                                                    const studentProfileUrl = isGeneralAdmin ? `/admin/student/${st.id}` : `/servant/student/${st.id}`;
                                                     return (
-                                                        <tr key={student.id} className="border-b border-slate-150 dark:border-slate-800/60 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors">
+                                                        <tr key={st.id} className="border-b border-slate-200 dark:border-slate-800/60 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors">
                                                             <td className="p-3 font-bold text-slate-800 dark:text-slate-200">
-                                                                <a href={studentProfileUrl} className="text-blue-500 hover:underline hover:text-blue-600 transition-colors">
-                                                                    {student.name}
-                                                                </a>
+                                                                <Link to={studentProfileUrl} className="text-blue-500 hover:underline hover:text-blue-600 transition-colors">
+                                                                    {st.name}
+                                                                </Link>
                                                             </td>
-                                                            <td className="p-3 font-mono text-sm text-slate-550 dark:text-slate-450 font-bold">
-                                                                #{student.code}
+                                                            <td className="p-3 font-mono text-sm text-slate-500 dark:text-slate-400 font-bold">
+                                                                #{st.code}
                                                             </td>
                                                             <td className="p-3 text-center font-bold text-slate-600 dark:text-white">
-                                                                {getFormattedBirthday(student.birthDate)}
+                                                                {getFormattedBirthday(st.birthDate)}
                                                             </td>
                                                             <td className="p-3 text-center">
                                                                 {hasClaimed ? (
@@ -762,7 +785,7 @@ export default function AdminGifts() {
                                                             <td className="p-3 text-center">
                                                                 {hasClaimed ? (
                                                                     <button
-                                                                        onClick={() => unclaimBirthdayGift(student.id, claimedMap)}
+                                                                        onClick={() => unclaimBirthdayGift(st.id, claimedMap, st.name)}
                                                                         className="bg-rose-500 hover:bg-rose-600 text-white px-3 py-1.5 rounded-lg text-xs font-bold transition-colors shadow-md inline-flex items-center gap-1 cursor-pointer border-none"
                                                                     >
                                                                         <RotateCcw size={12} />
@@ -770,7 +793,7 @@ export default function AdminGifts() {
                                                                     </button>
                                                                 ) : (
                                                                     <button
-                                                                        onClick={() => claimBirthdayGift(student.id, claimedMap)}
+                                                                        onClick={() => claimBirthdayGift(st.id, claimedMap, st.name)}
                                                                         className="bg-emerald-500 hover:bg-emerald-600 text-white px-3 py-1.5 rounded-lg text-xs font-bold transition-colors shadow-md inline-flex items-center gap-1 cursor-pointer border-none"
                                                                     >
                                                                         🎁 تسليم الهدية
@@ -787,7 +810,7 @@ export default function AdminGifts() {
                             </div>
                         )
                     ) : (
-                        <div className="text-center py-12 text-slate-550 dark:text-slate-500 font-bold text-sm bg-slate-100/40 dark:bg-[#1e293b]/20 rounded-2xl border border-dashed border-slate-200 dark:border-slate-800">
+                        <div className="text-center py-12 text-slate-500 dark:text-slate-500 font-bold text-sm bg-slate-100/40 dark:bg-[#1e293b]/20 rounded-2xl border border-dashed border-slate-200 dark:border-slate-800">
                             يرجى اختيار المرحلة والفصل لعرض وإدارة مكافآت الالتزام والهدايا.
                         </div>
                     )}

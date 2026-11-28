@@ -1,39 +1,12 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
-import { doc, onSnapshot, updateDoc, db, collection } from '../firebase';
-import { Save, User, ArrowRight, Shield, BookOpen, Calendar, Check, ClipboardList, Activity } from 'lucide-react';
+import { doc, onSnapshot, updateDoc, setDoc, db, collection } from '../firebase';
+import { Save, User, ArrowRight, Shield, BookOpen, Calendar, ClipboardList, Activity } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-
-const STAGE_CLASS_MAP = {
-  'ابتدائي': [
-    'حضانة/ملائكة',
-    'أولى ابتدائى',
-    'ثانية ابتدائى',
-    'ثالثة ابتدائى',
-    'رابعة ابتدائى',
-    'خامسة ابتدائى',
-    'سادسة ابتدائي'
-  ],
-  'اعدادي': [
-    'اولي اعدادي',
-    'تانيه اعدادي',
-    'تالته اعدادي'
-  ],
-  'ثانوي': [
-    'اولي ثانوي',
-    'تانيه ثانوي',
-    'تالته ثانوي'
-  ]
-};
-
-const normalizeArabic = (str) => {
-    if (!str) return '';
-    return str
-        .replace(/[أإآا]/g, 'ا')
-        .replace(/[ىي]/g, 'ي')
-        .replace(/[ةه]/g, 'ه')
-        .trim();
-};
+import { STAGE_CLASS_MAP } from '../constants';
+import { normalizeArabic, filterStudentsForServant } from '../utils/dashboardHelpers';
+import { logAuditEvent, AUDIT_CATEGORIES } from '../services/auditLogger';
+import { getLastFridayDate } from '../utils/dateHelpers';
 
 const getCleanCreatedAtTime = (s) => {
     try {
@@ -74,7 +47,7 @@ const getFridayKeyForDate = (dateObj) => {
         const m = String(friday.getMonth() + 1).padStart(2, '0');
         const day = String(friday.getDate()).padStart(2, '0');
         return `${y}-${m}-${day}`;
-    } catch (e) {
+    } catch {
         return '';
     }
 };
@@ -83,7 +56,7 @@ const generateWeeks = () => {
     const weeks = [];
     const today = new Date();
     
-    const currentFridayKey = getFridayKeyForDate(today);
+    const currentFridayKey = getLastFridayDate(today);
     const parts = currentFridayKey ? currentFridayKey.split('-') : [];
     const currentFriday = parts.length === 3 
         ? new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])) 
@@ -154,7 +127,7 @@ const getFridaysInMonth = (year, month) => {
 export default function AdminServantProfile() {
     const { id } = useParams();
     const navigate = useNavigate();
-    const { isGeneralAdmin, isStageServant: isCurrentStageServant, servant: currentServant, authorizedClasses: currentAuthorizedClasses, loading: authLoading } = useAuth();
+    const { user, isGeneralAdmin, isStageServant: isCurrentStageServant, servant: currentServant, authorizedClasses: currentAuthorizedClasses, loading: authLoading } = useAuth();
     const [servant, setServant] = useState(null);
     const [loading, setLoading] = useState(true);
     const [permissionError, setPermissionError] = useState('');
@@ -174,21 +147,27 @@ export default function AdminServantProfile() {
     const [selectedYear, setSelectedYear] = useState(new Date().getFullYear());
     const [students, setStudents] = useState([]);
     const [studentsLoading, setStudentsLoading] = useState(true);
+    const initializedServantIdRef = useRef(null);
 
     useEffect(() => {
+        if (authLoading) return;
+        if (permissionError) return;
+        if (!isGeneralAdmin && (!isCurrentStageServant || !currentServant)) return;
+
+        setStudentsLoading(true);
         const unsub = onSnapshot(collection(db, 'students'), (snap) => {
-            const list = [];
-            snap.forEach(docSnap => {
-                list.push({ id: docSnap.id, ...docSnap.data() });
-            });
-            setStudents(list);
+            const list = snap.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() }));
+            const scopedList = isGeneralAdmin
+                ? list
+                : filterStudentsForServant(list, currentServant, currentAuthorizedClasses);
+            setStudents(scopedList);
             setStudentsLoading(false);
         }, (error) => {
             console.error("Error fetching students:", error);
             setStudentsLoading(false);
         });
         return unsub;
-    }, []);
+    }, [authLoading, permissionError, isGeneralAdmin, isCurrentStageServant, currentServant, currentAuthorizedClasses]);
 
     // Set default selected week key (default to current week's Friday key)
     useEffect(() => {
@@ -429,7 +408,7 @@ export default function AdminServantProfile() {
         }
 
         return { homeVisits, phoneVisits };
-    }, [students, servant, reportType, selectedWeekKey, selectedMonth, selectedYear, currentFridaysOfMonth, weeksList]);
+    }, [students, servant, reportType, selectedWeekKey, selectedMonth, selectedYear, weeksList]);
 
     const handleToggleWeeklyFollowUp = async (weekKey, field, currentValue) => {
         const updatedWeeklyFollowUp = {
@@ -444,11 +423,49 @@ export default function AdminServantProfile() {
             await updateDoc(doc(db, 'servants', id), {
                 weeklyFollowUp: updatedWeeklyFollowUp
             });
+
+            // مزامنة مع سجل توثيق نشاط الخادم (servantActivityLogs)
+            const targetData = updatedWeeklyFollowUp[weekKey] || {};
+            const activities = [];
+            if (targetData.attendanceService) activities.push('حضور الخدمة');
+            if (targetData.attendanceLiturgy) activities.push('حضور القداس');
+            if (targetData.attendanceMeeting) activities.push('حضور اجتماع الخدام');
+            if (targetData.preparation) activities.push('التحضير للدرس');
+
+            setDoc(doc(db, 'servantActivityLogs', `${id}_${weekKey}`), {
+                servantId: String(servant?.id || servant?.code || id),
+                servantName: typeof servant?.name === 'object' ? servant?.name?.name : (servant?.name || ''),
+                servantPhone: servant?.phone || '',
+                stage: servant?.assignedStage || servant?.stage || '',
+                className: servant?.assignedClass || servant?.myClass || '',
+                fridayDate: weekKey,
+                status: activities.length > 0 ? 'attended' : 'absent',
+                activities,
+                submittedAt: new Date().toISOString()
+            }, { merge: true }).catch(() => {});
         } catch (error) {
             console.error("Error updating weekly follow-up:", error);
             alert('حدث خطأ أثناء تحديث المتابعة');
         }
     };
+
+    const handleToggleSelfFollowUp = async () => {
+        if (!id || !servant) return;
+        const currentAllowed = servant.allowSelfFollowUp !== false;
+        const nextAllowed = !currentAllowed;
+        try {
+            await updateDoc(doc(db, 'servants', id), {
+                allowSelfFollowUp: nextAllowed
+            });
+        } catch (error) {
+            console.error("Error toggling allowSelfFollowUp:", error);
+            alert('حدث خطأ أثناء تحديث حالة ميزة أنا رايح فين؟');
+        }
+    };
+
+    useEffect(() => {
+        initializedServantIdRef.current = null;
+    }, [id]);
 
     useEffect(() => {
         if (authLoading) return;
@@ -476,9 +493,10 @@ export default function AdminServantProfile() {
                     matchedStages = data.assignedStages.filter(st => Object.keys(STAGE_CLASS_MAP).includes(st));
                 } else {
                     const rawStage = data.assignedStage || data.grade || '';
-                    if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) matchedStages.push('ابتدائي');
-                    if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) matchedStages.push('اعدادي');
-                    if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) matchedStages.push('ثانوي');
+                    const normRawStage = normalizeArabic(rawStage);
+                    if (normRawStage.includes('ابتدائي')) matchedStages.push('ابتدائي');
+                    if (normRawStage.includes('اعدادي')) matchedStages.push('اعدادي');
+                    if (normRawStage.includes('ثانوي')) matchedStages.push('ثانوي');
                 }
                 const matchedStage = matchedStages.join(' - ') || Object.keys(STAGE_CLASS_MAP).find(
                     key => normalizeArabic(key) === normalizeArabic(data.assignedStage || '')
@@ -490,7 +508,7 @@ export default function AdminServantProfile() {
                     const myStages = Array.isArray(currentServant?.assignedStages) && currentServant.assignedStages.length > 0 
                         ? currentServant.assignedStages 
                         : (myStageRaw ? [myStageRaw] : []);
-                    const hasCommonStage = matchedStages.some(st => myStages.some(mst => mst.includes(st)));
+                    const hasCommonStage = matchedStages.some(st => myStages.some(mst => normalizeArabic(mst).includes(normalizeArabic(st))));
                     if (!hasCommonStage) {
                         setPermissionError('غير مسموح لك بتعديل صلاحيات خادم من خارج مرحلتك الدراسية.');
                         setLoading(false);
@@ -500,55 +518,58 @@ export default function AdminServantProfile() {
 
                 setServant({ id: docSnap.id, ...data });
 
-                const rawClass = data.assignedClass || data.assignment || '';
-                const rawManagedClasses = data.managedClasses || [];
-                const rawMyClasses = data.myClasses || [];
-                const allAvailableClasses = matchedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+                if (initializedServantIdRef.current !== docSnap.id) {
+                    initializedServantIdRef.current = docSnap.id;
 
-                let matchedClass = '';
-                if (allAvailableClasses.length > 0) {
-                    const normClass = normalizeArabic(rawClass);
-                    matchedClass = allAvailableClasses.find(
-                        cls => normalizeArabic(cls) === normClass
-                    ) || '';
-                }
+                    const rawClass = data.assignedClass || data.assignment || '';
+                    const rawManagedClasses = data.managedClasses || [];
+                    const allAvailableClasses = matchedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
 
-                let matchedManagedClasses = [];
-                if (allAvailableClasses.length > 0 && Array.isArray(rawManagedClasses)) {
-                    matchedManagedClasses = rawManagedClasses.map(rc => {
-                        const normRc = normalizeArabic(rc);
-                        return allAvailableClasses.find(
-                            cls => normalizeArabic(cls) === normRc
+                    let matchedClass = '';
+                    if (allAvailableClasses.length > 0) {
+                        const normClass = normalizeArabic(rawClass);
+                        matchedClass = allAvailableClasses.find(
+                            cls => normalizeArabic(cls) === normClass
                         ) || '';
-                    }).filter(Boolean);
+                    }
+
+                    let matchedManagedClasses = [];
+                    if (allAvailableClasses.length > 0 && Array.isArray(rawManagedClasses)) {
+                        matchedManagedClasses = rawManagedClasses.map(rc => {
+                            const normRc = normalizeArabic(rc);
+                            return allAvailableClasses.find(
+                                cls => normalizeArabic(cls) === normRc
+                            ) || '';
+                        }).filter(Boolean);
+                    }
+
+                    let matchedMyClasses = [];
+                    if (allAvailableClasses.length > 0 && Array.isArray(data.myClasses) && data.myClasses.length > 0) {
+                        matchedMyClasses = data.myClasses.map(rc => {
+                            const normRc = normalizeArabic(rc);
+                            return allAvailableClasses.find(
+                                cls => normalizeArabic(cls) === normRc
+                            ) || '';
+                        }).filter(Boolean);
+                    } else if (allAvailableClasses.length > 0 && matchedClass) {
+                        matchedMyClasses = [matchedClass];
+                    }
+
+                    // Strictly map raw role to either 'امين فصل' or 'امين مرحله'
+                    const rawRole = data.role || '';
+                    const normRole = normalizeArabic(rawRole);
+                    const matchedRole = normRole.includes('مرحله') ? 'امين مرحله' : 'امين فصل';
+
+                    setFormData({
+                        role: matchedRole,
+                        assignedStage: matchedStage,
+                        assignedStages: matchedStages,
+                        assignedClass: matchedClass,
+                        managedClasses: matchedManagedClasses,
+                        myClasses: matchedMyClasses,
+                        birthDate: data.birthDate || ''
+                    });
                 }
-
-                let matchedMyClasses = [];
-                if (allAvailableClasses.length > 0 && Array.isArray(data.myClasses) && data.myClasses.length > 0) {
-                    matchedMyClasses = data.myClasses.map(rc => {
-                        const normRc = normalizeArabic(rc);
-                        return allAvailableClasses.find(
-                            cls => normalizeArabic(cls) === normRc
-                        ) || '';
-                    }).filter(Boolean);
-                } else if (allAvailableClasses.length > 0 && matchedClass) {
-                    matchedMyClasses = [matchedClass];
-                }
-
-                // Strictly map raw role to either 'امين فصل' or 'امين مرحله'
-                const rawRole = data.role || '';
-                const normRole = normalizeArabic(rawRole);
-                const matchedRole = normRole.includes('مرحله') ? 'امين مرحله' : 'امين فصل';
-
-                setFormData({
-                    role: matchedRole,
-                    assignedStage: matchedStage,
-                    assignedStages: matchedStages,
-                    assignedClass: matchedClass,
-                    managedClasses: matchedManagedClasses,
-                    myClasses: matchedMyClasses,
-                    birthDate: data.birthDate || ''
-                });
             } else {
                 alert('الخادم غير موجود');
                 navigate('/admin/servants');
@@ -633,7 +654,7 @@ export default function AdminServantProfile() {
                 updates.assignedStages = formData.assignedStages || [];
                 updates.grade = formData.assignedStage;
 
-                if (formData.role === 'امين مرحله') {
+                if (normalizeArabic(formData.role || '').includes('مرحله')) {
                     updates.managedClasses = formData.managedClasses || [];
                     updates.assignedClass = '';
                     updates.assignment = '';
@@ -647,7 +668,7 @@ export default function AdminServantProfile() {
             } else {
                 // Stage admin: filter to only allow classes within their own authority
                 const allowed = currentAuthorizedClasses || [];
-                if (servant.role === 'امين مرحله') {
+                if (normalizeArabic(servant.role || '').includes('مرحله')) {
                     updates.managedClasses = (formData.managedClasses || []).filter(cls => allowed.includes(cls));
                 } else {
                     const filteredClasses = (formData.myClasses || []).filter(cls => allowed.includes(cls));
@@ -658,6 +679,20 @@ export default function AdminServantProfile() {
             }
 
             await updateDoc(doc(db, 'servants', id), updates);
+
+            const targetNameStr = typeof servant?.name === 'object' ? servant.name.name : servant?.name;
+            const actorNameStr = typeof currentServant?.name === 'object' ? currentServant.name.name : currentServant?.name;
+            logAuditEvent({
+                action: 'تعديل صلاحيات وبيانات خادم',
+                category: AUDIT_CATEGORIES.SERVANTS,
+                details: `تم تحديث صلاحيات الخادم "${targetNameStr || id}" (${formData.role} - ${formData.assignedStage})`,
+                targetName: targetNameStr || id,
+                targetId: id,
+                performerName: actorNameStr || user?.email || 'مسؤول',
+                performerId: currentServant?.id || user?.uid || 'system',
+                performerRole: currentServant?.role || (isGeneralAdmin ? 'أمين عام' : 'أمين مرحلة')
+            });
+
             alert('تم تحديث بيانات الخادم بنجاح 🌟');
         } catch (error) {
             console.error("Error updating servant:", error);
@@ -695,7 +730,6 @@ export default function AdminServantProfile() {
     const isStageServant = formData.role === 'امين مرحله';
 
     const showStage = isClassServant || isStageServant;
-    const showClass = isClassServant;
 
     return (
         <div className="max-w-4xl mx-auto px-4 py-8" dir="rtl">
@@ -924,6 +958,41 @@ export default function AdminServantProfile() {
                             </div>
                         </div>
 
+                        {/* التحكم في ميزة "أنا رايح فين؟" (التسجيل الذاتي للخادم) */}
+                        <div className={`p-4 sm:p-5 rounded-2xl border mb-6 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 transition-all ${
+                            servant?.allowSelfFollowUp !== false
+                                ? 'bg-emerald-50/60 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-800/60'
+                                : 'bg-amber-50/60 dark:bg-amber-950/20 border-amber-200 dark:border-amber-800/60'
+                        }`}>
+                            <div className="space-y-1">
+                                <div className="flex items-center gap-2">
+                                    <span className="text-lg">{servant?.allowSelfFollowUp !== false ? '🔓' : '🔒'}</span>
+                                    <h4 className="font-black text-slate-900 dark:text-white text-base">
+                                        ميزة &quot;أنا رايح فين؟&quot; (التسجيل الذاتي للخادم):{' '}
+                                        <span className={servant?.allowSelfFollowUp !== false ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
+                                            {servant?.allowSelfFollowUp !== false ? 'مفعّلة ✅' : 'متوقفة 🔒'}
+                                        </span>
+                                    </h4>
+                                </div>
+                                <p className="text-xs sm:text-sm font-bold text-slate-600 dark:text-slate-400">
+                                    {servant?.allowSelfFollowUp !== false
+                                        ? 'يظهر للخادم الإشعار المنبثق الإجباري أسبوعياً ويمكنه اختيار وتسجيل ما فعله الأسبوع الماضي بنفسه.'
+                                        : 'تم إلغاء النافذة المنبثقة لهذا الخادم ولا يمكنه اختيار ما فعله الأسبوع الماضي بنفسه (يقوم أمين المرحلة بتسجيلها له).'}
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={handleToggleSelfFollowUp}
+                                className={`shrink-0 px-5 py-2.5 rounded-xl font-black text-sm transition-all shadow-sm cursor-pointer active:scale-95 border-0 ${
+                                    servant?.allowSelfFollowUp !== false
+                                        ? 'bg-amber-500 hover:bg-amber-600 text-white'
+                                        : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                                }`}
+                            >
+                                {servant?.allowSelfFollowUp !== false ? 'إيقاف التسجيل الذاتي 🔒' : 'تفعيل التسجيل الذاتي 🔓'}
+                            </button>
+                        </div>
+
                         {/* Filters and Controls */}
                         <div className="flex justify-end mb-6">
                             {reportType === 'weekly' ? (
@@ -959,7 +1028,7 @@ export default function AdminServantProfile() {
                                         onChange={e => setSelectedYear(Number(e.target.value))}
                                         className="p-2.5 bg-slate-50 dark:bg-[#0f172a] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-800 rounded-xl font-bold outline-none focus:ring-2 focus:ring-blue-500 transition-colors cursor-pointer text-sm"
                                     >
-                                        {[2025, 2026, 2027].map(year => (
+                                        {Array.from({ length: 4 }, (_, i) => new Date().getFullYear() - 2 + i).map(year => (
                                             <option key={year} value={year}>{year}</option>
                                         ))}
                                     </select>

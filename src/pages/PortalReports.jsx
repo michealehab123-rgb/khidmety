@@ -1,10 +1,11 @@
 import { Navigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import { normalizeArabic } from '../utils/dashboardHelpers';
 import StageAdminDashboard from './StageAdminDashboard';
 
 /**
  * Thin route-level wrapper that makes StageAdminDashboard
- * addressable as a standalone /portal/reports page.
+ * addressable as a standalone reports page.
  * Sources `servant` and `formData` from the live auth context.
  */
 export default function PortalReports() {
@@ -18,9 +19,11 @@ export default function PortalReports() {
         );
     }
 
+    const roleNorm = normalizeArabic(servant?.role || '');
+
     // Guard: must be stage admin or general admin (also enforced by ProtectedRoute)
-    if (!isGeneralAdmin && (!isServant || servant?.role !== 'أمين مرحلة')) {
-        return <Navigate to="/portal/profile" replace />;
+    if (!isGeneralAdmin && (!isServant || !roleNorm.includes('مرحله'))) {
+        return <Navigate to="/servant/profile" replace />;
     }
 
     // Construct the minimal formData shape StageAdminDashboard expects

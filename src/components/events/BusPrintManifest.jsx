@@ -1,5 +1,6 @@
 import React from 'react';
-import { Printer, X, Bus, Users, Phone, ShieldCheck, MapPin, Calendar, Clock } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { Printer, X, Bus, MapPin, Calendar, Clock } from 'lucide-react';
 
 export default function BusPrintManifest({
     isOpen,
@@ -7,7 +8,7 @@ export default function BusPrintManifest({
     event,
     bus,
     passengers = [],
-    churchName = 'كنيسة الشهيد العظيم مارجرجس'
+    churchName = 'كنيسة السيدة العذراء مريم ببنها'
 }) {
     if (!isOpen || !event || !bus) return null;
 
@@ -15,10 +16,42 @@ export default function BusPrintManifest({
         window.print();
     };
 
-    return (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-sm z-[100] flex items-center justify-center p-2 sm:p-4 overflow-y-auto" dir="rtl">
+    const modalContent = (
+        <div className="bus-manifest-print-portal fixed inset-0 bg-black/75 backdrop-blur-sm z-[100] flex items-center justify-center p-2 sm:p-4 overflow-y-auto" dir="rtl">
+            <style>{`
+                @media print {
+                    @page {
+                        size: A4 portrait;
+                        margin: 10mm;
+                    }
+                    body > *:not(.bus-manifest-print-portal) {
+                        display: none !important;
+                    }
+                    .bus-manifest-print-portal {
+                        position: static !important;
+                        inset: auto !important;
+                        background: white !important;
+                        padding: 0 !important;
+                        overflow: visible !important;
+                        display: block !important;
+                    }
+                    .bus-manifest-sheet {
+                        max-height: none !important;
+                        max-width: none !important;
+                        width: 100% !important;
+                        overflow: visible !important;
+                        box-shadow: none !important;
+                        border-radius: 0 !important;
+                    }
+                    .bus-manifest-scroll {
+                        overflow: visible !important;
+                        max-height: none !important;
+                        padding: 0 !important;
+                    }
+                }
+            `}</style>
             {/* Modal Container */}
-            <div className="bg-white text-slate-900 w-full max-w-4xl rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
+            <div className="bus-manifest-sheet bg-white text-slate-900 w-full max-w-4xl rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
                 {/* Modal Toolbar (Hidden during print) */}
                 <div className="bg-slate-900 text-white px-5 py-3.5 flex items-center justify-between print:hidden shrink-0">
                     <div className="flex items-center gap-2.5">
@@ -49,7 +82,7 @@ export default function BusPrintManifest({
                 </div>
 
                 {/* Printable Content Area */}
-                <div className="flex-1 overflow-y-auto p-6 sm:p-8 print:p-0 print:overflow-visible bg-white print-content">
+                <div className="bus-manifest-scroll flex-1 overflow-y-auto p-6 sm:p-8 print:p-0 print:overflow-visible bg-white print-content">
                     {/* Header */}
                     <div className="border-b-2 border-slate-800 pb-4 mb-4 text-center">
                         <div className="flex items-center justify-between mb-2">
@@ -203,4 +236,6 @@ export default function BusPrintManifest({
             </div>
         </div>
     );
+
+    return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 }

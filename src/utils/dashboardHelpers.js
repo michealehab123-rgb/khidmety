@@ -7,16 +7,17 @@
 
 // ── 1. تطبيع النص العربي ─────────────────────────────────────────────────────
 export const normalizeArabic = (str) => {
-    if (!str) return '';
-    return str
-        .replace(/[أإآا]/g, 'ا')
+    if (str === null || str === undefined) return '';
+    return String(str)
+        .replace(/[\u064B-\u0652\u0640]/g, '')
+        .replace(/[أإآٱا]/g, 'ا')
         .replace(/[ىي]/g, 'ي')
         .replace(/[ةه]/g, 'ه')
         .trim();
 };
 
 export const convertArabicNumerals = (s) =>
-    String(s || '').replace(/[٠١٢٣٤٥٦٧٨٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
+    String(s ?? '').replace(/[٠١٢٣٤٥٦٧٨٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
 
 // ── 2. تنظيف تاريخ الميلاد من أي صيغة ممكنة ──────────────────────────────
 export const sanitizeBirthDate = (rawDate, stage) => {
@@ -24,46 +25,51 @@ export const sanitizeBirthDate = (rawDate, stage) => {
     const str = String(rawDate).trim();
     if (!str) return '';
 
-    const convertArabicNumerals = (s) =>
-        s.replace(/[٠١٢٣٤٥٦٧٨٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
-
-    const cleanArabicText = (text) =>
-        text
-            .replace(/[أإآا]/g, 'ا')
-            .replace(/[ىي]/g, 'ي')
-            .replace(/[ةه]/g, 'ه')
-            .trim();
-
     const getApproximateYearForStage = (stg) => {
         const currentYear = new Date().getFullYear();
-        const normStage = cleanArabicText(stg || '');
+        const normStage = normalizeArabic(stg || '');
         if (normStage.includes('حضانه') || normStage.includes('ملائكه')) return currentYear - 4;
-        if (normStage.includes('ابتدائي') || normStage.includes('ابتدائى')) return currentYear - 9;
-        if (normStage.includes('اعدادي') || normStage.includes('اعدادى')) return currentYear - 13;
-        if (normStage.includes('ثانوي') || normStage.includes('ثانوى')) return currentYear - 16;
+        if (normStage.includes('ابتدائي')) return currentYear - 9;
+        if (normStage.includes('اعدادي')) return currentYear - 13;
+        if (normStage.includes('ثانوي')) return currentYear - 16;
         return currentYear - 10;
     };
 
-    let cleanedStr = convertArabicNumerals(str);
-    let normalized = cleanedStr.replace(/[/\\]/g, '-');
+    const cleanedStr = convertArabicNumerals(str);
+    const normalized = cleanedStr.replace(/[/\\]/g, '-');
 
-    // Excel serial number
+    // Excel serial number (UTC epoch to avoid local timezone drift)
     if (/^\d{5}$/.test(normalized)) {
         const excelDate = Number(normalized);
         const dateObj = new Date((excelDate - 25569) * 86400 * 1000);
-        if (!isNaN(dateObj.getTime())) return dateObj.toISOString().split('T')[0];
+        if (!Number.isNaN(dateObj.getTime())) {
+            const y = dateObj.getUTCFullYear();
+            const m = String(dateObj.getUTCMonth() + 1).padStart(2, '0');
+            const d = String(dateObj.getUTCDate()).padStart(2, '0');
+            return `${y}-${m}-${d}`;
+        }
     }
 
-    // YYYY-MM-DD
+    // YYYY-MM-DD (or YYYY-DD-MM when middle segment > 12)
     if (/^\d{4}-\d{1,2}-\d{1,2}$/.test(normalized)) {
-        const [y, m, d] = normalized.split('-');
-        return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
+        const [y, rawM, rawD] = normalized.split('-');
+        let m = Number(rawM);
+        let d = Number(rawD);
+        if (m > 12 && d <= 12) {
+            [m, d] = [d, m];
+        }
+        return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
     }
 
-    // DD-MM-YYYY
+    // DD-MM-YYYY (or MM-DD-YYYY when middle segment > 12)
     if (/^\d{1,2}-\d{1,2}-\d{4}$/.test(normalized)) {
-        const [d, m, y] = normalized.split('-');
-        return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
+        const [rawD, rawM, y] = normalized.split('-');
+        let d = Number(rawD);
+        let m = Number(rawM);
+        if (m > 12 && d <= 12) {
+            [m, d] = [d, m];
+        }
+        return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
     }
 
     // Arabic Month Names
@@ -84,10 +90,10 @@ export const sanitizeBirthDate = (rawDate, stage) => {
 
     const normalizedMonthsMap = {};
     Object.keys(rawMonthsMap).forEach(key => {
-        normalizedMonthsMap[cleanArabicText(key)] = rawMonthsMap[key];
+        normalizedMonthsMap[normalizeArabic(key)] = rawMonthsMap[key];
     });
 
-    const normInput = cleanArabicText(cleanedStr.toLowerCase());
+    const normInput = normalizeArabic(cleanedStr.toLowerCase());
     const monthKeys = Object.keys(normalizedMonthsMap).sort((a, b) => b.length - a.length);
     let matchedMonthNum = null;
     let matchedMonthKey = null;
@@ -148,7 +154,12 @@ export const sanitizeBirthDate = (rawDate, stage) => {
     }
 
     const parsed = new Date(normalized);
-    if (!isNaN(parsed.getTime())) return parsed.toISOString().split('T')[0];
+    if (!Number.isNaN(parsed.getTime())) {
+        const y = parsed.getFullYear();
+        const m = String(parsed.getMonth() + 1).padStart(2, '0');
+        const d = String(parsed.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
+    }
 
     return str;
 };
@@ -164,6 +175,8 @@ export const autoDetectMappings = (headers) => {
         fatherPhone: '',
         motherPhone: ''
     };
+
+    if (!Array.isArray(headers)) return mappings;
 
     headers.forEach(h => {
         const cleanH = normalizeArabic(String(h || ''));
@@ -195,16 +208,30 @@ export const autoDetectMappings = (headers) => {
 };
 
 // ── 4. حساب streak المواظبة ──────────────────────────────────────────────────
-export const calculateStreak = (dates) => {
-    if (!dates || dates.length === 0) return 0;
+const parseLocalDate = (d) => {
+    if (!d) return null;
+    if (typeof d === 'string') {
+        const match = d.trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+        if (match) {
+            const dt = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+            return Number.isNaN(dt.getTime()) ? null : dt;
+        }
+    }
+    const dt = d?.toDate ? d.toDate() : new Date(d);
+    if (Number.isNaN(dt.getTime())) return null;
+    dt.setHours(0, 0, 0, 0);
+    return dt;
+};
 
-    const sortedDates = [...dates]
-        .map(d => {
-            const dt = new Date(d);
-            dt.setHours(0, 0, 0, 0);
-            return dt;
-        })
+export const calculateStreak = (dates) => {
+    if (!Array.isArray(dates) || dates.length === 0) return 0;
+
+    const sortedDates = dates
+        .map(parseLocalDate)
+        .filter(Boolean)
         .sort((a, b) => b - a);
+
+    if (sortedDates.length === 0) return 0;
 
     let streak = 0;
     let current = sortedDates[0];
@@ -229,6 +256,11 @@ export const calculateStreak = (dates) => {
     }
 
     return streak;
+};
+
+export const getEffectiveStreak = (student) => {
+    if (!student) return 0;
+    return calculateStreak(student.attendance || []);
 };
 
 // ── 5. الكود الأساسي للمرحلة ─────────────────────────────────────────────────
@@ -258,11 +290,11 @@ export const getBaseCodeForStage = (stage, existingStages = []) => {
 // ── 6. تحويل اسم الفصل لـ ID آمن في Firestore ────────────────────────────────
 export const getSafeClassId = (className) => {
     if (!className) return '';
-    return className.replace(/\//g, '-');
+    return String(className).replace(/\//g, '-');
 };
 
 // ── 7. تصفية المخدومين حسب صلاحيات الخادم ─────────────────────────────────────
-export const filterStudentsForServant = (list, servantData) => {
+export const filterStudentsForServant = (list, servantData, authorizedClasses = []) => {
     if (!servantData || !Array.isArray(list)) return [];
 
     // 1. أمين عام أو خادم عام أو أدمن يرى جميع المخدومين
@@ -273,7 +305,10 @@ export const filterStudentsForServant = (list, servantData) => {
         roleNorm === 'امين عام' ||
         roleNorm === 'خادم عام' ||
         roleNorm === 'عام' ||
-        roleNorm === 'admin'
+        roleNorm === 'admin' ||
+        roleNorm.includes('امين عام') ||
+        roleNorm.includes('خادم عام') ||
+        roleNorm.includes('امين خدمه')
     ) {
         return list;
     }
@@ -285,7 +320,9 @@ export const filterStudentsForServant = (list, servantData) => {
             try {
                 const parsed = JSON.parse(field);
                 if (Array.isArray(parsed)) return parsed;
-            } catch {}
+            } catch {
+                /* plain string rather than JSON */
+            }
             if (field.includes(',')) return field.split(',').map(s => s.trim());
             return [field];
         }
@@ -319,6 +356,7 @@ export const filterStudentsForServant = (list, servantData) => {
         ...parseField(servantData.myClasses),
         ...parseField(servantData.managedClasses),
         ...parseField(servantData.assignedClasses),
+        ...(Array.isArray(authorizedClasses) ? authorizedClasses : []),
         ...(servantData.assignedClass ? [servantData.assignedClass] : []),
         ...(servantData.assignment ? [servantData.assignment] : [])
     ].filter(Boolean);
@@ -334,5 +372,6 @@ export const filterStudentsForServant = (list, servantData) => {
         return list.filter(s => normalizeArabic(s.schoolGrade || '') === normStage);
     }
 
-    return list;
+    // Fail-closed: unassigned non-admin servants should not see the entire church list
+    return [];
 };

@@ -45,8 +45,22 @@ export default function LateAttendanceDateModal({
       return;
     }
 
-    const testDate = new Date(dateToTest);
-    if (isNaN(testDate.getTime())) {
+    const match = String(dateToTest).trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!match) {
+      setErrorMsg('التاريخ المختار غير صالح');
+      return;
+    }
+
+    const y = Number(match[1]);
+    const m = Number(match[2]);
+    const d = Number(match[3]);
+    const testDate = new Date(y, m - 1, d);
+    if (
+      Number.isNaN(testDate.getTime()) ||
+      testDate.getFullYear() !== y ||
+      testDate.getMonth() !== m - 1 ||
+      testDate.getDate() !== d
+    ) {
       setErrorMsg('التاريخ المختار غير صالح');
       return;
     }

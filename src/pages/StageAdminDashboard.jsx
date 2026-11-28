@@ -1,17 +1,16 @@
-import { useState, useEffect, useMemo } from 'react';
-import { collection, onSnapshot, doc, updateDoc, setDoc, db, query, where, getDocs } from '../firebase';
+import { useState, useEffect, useMemo, useCallback } from 'react';
+import { collection, onSnapshot, doc, updateDoc, runTransaction, db, getDocs } from '../firebase';
 import { useNavigate } from 'react-router-dom';
 import { 
-    Users, LayoutDashboard, UserPlus, Shield, CalendarDays, 
-    Home, ArrowRight, UserCog, Edit, Ban, CheckCircle, ShoppingCart,
+    Users, UserPlus, Shield, CalendarDays, 
+    Home, UserCog, Edit, Ban, CheckCircle,
     ShoppingBag, ClipboardList
 } from 'lucide-react';
+import { STAGE_CLASS_MAP } from '../constants';
+import { normalizeArabic } from '../utils/dashboardHelpers';
+import { logAuditEvent, AUDIT_CATEGORIES } from '../services/auditLogger';
 
-const STAGE_CLASS_MAP = {
-    'ابتدائي': ['حضانة/ملائكة', 'أولى ابتدائى', 'ثانية ابتدائى', 'ثالثة ابتدائى', 'رابعة ابتدائى', 'خامسة ابتدائى', 'سادسة ابتدائي'],
-    'اعدادي': ['اولي اعدادي', 'تانيه اعدادي', 'تالته اعدادي'],
-    'ثانوي': ['اولي ثانوي', 'تانيه ثانوي', 'تالته ثانوي'],
-};
+const MODULE_LOAD_TIME = Date.now();
 
 export default function StageAdminDashboard({ servant, formData }) {
     const navigate = useNavigate();
@@ -28,10 +27,11 @@ export default function StageAdminDashboard({ servant, formData }) {
             if (stages.length > 0) return stages;
         }
         const rawStage = servant.assignedStage || servant.grade || '';
+        const normRawStage = normalizeArabic(rawStage);
         const stages = [];
-        if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) stages.push('ابتدائي');
-        if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) stages.push('اعدادي');
-        if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) stages.push('ثانوي');
+        if (normRawStage.includes('ابتدائي')) stages.push('ابتدائي');
+        if (normRawStage.includes('اعدادي')) stages.push('اعدادي');
+        if (normRawStage.includes('ثانوي')) stages.push('ثانوي');
         return stages.length > 0 ? stages : ['ابتدائي'];
     }, [servant]);
 
@@ -42,7 +42,6 @@ export default function StageAdminDashboard({ servant, formData }) {
 
     // Classes Tab State
     const [selectedClass, setSelectedClass] = useState(() => localStorage.getItem('selectedClassFilter') || '');
-    const [attendanceConfigs, setAttendanceConfigs] = useState({});
     
     // Servant Management States
     const [showServantModal, setShowServantModal] = useState(false);
@@ -51,59 +50,57 @@ export default function StageAdminDashboard({ servant, formData }) {
         name: '', code: '', phone: '', address: '', role: 'خادم فصل', assignedClass: ''
     });
 
-    const stageClasses = STAGE_CLASS_MAP[selectedStage] || [];
+    const stageClasses = useMemo(() => STAGE_CLASS_MAP[selectedStage] || [], [selectedStage]);
 
-    // 🛠️ الخطوة الثانية: جلب الخدام مرة واحدة فقط وتحديثهم عند الأكشنز المحلية
-    const fetchServants = async () => {
+    const fetchServants = useCallback(async () => {
         if (!selectedStage) return;
         try {
             const snap = await getDocs(collection(db, 'servants'));
-            const list = snap.docs.map(d => ({id: d.id, ...d.data()}));
+            const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+            const normSelectedStage = normalizeArabic(selectedStage);
+            const normStageClasses = stageClasses.map(normalizeArabic);
+
             const stageServs = list.filter(s => {
-                if (s.id === servant.id) return false;
                 if (s.status !== 'approved' || s.isActive === false) return false;
-                const sStages = Array.isArray(s.assignedStages) && s.assignedStages.length > 0 ? s.assignedStages : [s.assignedStage || ''];
-                return stageClasses.includes(s.assignedClass) || sStages.includes(selectedStage) || (s.assignedStage && s.assignedStage.includes(selectedStage));
+                const sStages = (Array.isArray(s.assignedStages) && s.assignedStages.length > 0
+                    ? s.assignedStages
+                    : (s.assignedStage ? s.assignedStage.split(/[-–—,،]/).map(x => x.trim()) : [])).map(normalizeArabic);
+                const sClasses = [
+                    ...(Array.isArray(s.myClasses) ? s.myClasses : []),
+                    ...(Array.isArray(s.managedClasses) ? s.managedClasses : []),
+                    s.assignedClass,
+                    s.assignment
+                ].filter(Boolean).map(normalizeArabic);
+
+                return sClasses.some(c => normStageClasses.includes(c)) ||
+                    sStages.some(st => st === normSelectedStage || st.includes(normSelectedStage));
             });
             setAllServants(stageServs);
         } catch (err) {
             console.error("Error fetching servants:", err);
         }
-    };
+    }, [selectedStage, stageClasses]);
 
     useEffect(() => {
         if (!selectedStage) return;
 
-        // 🛠️ جلب وتصفية الطلاب بدقة مع تطبيع الحروف
+        // جلب وتصفية الطلاب بدقة مع تطبيع الحروف
         const unsubStudents = onSnapshot(collection(db, 'students'), (snap) => {
-            const list = snap.docs.map(d => ({id: d.id, ...d.data()}));
+            const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
             const normStage = normalizeArabic(selectedStage);
             const normClasses = stageClasses.map(normalizeArabic);
-            const stageStudents = list.filter(st => 
+            const stageStudents = list.filter(st =>
                 normalizeArabic(st.schoolGrade || '') === normStage || normClasses.includes(normalizeArabic(st.assignedClass || ''))
             );
             setAllStudents(stageStudents);
         });
 
-        // جلب الخدام عند تحميل المكون
         fetchServants();
 
         return () => {
             unsubStudents();
         };
-    }, [selectedStage, servant.id]);
-
-    useEffect(() => {
-        const unsub = onSnapshot(collection(db, 'attendance_config'), (snapshot) => {
-            const configMap = {};
-            snapshot.docs.forEach(doc => {
-                configMap[doc.id] = doc.data();
-            });
-            setAttendanceConfigs(configMap);
-        });
-        return () => unsub();
-    }, []);
-
+    }, [selectedStage, stageClasses, fetchServants]);
 
     // Derived Stats
     const getLastFridayStr = () => {
@@ -118,20 +115,27 @@ export default function StageAdminDashboard({ servant, formData }) {
 
     const getCleanCreatedAtTime = (st) => {
         if (!st) return 0;
-        if (st.createdAt === null) return Date.now(); // الكاش المحلي للطلبة الجدد فوراً
+        if (st.createdAt === null) return MODULE_LOAD_TIME; // الكاش المحلي للطلبة الجدد فوراً
         if (typeof st.createdAt === 'undefined') return 0; // الطلاب القدامى المسجلين بدون حقل
         
-        // إذا كان كائن فايرستور تيمستامب نقي
         if (typeof st.createdAt.toDate === 'function') return st.createdAt.toDate().getTime();
-        
-        // حل مشكلة السيرياليزيشن (إذا تحول لكائن يحتوي على ثواني)
         if (st.createdAt && typeof st.createdAt.seconds === 'number') {
             return st.createdAt.seconds * 1000;
         }
         
-        // كابل تراجع أخير
         const t = new Date(st.createdAt).getTime();
         return isNaN(t) ? 0 : t;
+    };
+
+    const servantMatchesClass = (sv, targetClass) => {
+        const normTarget = normalizeArabic(targetClass);
+        const sClasses = [
+            ...(Array.isArray(sv.myClasses) ? sv.myClasses : []),
+            ...(Array.isArray(sv.managedClasses) ? sv.managedClasses : []),
+            sv.assignedClass,
+            sv.assignment
+        ].filter(Boolean).map(normalizeArabic);
+        return sClasses.includes(normTarget);
     };
 
     const calculateOverviewStats = () => {
@@ -140,7 +144,6 @@ export default function StageAdminDashboard({ servant, formData }) {
         const lastFriday = getLastFridayStr();
         const curMonth = getCurrentMonthKey();
 
-        // FORCE to pure number once at declaration
         const lastFridayParts = lastFriday.split('-');
         const lastFridayEndTime = new Date(parseInt(lastFridayParts[0], 10), parseInt(lastFridayParts[1], 10) - 1, parseInt(lastFridayParts[2], 10), 23, 59, 59).getTime();
         const curMonthEndTime = new Date(new Date().getFullYear(), new Date().getMonth() + 1, 0, 23, 59, 59).getTime();
@@ -150,8 +153,9 @@ export default function StageAdminDashboard({ servant, formData }) {
         let absentCount = 0;
         let phoneCalledCount = 0;
 
+        const normSelectedClass = normalizeArabic(selectedClass);
         const filteredStudents = selectedClass
-            ? allStudents.filter(st => st.assignedClass === selectedClass)
+            ? allStudents.filter(st => normalizeArabic(st.assignedClass || '') === normSelectedClass)
             : allStudents;
 
         filteredStudents.forEach(st => {
@@ -160,7 +164,6 @@ export default function StageAdminDashboard({ servant, formData }) {
             const isAttended = st.attendance?.some(d => d.startsWith(lastFriday));
             const isLiturgyAttended = st.liturgyAttendance?.some(d => d.startsWith(lastFriday));
 
-            // CRITICAL EXCLUSION: Only count student for attendance if they existed on last Friday
             const existedLastFriday = (lastFridayEndTime >= createdAtTime) || isAttended || isLiturgyAttended;
             if (existedLastFriday) {
                 totalStudentsForAttendance++;
@@ -175,11 +178,11 @@ export default function StageAdminDashboard({ servant, formData }) {
                 }
             }
 
-            // CRITICAL EXCLUSION: Only count student for monthly stats if they existed in this month
             const existedInMonth = curMonthEndTime >= createdAtTime;
             if (existedInMonth) {
                 totalStudentsForMonthly++;
-                if (st.homeVisitations?.[curMonth]?.status === 'visited') {
+                const hvStatus = st.homeVisitations?.[curMonth]?.status;
+                if (hvStatus === 'visited' || hvStatus === 'late_attended') {
                     visited++;
                 }
             }
@@ -189,7 +192,7 @@ export default function StageAdminDashboard({ servant, formData }) {
         const phoneRate = absentCount > 0 ? Math.round((phoneCalledCount / absentCount) * 100) : 100;
 
         const filteredServants = selectedClass
-            ? allServants.filter(s => s.assignedClass === selectedClass)
+            ? allServants.filter(s => servantMatchesClass(s, selectedClass))
             : allServants;
 
         return {
@@ -198,38 +201,91 @@ export default function StageAdminDashboard({ servant, formData }) {
             totalStudentsForAttendance,
             homeRate,
             phoneRate,
-            visitedRatio: homeRate, // keep for backward compatibility
-            totalServants: filteredServants.length + (selectedClass ? 0 : 1) // including self only when showing all classes
+            visitedRatio: homeRate,
+            totalServants: filteredServants.length
         };
     };
 
     const stats = calculateOverviewStats();
 
     const handleSaveServant = async () => {
+        const trimmedName = (servantForm.name || '').trim();
+        const trimmedCode = (servantForm.code || '').trim();
+        if (!trimmedName) return alert("اسم الخادم مطلوب");
+
         try {
             const isNew = !editingServant;
+            const stageValue = selectedStage || servant?.assignedStage || '';
             const servantData = {
-                name: servantForm.name,
-                code: servantForm.code,
-                phone: servantForm.phone,
-                address: servantForm.address,
+                name: trimmedName,
+                code: trimmedCode,
+                phone: (servantForm.phone || '').trim(),
+                address: (servantForm.address || '').trim(),
                 role: servantForm.role,
-                assignedClass: servantForm.assignedClass,
+                assignedClass: servantForm.assignedClass || '',
+                assignment: servantForm.assignedClass || '',
                 isActive: true
             };
 
             if (isNew) {
-                // Create logic
-                if (!servantData.code) return alert("كود الخادم مطلوب للإنشاء");
-                servantData.password = servantData.code; // Default password
-                servantData.status = 'approved';
-                servantData.assignedStage = servant.assignedStage || '';
-                servantData.createdAt = new Date().toISOString();
-                
-                await setDoc(doc(db, 'servants', servantData.code), servantData);
+                if (!trimmedCode) return alert("كود الخادم مطلوب للإنشاء");
+                const newPayload = {
+                    ...servantData,
+                    email: `${trimmedCode}@church.com`,
+                    password: trimmedCode,
+                    status: 'approved',
+                    assignedStage: stageValue,
+                    assignedStages: stageValue ? [stageValue] : [],
+                    grade: stageValue,
+                    myClasses: servantForm.assignedClass ? [servantForm.assignedClass] : [],
+                    managedClasses: [],
+                    createdAt: new Date().toISOString()
+                };
+
+                await runTransaction(db, async (tx) => {
+                    const ref = doc(db, 'servants', trimmedCode);
+                    const snap = await tx.get(ref);
+                    if (snap.exists() && snap.data().status !== 'rejected' && snap.data().status !== 'deleted') {
+                        throw new Error('CODE_TAKEN');
+                    }
+                    tx.set(ref, newPayload);
+                });
+
+                logAuditEvent({
+                    action: 'إضافة خادم مرحلة',
+                    category: AUDIT_CATEGORIES.SERVANTS,
+                    details: `تمت إضافة الخادم "${trimmedName}" بكود ${trimmedCode} (${stageValue})`,
+                    targetName: trimmedName,
+                    targetId: trimmedCode,
+                    performerName: formData?.name || servant?.name || '',
+                    performerId: servant?.id || '',
+                    performerRole: servant?.role || ''
+                });
             } else {
-                // Update logic
-                await updateDoc(doc(db, 'servants', editingServant.id), servantData);
+                const existingMyClasses = Array.isArray(editingServant.myClasses) ? editingServant.myClasses : [];
+                const updatePayload = {
+                    name: servantData.name,
+                    phone: servantData.phone,
+                    address: servantData.address,
+                    role: servantData.role,
+                    assignedClass: servantData.assignedClass,
+                    assignment: servantData.assignment,
+                    myClasses: servantForm.assignedClass
+                        ? (existingMyClasses.length <= 1 ? [servantForm.assignedClass] : Array.from(new Set([servantForm.assignedClass, ...existingMyClasses])))
+                        : existingMyClasses,
+                    isActive: true
+                };
+                await updateDoc(doc(db, 'servants', editingServant.id), updatePayload);
+                logAuditEvent({
+                    action: 'تعديل بيانات خادم',
+                    category: AUDIT_CATEGORIES.SERVANTS,
+                    details: `تم تعديل بيانات الخادم "${trimmedName}"`,
+                    targetName: trimmedName,
+                    targetId: editingServant.id,
+                    performerName: formData?.name || servant?.name || '',
+                    performerId: servant?.id || '',
+                    performerRole: servant?.role || ''
+                });
             }
 
             setShowServantModal(false);
@@ -238,16 +294,42 @@ export default function StageAdminDashboard({ servant, formData }) {
             fetchServants();
         } catch (e) {
             console.error(e);
-            alert("حدث خطأ أثناء الحفظ");
+            if (e?.message === 'CODE_TAKEN') {
+                alert("عذراً، كود الخادم هذا مستخدم بالفعل لخادم آخر!");
+            } else {
+                alert("حدث خطأ أثناء الحفظ");
+            }
         }
     };
 
     const handleToggleServantActive = async (s) => {
         if (!window.confirm(`هل أنت متأكد من ${s.isActive === false ? 'تفعيل' : 'تعطيل'} حساب الخادم؟`)) return;
         try {
-            await updateDoc(doc(db, 'servants', s.id), { isActive: s.isActive === false ? true : false });
+            const nextState = s.isActive === false;
+            await updateDoc(doc(db, 'servants', s.id), { isActive: nextState });
+            logAuditEvent({
+                action: nextState ? 'تفعيل حساب خادم' : 'تعطيل حساب خادم',
+                category: AUDIT_CATEGORIES.SERVANTS,
+                details: `تم ${nextState ? 'تفعيل' : 'تعطيل'} حساب الخادم "${s.name || s.id}"`,
+                targetName: s.name || s.id,
+                targetId: s.id,
+                performerName: formData?.name || servant?.name || '',
+                performerId: servant?.id || '',
+                performerRole: servant?.role || ''
+            });
             fetchServants();
         } catch(e) { console.error(e); }
+    };
+
+    const handleToggleSelfFollowUp = async (s) => {
+        try {
+            await updateDoc(doc(db, 'servants', s.id), {
+                allowSelfFollowUp: s.allowSelfFollowUp === false ? true : false
+            });
+            fetchServants();
+        } catch (e) {
+            console.error(e);
+        }
     };
 
     return (
@@ -258,7 +340,7 @@ export default function StageAdminDashboard({ servant, formData }) {
                         <Shield className="text-amber-400" size={32} />
                         أمانة المرحلة
                     </h1>
-                    <p className="text-slate-300 font-bold">مرحباً أمين المرحلة {formData.name || servant.name}</p>
+                    <p className="text-slate-300 font-bold">مرحباً أمين المرحلة {formData?.name || servant?.name || ''}</p>
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
                     <select
@@ -347,7 +429,7 @@ export default function StageAdminDashboard({ servant, formData }) {
                 </button>
 
                 <button 
-                    onClick={() => navigate('/admin/orders')}
+                    onClick={() => navigate('/servant/orders')}
                     className="bg-slate-800 hover:bg-slate-700 dark:bg-[#1e293b] dark:hover:bg-[#1e293b]/80 text-white p-8 rounded-2xl shadow-md border border-slate-700 dark:border-slate-805 text-center transition-all group scale-100 hover:scale-[1.02] flex flex-col items-center justify-center gap-3 cursor-pointer"
                 >
                     <div className="bg-slate-750 dark:bg-slate-800 p-4 rounded-xl text-white transition-colors">
@@ -433,7 +515,7 @@ export default function StageAdminDashboard({ servant, formData }) {
                                 <div className="border border-slate-200 rounded-xl p-6">
                                     <h3 className="text-xl font-bold mb-4 flex items-center gap-2 text-blue-600 border-b pb-2"><Users /> طلاب {selectedClass}</h3>
                                     <div className="max-h-96 overflow-y-auto">
-                                        {allStudents.filter(s => s.schoolGrade === selectedClass || s.assignedClass === selectedClass).map((st, i) => (
+                                        {allStudents.filter(s => normalizeArabic(s.schoolGrade || '') === normalizeArabic(selectedClass) || normalizeArabic(s.assignedClass || '') === normalizeArabic(selectedClass)).map((st, i) => (
                                             <div key={st.id} className="py-2 border-b border-slate-50 flex justify-between">
                                                 <span className="font-bold text-slate-700">{i+1}. {st.name}</span>
                                                 <span className="text-sm text-slate-400">{st.phones?.[0]}</span>
@@ -444,7 +526,7 @@ export default function StageAdminDashboard({ servant, formData }) {
                                 <div className="border border-slate-200 rounded-xl p-6">
                                     <h3 className="text-xl font-bold mb-4 flex items-center gap-2 text-emerald-600 border-b pb-2"><UserCog /> خدام {selectedClass}</h3>
                                     <div className="max-h-96 overflow-y-auto">
-                                        {allServants.filter(s => s.assignedClass === selectedClass).map(sv => (
+                                        {allServants.filter(s => servantMatchesClass(s, selectedClass)).map(sv => (
                                             <div key={sv.id} className="py-2 border-b border-slate-50 flex justify-between items-center">
                                                 <div>
                                                     <span className="font-bold text-slate-700 block">{sv.name} {sv.isActive === false && <span className="text-xs text-red-500 bg-red-100 px-2 rounded">معطل</span>}</span>
@@ -487,6 +569,7 @@ export default function StageAdminDashboard({ servant, formData }) {
                                     <th className="p-4 text-right">الكود</th>
                                     <th className="p-4 text-right">الدور</th>
                                     <th className="p-4 text-right">الفصل المعين</th>
+                                    <th className="p-4 text-center">أنا رايح فين؟</th>
                                     <th className="p-4 text-center">الحالة</th>
                                     <th className="p-4 text-center">إجراءات</th>
                                 </tr>
@@ -499,6 +582,20 @@ export default function StageAdminDashboard({ servant, formData }) {
                                         <td className="p-4 font-mono font-bold text-slate-500 bg-slate-100 px-2 rounded inline-block mt-2">{s.code}</td>
                                         <td className="p-4 font-bold text-blue-600">{s.role}</td>
                                         <td className="p-4 font-bold text-slate-600">{s.assignedClass || '—'}</td>
+                                        <td className="p-4 text-center">
+                                            <button
+                                                type="button"
+                                                onClick={() => handleToggleSelfFollowUp(s)}
+                                                className={`text-xs px-3 py-1 rounded-full font-bold cursor-pointer border ${
+                                                    s.allowSelfFollowUp !== false
+                                                        ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                                        : 'bg-amber-50 border-amber-200 text-amber-700'
+                                                }`}
+                                                title={s.allowSelfFollowUp !== false ? 'إيقاف التسجيل الذاتي للخادم' : 'تفعيل التسجيل الذاتي للخادم'}
+                                            >
+                                                {s.allowSelfFollowUp !== false ? '🔓 مفعّل' : '🔒 متوقف'}
+                                            </button>
+                                        </td>
                                         <td className="p-4 text-center">
                                             {s.isActive === false ? 
                                                 <span className="text-xs bg-red-100 text-red-700 px-3 py-1 rounded-full font-bold">معطل</span> 

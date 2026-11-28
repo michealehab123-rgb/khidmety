@@ -6,6 +6,7 @@
  * • اهتزازات حسية بالموبايل عبر Capacitor Haptics مع دعم الرجوع لـ navigator.vibrate
  */
 
+import { Capacitor } from '@capacitor/core';
 import { Haptics, ImpactStyle, NotificationType } from '@capacitor/haptics';
 
 // ── Sound Functions (Disabled as requested) ───────────────────────────────────
@@ -31,19 +32,21 @@ export function playErrorSound() {
  * اهتزاز تأكيد نجاح مسح الـ QR أو تسجيل الحضور
  */
 export async function triggerHapticSuccess() {
-    try {
-        if (Haptics) {
+    if (Capacitor.isNativePlatform()) {
+        try {
             await Haptics.notification({ type: NotificationType.Success });
             return;
+        } catch {
+            /* fallback to web vibration */
         }
-    } catch {
-        // Fallback to web vibration
     }
 
     if (typeof navigator !== 'undefined' && navigator.vibrate) {
         try {
             navigator.vibrate([40, 50, 40]);
-        } catch {}
+        } catch {
+            /* ignore unsupported vibration */
+        }
     }
 }
 
@@ -51,19 +54,21 @@ export async function triggerHapticSuccess() {
  * اهتزاز خفيف جداً لنقاط السحب للتحديث (Tick)
  */
 export async function triggerHapticTick() {
-    try {
-        if (Haptics) {
+    if (Capacitor.isNativePlatform()) {
+        try {
             await Haptics.impact({ style: ImpactStyle.Light });
             return;
+        } catch {
+            /* fallback to web vibration */
         }
-    } catch {
-        // Fallback
     }
 
     if (typeof navigator !== 'undefined' && navigator.vibrate) {
         try {
             navigator.vibrate(15);
-        } catch {}
+        } catch {
+            /* ignore unsupported vibration */
+        }
     }
 }
 
@@ -71,18 +76,20 @@ export async function triggerHapticTick() {
  * اهتزاز تحذير أو خطأ
  */
 export async function triggerHapticWarning() {
-    try {
-        if (Haptics) {
+    if (Capacitor.isNativePlatform()) {
+        try {
             await Haptics.notification({ type: NotificationType.Warning });
             return;
+        } catch {
+            /* fallback to web vibration */
         }
-    } catch {
-        // Fallback
     }
 
     if (typeof navigator !== 'undefined' && navigator.vibrate) {
         try {
             navigator.vibrate([80, 60, 80]);
-        } catch {}
+        } catch {
+            /* ignore unsupported vibration */
+        }
     }
 }

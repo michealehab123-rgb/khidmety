@@ -118,60 +118,66 @@ export default function AvatarViewerModal({ isOpen, onClose, currentPhotoUrl, us
     try {
       const img = new Image();
       img.onload = async () => {
-        const canvas = document.createElement('canvas');
-        const OUTPUT_SIZE = 600; // Final canvas dimension px
-        const FRAME_SIZE = 240; // Preview container dimension px
-        const scaleFactor = OUTPUT_SIZE / FRAME_SIZE;
+        try {
+          const canvas = document.createElement('canvas');
+          const OUTPUT_SIZE = 320; // Final canvas dimension px
+          const FRAME_SIZE = 240; // Preview container dimension px
+          const scaleFactor = OUTPUT_SIZE / FRAME_SIZE;
 
-        canvas.width = OUTPUT_SIZE;
-        canvas.height = OUTPUT_SIZE;
-        const ctx = canvas.getContext('2d');
+          canvas.width = OUTPUT_SIZE;
+          canvas.height = OUTPUT_SIZE;
+          const ctx = canvas.getContext('2d');
 
-        // Draw background white
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, OUTPUT_SIZE, OUTPUT_SIZE);
+          // Draw background white
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, OUTPUT_SIZE, OUTPUT_SIZE);
 
-        const aspect = img.width / img.height;
-        let drawW, drawH;
+          const aspect = img.width / img.height;
+          let drawW, drawH;
 
-        if (fitMode === 'contain') {
-          if (aspect > 1) {
-            drawW = FRAME_SIZE;
-            drawH = FRAME_SIZE / aspect;
+          if (fitMode === 'contain') {
+            if (aspect > 1) {
+              drawW = FRAME_SIZE;
+              drawH = FRAME_SIZE / aspect;
+            } else {
+              drawH = FRAME_SIZE;
+              drawW = FRAME_SIZE * aspect;
+            }
           } else {
-            drawH = FRAME_SIZE;
-            drawW = FRAME_SIZE * aspect;
+            if (aspect > 1) {
+              drawH = FRAME_SIZE;
+              drawW = FRAME_SIZE * aspect;
+            } else {
+              drawW = FRAME_SIZE;
+              drawH = FRAME_SIZE / aspect;
+            }
           }
-        } else {
-          if (aspect > 1) {
-            drawH = FRAME_SIZE;
-            drawW = FRAME_SIZE * aspect;
-          } else {
-            drawW = FRAME_SIZE;
-            drawH = FRAME_SIZE / aspect;
+
+          const finalW = drawW * zoom * scaleFactor;
+          const finalH = drawH * zoom * scaleFactor;
+
+          const centerX = OUTPUT_SIZE / 2 + position.x * scaleFactor;
+          const centerY = OUTPUT_SIZE / 2 + position.y * scaleFactor;
+
+          const drawX = centerX - finalW / 2;
+          const drawY = centerY - finalH / 2;
+
+          ctx.drawImage(img, drawX, drawY, finalW, finalH);
+
+          const croppedBase64 = canvas.toDataURL('image/jpeg', 0.8);
+
+          if (updateProfilePhoto) {
+            await updateProfilePhoto(croppedBase64);
+            setSuccessMsg('تم حفظ الصورة الشخصية بنجاح! ✨');
+            setTimeout(() => setSuccessMsg(''), 3500);
           }
+          setSelectedImageSrc(null);
+        } catch (saveErr) {
+          console.error('Error saving cropped avatar:', saveErr);
+          setErrorMsg('حدث خطأ أثناء حفظ الصورة الشخصية');
+        } finally {
+          setUploading(false);
         }
-
-        const finalW = drawW * zoom * scaleFactor;
-        const finalH = drawH * zoom * scaleFactor;
-
-        const centerX = OUTPUT_SIZE / 2 + position.x * scaleFactor;
-        const centerY = OUTPUT_SIZE / 2 + position.y * scaleFactor;
-
-        const drawX = centerX - finalW / 2;
-        const drawY = centerY - finalH / 2;
-
-        ctx.drawImage(img, drawX, drawY, finalW, finalH);
-
-        const croppedBase64 = canvas.toDataURL('image/jpeg', 0.88);
-
-        if (updateProfilePhoto) {
-          await updateProfilePhoto(croppedBase64);
-          setSuccessMsg('تم حفظ الصورة الشخصية بنجاح! ✨');
-          setTimeout(() => setSuccessMsg(''), 3500);
-        }
-        setSelectedImageSrc(null);
-        setUploading(false);
       };
       img.onerror = () => {
         setErrorMsg('فشل في معالجة الصورة، حاول اختيار صورة أخرى');
@@ -438,7 +444,7 @@ export default function AvatarViewerModal({ isOpen, onClose, currentPhotoUrl, us
                   <button
                     onClick={handleDeletePhoto}
                     disabled={uploading}
-                    className="w-full py-2.5 px-4 bg-rose-50 dark:bg-rose-955/35 hover:bg-rose-100 dark:hover:bg-rose-900/50 text-rose-600 dark:text-rose-400 font-bold text-xs rounded-xl flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
+                    className="w-full py-2.5 px-4 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 dark:hover:bg-rose-900/50 text-rose-600 dark:text-rose-400 font-bold text-xs rounded-xl flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
                   >
                     <Trash2 size={16} />
                     <span>حذف الصورة الشخصية الحاليّة</span>
@@ -456,7 +462,7 @@ export default function AvatarViewerModal({ isOpen, onClose, currentPhotoUrl, us
             </div>
           )}
           {errorMsg && (
-            <div className="mt-3 text-xs font-bold text-rose-500 bg-rose-50 dark:bg-rose-955/40 px-3 py-2 rounded-xl border border-rose-200 dark:border-rose-800">
+            <div className="mt-3 text-xs font-bold text-rose-500 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 rounded-xl border border-rose-200 dark:border-rose-800">
               {errorMsg}
             </div>
           )}

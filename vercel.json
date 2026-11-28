@@ -12,9 +12,6 @@
       "src": "server/server.js",
       "use": "@vercel/node",
       "config": {
-        "includeFiles": [
-          "server/service-account.json"
-        ],
         "maxDuration": 60
       }
     }

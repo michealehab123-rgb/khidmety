@@ -1,29 +1,19 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
-import { collection, onSnapshot, doc, writeBatch, db, query, where, updateDoc, deleteField } from '../firebase';
+import { collection, onSnapshot, doc, writeBatch, db, updateDoc, deleteField } from '../firebase';
 import { useNavigate, useLocation, Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { Home, PhoneCall, CheckCircle, XCircle, Clock, AlertCircle, Phone, MapPin, UserCheck, Calendar, Users, X, Printer, FileSpreadsheet, Undo2, Navigation, Search } from 'lucide-react';
+import { Home, PhoneCall, CheckCircle, Clock, AlertCircle, Phone, MapPin, UserCheck, Calendar, Users, X, Printer, FileSpreadsheet, Undo2, Search, User, ZoomIn, Camera, Plus } from 'lucide-react';
 import { exportToExcelGeneric } from '../utils/excelExport';
 import { matchArabicText } from '../utils/arabicSearch';
 import PullToRefresh from '../components/PullToRefresh';
+import StudentPhotoModal from '../components/StudentPhotoModal';
 import { addPendingVisitationTask } from '../services/offlineQueue';
 import { playSuccessSound, triggerHapticSuccess } from '../utils/feedback';
 import { useQueryClient } from '@tanstack/react-query';
+import { STAGE_CLASS_MAP } from '../constants';
+import { normalizeArabic } from '../utils/dashboardHelpers';
 
-const STAGE_CLASS_MAP = {
-    'ابتدائي': ['حضانة/ملائكة', 'أولى ابتدائى', 'ثانية ابتدائى', 'ثالثة ابتدائى', 'رابعة ابتدائى', 'خامسة ابتدائى', 'سادسة ابتدائي'],
-    'اعدادي': ['اولي اعدادي', 'تانيه اعدادي', 'تالته اعدادي'],
-    'ثانوي': ['اولي ثانوي', 'تانيه ثانوي', 'تالته ثانوي'],
-};
-
-const normalizeArabic = (str) => {
-    if (!str) return '';
-    return str
-        .replace(/[أإآا]/g, 'ا')
-        .replace(/[ىي]/g, 'ي')
-        .replace(/[ةه]/g, 'ه')
-        .trim();
-};
+const MODULE_LOAD_TIME = Date.now();
 
 const generateWeeks = (count = 12) => {
     const weeks = [];
@@ -69,8 +59,6 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         await queryClient.invalidateQueries({ queryKey: ['servants'] });
     };
     
-    const roleNorm = servant?.role ? normalizeArabic(servant.role) : '';
-    
     const allowedStages = useMemo(() => {
         if (isGeneralAdmin) return Object.keys(STAGE_CLASS_MAP);
         if (!servant) return [];
@@ -79,10 +67,11 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
             if (stages.length > 0) return stages;
         }
         const rawStage = servant.assignedStage || servant.grade || '';
+        const normRawStage = normalizeArabic(rawStage);
         const stages = [];
-        if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) stages.push('ابتدائي');
-        if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) stages.push('اعدادي');
-        if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) stages.push('ثانوي');
+        if (normRawStage.includes('ابتدائي')) stages.push('ابتدائي');
+        if (normRawStage.includes('اعدادي')) stages.push('اعدادي');
+        if (normRawStage.includes('ثانوي')) stages.push('ثانوي');
         
         const allClasses = [
             ...(Array.isArray(servant.managedClasses) ? servant.managedClasses : []),
@@ -100,13 +89,11 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         return stages.length > 0 ? stages : Object.keys(STAGE_CLASS_MAP);
     }, [isGeneralAdmin, servant, authorizedClasses]);
 
-    const myStage = allowedStages[0] || '';
-
     const allAuthorizedClasses = useMemo(() => {
         if (isGeneralAdmin) return Object.values(STAGE_CLASS_MAP).flat();
         if (!servant) return [];
         const currentRoleNorm = servant?.role ? normalizeArabic(servant.role) : '';
-        if (currentRoleNorm === 'امين مرحله') {
+        if (currentRoleNorm.includes('مرحله')) {
             const managed = Array.isArray(servant.managedClasses) && servant.managedClasses.length > 0
                 ? servant.managedClasses
                 : [];
@@ -134,17 +121,17 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
 
         const isClassServantRole = (roleStr) => {
             const r = roleStr ? normalizeArabic(roleStr) : '';
-            if (r === 'امين مرحله' || r === 'امين عام' || r === 'ادمن' || r === 'مشرف عام') return false;
+            if (r.includes('مرحله') || r.includes('امين عام') || r === 'ادمن' || r === 'مشرف عام') return false;
             return true;
         };
 
         const currentRoleNorm = servant?.role ? normalizeArabic(servant.role) : '';
-        const isCurrentClassServant = !isGeneralAdmin && currentRoleNorm !== 'امين مرحله' && currentRoleNorm !== 'امين عام';
+        const isCurrentClassServant = !isGeneralAdmin && !currentRoleNorm.includes('مرحله') && !currentRoleNorm.includes('امين عام');
 
         if (isCurrentClassServant && servant && servant.id && isClassServantRole(servant.role)) {
             list.push({
                 id: servant.id,
-                name: servant.nameStr || servant.name || user?.email || 'خادم',
+                name: servant.nameStr || (typeof servant.name === 'object' ? servant.name?.name : servant.name) || user?.email || 'خادم',
                 code: servant.code || servant.servantCode || ''
             });
         }
@@ -152,7 +139,7 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
             if (s && s.id && isClassServantRole(s.role) && !list.some(existing => existing.id === s.id)) {
                 list.push({
                     id: s.id,
-                    name: s.nameStr || s.name || 'خادم',
+                    name: s.nameStr || (typeof s.name === 'object' ? s.name?.name : s.name) || 'خادم',
                     code: s.code || s.servantCode || ''
                 });
             }
@@ -178,6 +165,14 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
     const [locationInput, setLocationInput] = useState('');
     const [locationLoading, setLocationLoading] = useState(false);
 
+    // Student Photo Lightbox & Cropper Modal
+    const [photoModalStudent, setPhotoModalStudent] = useState(null);
+    const handlePhotoUpdatedInVisitation = (newPhotoUrl) => {
+        if (!photoModalStudent) return;
+        setStudents(prev => prev.map(s => s.id === photoModalStudent.id ? { ...s, photoUrl: newPhotoUrl } : s));
+        setPhotoModalStudent(prev => prev ? { ...prev, photoUrl: newPhotoUrl } : null);
+    };
+
     // Phone Distribution State
     const [showOnlyMyAssigned, setShowOnlyMyAssigned] = useState(false);
 
@@ -188,17 +183,37 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
     const [selectedMonth, setSelectedMonth] = useState(new Date().getMonth() + 1);
     const [selectedYear, setSelectedYear] = useState(new Date().getFullYear());
     const [selectedWeekKey, setSelectedWeekKey] = useState('');
-    const [reportStudents, setReportStudents] = useState([]);
-    const [reportLoading, setReportLoading] = useState(false);
 
     const isFilterInitialized = useRef(false);
     const prevUserIdRef = useRef(null);
+    const hasRunAutoMigrationRef = useRef(false);
+
+    const updateStageFilter = (nextStage) => {
+        setFilterStage(nextStage);
+        setReportStage(nextStage);
+        setFilterClass('');
+        setSelectedClass('');
+        localStorage.setItem('selectedStageFilter', nextStage || '');
+        localStorage.setItem('selectedClassFilter', '');
+    };
+
+    const updateClassFilter = (nextClass) => {
+        setFilterClass(nextClass);
+        setSelectedClass(nextClass);
+        localStorage.setItem('selectedClassFilter', nextClass || '');
+    };
 
     // Synchronize filters when embedded
     useEffect(() => {
         if (isEmbedded) {
-            if (embeddedStage) setFilterStage(embeddedStage);
-            if (embeddedClass) setFilterClass(embeddedClass);
+            if (embeddedStage !== undefined && embeddedStage !== '') {
+                setFilterStage(embeddedStage);
+                setReportStage(embeddedStage);
+            }
+            if (embeddedClass !== undefined && embeddedClass !== '') {
+                setFilterClass(embeddedClass);
+                setSelectedClass(embeddedClass);
+            }
         }
     }, [isEmbedded, embeddedStage, embeddedClass]);
 
@@ -207,19 +222,18 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         const rows = list.map((st, idx) => {
             let details = '';
             if (listName.includes('تم')) {
-                // If visited, get the visitation record details
                 const record = selectedReportType === 'home' 
                     ? st.homeVisitations?.[`${selectedYear}-${String(selectedMonth).padStart(2, '0')}`]
                     : st.phoneVisitations?.[selectedWeekKey];
                 
                 if (record) {
-                    const servant = record.visitedBy ? record.visitedBy.join(' ، ') : (record.servantName || '');
+                    const servantLabel = record.visitedBy ? record.visitedBy.join(' ، ') : (record.servantName || '');
                     const date = record.timestamp ? new Date(record.timestamp).toLocaleDateString('ar-EG') : '';
-                    details = `افتُقد بواسطة: ${servant} بتاريخ: ${date} ${record.note ? ` - ملاحظة: ${record.note}` : ''}`;
+                    details = `افتُقد بواسطة: ${servantLabel} بتاريخ: ${date} ${record.note ? ` - ملاحظة: ${record.note}` : ''}`;
                 } else if (st.homeVisitations?.[currentMonth]) {
                     const rec = st.homeVisitations[currentMonth];
-                    const servant = rec.visitedBy ? rec.visitedBy.join(' ، ') : (rec.servantName || '');
-                    details = `تم الافتقاد بواسطة: ${servant} ${rec.note ? ` - ملاحظة: ${rec.note}` : ''}`;
+                    const servantLabel = rec.visitedBy ? rec.visitedBy.join(' ، ') : (rec.servantName || '');
+                    details = `تم الافتقاد بواسطة: ${servantLabel} ${rec.note ? ` - ملاحظة: ${rec.note}` : ''}`;
                 } else if (st.phoneVisitations?.[lastFridayStr]) {
                     const rec = st.phoneVisitations[lastFridayStr];
                     details = `تم الاتصال بواسطة: ${rec.servantName || ''} ${rec.note ? ` - ملاحظة: ${rec.note}` : ''}`;
@@ -229,14 +243,16 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
             } else {
                 details = 'لم يفتقد بعد';
             }
+            const firstPhone = (Array.isArray(st.phones) && st.phones[0]) || st.phone || '';
+            const firstAddress = (Array.isArray(st.addresses) && st.addresses[0]) || st.address || '';
             return [
                 idx + 1,
                 st.code || '',
                 st.name || '',
                 st.schoolGrade || st.assignedStage || '',
                 st.assignedClass || '',
-                st.phone || '',
-                st.address || '',
+                firstPhone,
+                firstAddress,
                 details
             ];
         });
@@ -246,6 +262,7 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
 
     const handleExportReportExcel = () => {
         const listName = selectedReportType === 'home' ? 'تقرير الافتقاد المنزلي' : 'تقرير الافتقاد التليفوني';
+        const reportMonthKey = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}`;
 
         const headers = [
             'م',
@@ -258,26 +275,20 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
             'تفاصيل الافتقاد'
         ];
 
-        // Combine visited and not visited
         const allRows = [];
         let idx = 1;
 
         visitedList.forEach(st => {
-            let recordDate = '—';
-            let recordBy = '—';
-            let details = '—';
-
-            if (selectedReportType === 'home') {
-                const rec = st.homeVisitations?.[currentMonth] || {};
-                recordDate = rec.date || '—';
-                recordBy = rec.visitedBy ? rec.visitedBy.join(' ، ') : (rec.servantName || '—');
-                details = rec.notes || '—';
-            } else {
-                const rec = st.phoneVisitations?.[selectedWeekKey] || {};
-                recordDate = rec.date || '—';
-                recordBy = rec.servantName || '—';
-                details = rec.notes || '—';
-            }
+            const rec = selectedReportType === 'home'
+                ? (st.homeVisitations?.[reportMonthKey] || {})
+                : (st.phoneVisitations?.[selectedWeekKey] || {});
+            const recordDate = rec.timestamp
+                ? new Date(rec.timestamp).toLocaleDateString('ar-EG', { year: 'numeric', month: 'short', day: 'numeric' })
+                : (rec.date || '—');
+            const recordBy = selectedReportType === 'home'
+                ? (rec.visitedBy ? rec.visitedBy.join(' ، ') : (rec.servantName || '—'))
+                : (rec.servantName || '—');
+            const details = rec.note || rec.notes || '—';
 
             allRows.push([
                 idx++,
@@ -317,19 +328,22 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
     const isSameLocalDate = (isoStr, localDateStr) => {
         if (!isoStr || !localDateStr) return false;
         try {
+            if (typeof isoStr === 'string' && /^\d{4}-\d{2}-\d{2}/.test(isoStr.trim())) {
+                return isoStr.trim().slice(0, 10) === localDateStr;
+            }
             const date = new Date(isoStr);
             const y = date.getFullYear();
             const m = String(date.getMonth() + 1).padStart(2, '0');
             const d = String(date.getDate()).padStart(2, '0');
             return `${y}-${m}-${d}` === localDateStr;
-        } catch (e) {
+        } catch {
             return false;
         }
     };
 
     const getCleanCreatedAtTime = (st) => {
         if (!st) return 0;
-        if (st.createdAt === null) return Date.now();
+        if (st.createdAt === null) return MODULE_LOAD_TIME;
         if (typeof st.createdAt === 'undefined') return 0;
         if (typeof st.createdAt.toDate === 'function') return st.createdAt.toDate().getTime();
         if (st.createdAt && typeof st.createdAt.seconds === 'number') {
@@ -449,6 +463,7 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         
         if (prevUserIdRef.current !== currentUserId) {
             isFilterInitialized.current = false;
+            hasRunAutoMigrationRef.current = false;
             prevUserIdRef.current = currentUserId;
         }
 
@@ -484,43 +499,13 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         isFilterInitialized.current = true;
     }, [isServant, isGeneralAdmin, authLoading, user?.uid, servant?.id, servant?.role, servant?.assignedStage, servant?.grade, classesKey, location, allAuthorizedClasses, allowedStages]);
 
-    // Keep main filters and report filters in sync securely
-    useEffect(() => {
-        if (filterStage) {
-            localStorage.setItem('selectedStageFilter', filterStage);
-            if (reportStage !== filterStage) setReportStage(filterStage);
-        }
-    }, [filterStage]);
-
-    useEffect(() => {
-        localStorage.setItem('selectedClassFilter', filterClass || '');
-        if (selectedClass !== filterClass) setSelectedClass(filterClass);
-    }, [filterClass]);
-
-    useEffect(() => {
-        if (reportStage) {
-            localStorage.setItem('selectedStageFilter', reportStage);
-            if (filterStage !== reportStage) setFilterStage(reportStage);
-        }
-    }, [reportStage]);
-
-    useEffect(() => {
-        localStorage.setItem('selectedClassFilter', selectedClass || '');
-        if (filterClass !== selectedClass) setFilterClass(selectedClass);
-    }, [selectedClass]);
-
-
-
-    const uniqueClasses = [...new Set(students.map(st => st.assignedClass).filter(Boolean))].sort();
-
     const getServantsForCurrentStudent = () => {
         const student = students.find(s => s.id === partnerModal.studentId);
         if (!student) return [];
         const studentClass = student.assignedClass || student.schoolGrade;
         if (!studentClass) return [];
         
-        const normalize = (str) => str?.trim()?.toLowerCase() || '';
-        const targetClass = normalize(studentClass);
+        const targetClass = normalizeArabic(studentClass).toLowerCase();
 
         return servantsInClass.filter(s => {
             let otherServantClasses = [];
@@ -546,72 +531,111 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                 }
             }
             
-            return otherServantClasses.some(c => normalize(c) === targetClass);
+            return otherServantClasses.some(c => normalizeArabic(c).toLowerCase() === targetClass);
         });
     };
 
-    // Fetch reports data with a strict state loading gate to avoid re-render loop
-    useEffect(() => {
-        if (activeTab !== 'reports') {
-            if (reportStudents.length > 0) {
-                setReportStudents([]);
-            }
-            return;
-        }
-
-        if (!authLoading && !isGeneralAdmin && isServant && servant) {
-            const roleNorm = servant.role ? normalizeArabic(servant.role) : '';
-            if (roleNorm === 'امين مرحله') {
-                const allowedClasses = allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
-                if (selectedClass && !allowedClasses.includes(selectedClass)) {
-                    if (reportStudents.length > 0) setReportStudents([]);
-                    return;
-                }
-            } else {
-                if (selectedClass && !allAuthorizedClasses.includes(selectedClass)) {
-                    if (reportStudents.length > 0) setReportStudents([]);
-                    return;
-                }
-            }
-        }
-
-        let q;
+    // Derive reportStudents from already-loaded authorized students (eliminates redundant snapshot & scope leak)
+    const reportStudents = useMemo(() => {
+        if (activeTab !== 'reports') return [];
         if (selectedClass) {
-            q = query(collection(db, 'students'), where('assignedClass', '==', selectedClass));
-        } else if (reportStage) {
-            q = query(collection(db, 'students'), where('schoolGrade', '==', reportStage));
-        } else {
-            setReportStudents([]);
-            return;
+            const normSelected = normalizeArabic(selectedClass);
+            return students.filter(st => normalizeArabic(st.assignedClass || '') === normSelected);
         }
+        if (reportStage) {
+            const normStage = normalizeArabic(reportStage);
+            const stageClasses = (STAGE_CLASS_MAP[reportStage] || []).map(normalizeArabic);
+            return students.filter(st =>
+                normalizeArabic(st.schoolGrade || '') === normStage ||
+                stageClasses.includes(normalizeArabic(st.assignedClass || ''))
+            );
+        }
+        return [];
+    }, [activeTab, students, selectedClass, reportStage]);
 
-        setReportLoading(true);
-        const unsub = onSnapshot(q, (snapshot) => {
-            let list = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    const getPreviousMonthKey = () => {
+        const d = new Date();
+        d.setDate(1);
+        d.setMonth(d.getMonth() - 1);
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    };
+
+    const getLastFridays = (count) => {
+        const fridays = [];
+        const d = new Date();
+        d.setDate(d.getDate() - ((d.getDay() + 2) % 7));
+        for (let i = 0; i < count; i++) {
+            fridays.push(new Date(d));
+            d.setDate(d.getDate() - 7);
+        }
+        return fridays.map(dt => {
+            const y = dt.getFullYear();
+            const m = String(dt.getMonth() + 1).padStart(2, '0');
+            const dStr = String(dt.getDate()).padStart(2, '0');
+            return `${y}-${m}-${dStr}`;
+        });
+    };
+
+    const runAutoMigrations = async (visibleStudents) => {
+        const pendingOps = [];
+        const prevMonth = getPreviousMonthKey();
+        const pastFridays = getLastFridays(4);
+
+        const prevParts = prevMonth.split('-');
+        const prevMonthEnd = new Date(parseInt(prevParts[0], 10), parseInt(prevParts[1], 10), 0, 23, 59, 59);
+        const prevMonthEndTime = prevMonthEnd.getTime();
+        const nowIso = new Date().toISOString();
+
+        visibleStudents.forEach(st => {
+            const studentCreatedTime = getCleanCreatedAtTime(st);
+            const updates = {};
+
+            const hv = st.homeVisitations || {};
+            if (!hv[prevMonth] && prevMonthEndTime >= studentCreatedTime) {
+                updates[`homeVisitations.${prevMonth}`] = { status: 'missed', timestamp: nowIso };
+            }
+
+            const pv = st.phoneVisitations || {};
+            const att = st.attendance || [];
             
-            // If they are a class servant and selectedClass is empty, filter by myClasses
-            if (!selectedClass && !isGeneralAdmin && isServant && servant) {
-                const roleNorm = servant.role ? normalizeArabic(servant.role) : '';
-                if (roleNorm === 'امين فصل') {
-                    list = list.filter(st => myClasses.includes(st.assignedClass));
+            for (let i = 1; i < pastFridays.length; i++) {
+                const fDate = pastFridays[i];
+                const fParts = fDate.split('-');
+                const fDateEnd = new Date(parseInt(fParts[0], 10), parseInt(fParts[1], 10) - 1, parseInt(fParts[2], 10), 23, 59, 59);
+                const fridayEndTime = fDateEnd.getTime();
+                if (fridayEndTime < studentCreatedTime) {
+                    continue;
+                }
+
+                const wasPresent = att.some(dStr => isSameLocalDate(dStr, fDate));
+                if (!wasPresent && !pv[fDate]) {
+                    updates[`phoneVisitations.${fDate}`] = { status: 'missed', timestamp: nowIso };
                 }
             }
 
-            setReportStudents(list);
-            setReportLoading(false);
-        }, (error) => {
-            setReportLoading(false);
+            if (Object.keys(updates).length > 0) {
+                pendingOps.push({ ref: doc(db, 'students', st.id), updates });
+            }
         });
 
-        return () => unsub();
-    }, [selectedClass, reportStage, activeTab, isGeneralAdmin, isServant, servant?.id, servant?.role, servant?.assignedStage, servant?.grade, authLoading, classesKey, myClasses]);
+        for (let i = 0; i < pendingOps.length; i += 450) {
+            const chunk = pendingOps.slice(i, i + 450);
+            const batch = writeBatch(db);
+            chunk.forEach(({ ref, updates }) => batch.update(ref, updates));
+            try {
+                await batch.commit();
+            } catch (err) {
+                console.error("Migration error: ", err);
+            }
+        }
+    };
 
     // Live Database Synchronization Core Hook
     useEffect(() => {
         if (authLoading) return;
 
         if (!isGeneralAdmin && !isServant) {
-            navigate('/login');
+            navigate('/admin/login');
             return;
         }
 
@@ -644,19 +668,19 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                     }
                 }
 
-                const roleNorm = servant?.role ? normalizeArabic(servant.role) : '';
-                if (roleNorm === 'امين مرحله') {
-                    const allowedClasses = allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
-                    return otherServantClasses.some(c => allowedClasses.includes(c));
-                } else {
-                    return otherServantClasses.some(c => allAuthorizedClasses.includes(c));
+                const normOtherClasses = otherServantClasses.map(normalizeArabic);
+                const roleNormStr = servant?.role ? normalizeArabic(servant.role) : '';
+                if (roleNormStr.includes('مرحله')) {
+                    const allowedClassesNorm = allAuthorizedClasses.map(normalizeArabic);
+                    return normOtherClasses.some(c => allowedClassesNorm.includes(c));
                 }
-                return false;
+                const normAuthClasses = allAuthorizedClasses.map(normalizeArabic);
+                return normOtherClasses.some(c => normAuthClasses.includes(c));
             });
             setServantsInClass(filteredSvts);
         });
 
-        const unsubStudents = onSnapshot(collection(db, 'students'), async (snap) => {
+        const unsubStudents = onSnapshot(collection(db, 'students'), (snap) => {
             const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
             
             const visibleStudentsList = isGeneralAdmin 
@@ -664,27 +688,31 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                 : list.filter(st => {
                     const studentClass = normalizeArabic(st.assignedClass || '');
                     const studentGrade = normalizeArabic(st.schoolGrade || '');
-                    const roleNorm = servant?.role ? normalizeArabic(servant.role) : '';
-                    if (roleNorm.includes('مرحله')) {
-                        const allowedClasses = allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []).map(normalizeArabic);
+                    const normAuthClasses = allAuthorizedClasses.map(normalizeArabic);
+                    if (normAuthClasses.includes(studentClass)) return true;
+                    const roleNormStr = servant?.role ? normalizeArabic(servant.role) : '';
+                    if (roleNormStr.includes('مرحله') && (!Array.isArray(servant?.managedClasses) || servant.managedClasses.length === 0)) {
                         const normAllowedStages = allowedStages.map(normalizeArabic);
-                        return normAllowedStages.includes(studentGrade) || allowedClasses.includes(studentClass);
-                    } else {
-                        const normAuthClasses = allAuthorizedClasses.map(normalizeArabic);
-                        return normAuthClasses.includes(studentClass);
+                        return normAllowedStages.includes(studentGrade);
                     }
+                    return false;
                 });
 
-            await runAutoMigrations(visibleStudentsList);
             setStudents(visibleStudentsList);
             setLoading(false);
+
+            if (navigator.onLine && !hasRunAutoMigrationRef.current) {
+                hasRunAutoMigrationRef.current = true;
+                runAutoMigrations(visibleStudentsList);
+            }
         });
 
         return () => {
             unsubServants();
             unsubStudents();
         };
-    }, [isGeneralAdmin, isServant, servant?.id, servant?.role, servant?.assignedStage, servant?.grade, authLoading, navigate, classesKey, myClasses]);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [isGeneralAdmin, isServant, servant?.id, servant?.role, servant?.assignedStage, servant?.grade, authLoading, navigate, classesKey]);
 
     useEffect(() => {
         const originalTitle = document.title;
@@ -715,81 +743,6 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
     const getCurrentMonthKey = () => {
         const d = new Date();
         return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-    };
-
-    const getPreviousMonthKey = () => {
-        const d = new Date();
-        d.setMonth(d.getMonth() - 1);
-        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-    };
-
-    const getLastFridays = (count) => {
-        const fridays = [];
-        const d = new Date();
-        d.setDate(d.getDate() - ((d.getDay() + 2) % 7));
-        for (let i = 0; i < count; i++) {
-            fridays.push(new Date(d));
-            d.setDate(d.getDate() - 7);
-        }
-        return fridays.map(dt => {
-            const y = dt.getFullYear();
-            const m = String(dt.getMonth() + 1).padStart(2, '0');
-            const dStr = String(dt.getDate()).padStart(2, '0');
-            return `${y}-${m}-${dStr}`;
-        });
-    };
-
-    const runAutoMigrations = async (visibleStudents) => {
-        const batch = writeBatch(db);
-        let hasChanges = false;
-        
-        const prevMonth = getPreviousMonthKey();
-        const pastFridays = getLastFridays(4);
-
-        visibleStudents.forEach(st => {
-            const studentCreatedTime = getCleanCreatedAtTime(st);
-            const stRef = doc(db, 'students', st.id);
-            let updates = {};
-
-            const hv = st.homeVisitations || {};
-            const prevParts = prevMonth.split('-');
-            const prevMonthEnd = new Date(parseInt(prevParts[0], 10), parseInt(prevParts[1], 10), 0, 23, 59, 59);
-            const prevMonthEndTime = prevMonthEnd.getTime();
-            if (!hv[prevMonth] && prevMonthEndTime >= studentCreatedTime) {
-                updates[`homeVisitations.${prevMonth}`] = { status: 'missed', timestamp: new Date().toISOString() };
-            }
-
-            const pv = st.phoneVisitations || {};
-            const att = st.attendance || [];
-            
-            for (let i = 1; i < pastFridays.length; i++) {
-                const fDate = pastFridays[i];
-                const fParts = fDate.split('-');
-                const fDateEnd = new Date(parseInt(fParts[0], 10), parseInt(fParts[1], 10) - 1, parseInt(fParts[2], 10), 23, 59, 59);
-                const fridayEndTime = fDateEnd.getTime();
-                if (fridayEndTime < studentCreatedTime) {
-                    continue;
-                }
-
-                const wasPresent = att.some(dStr => isSameLocalDate(dStr, fDate));
-                if (!wasPresent && !pv[fDate]) {
-                    updates[`phoneVisitations.${fDate}`] = { status: 'missed', timestamp: new Date().toISOString() };
-                }
-            }
-
-            if (Object.keys(updates).length > 0) {
-                batch.update(stRef, updates);
-                hasChanges = true;
-            }
-        });
-
-        if (hasChanges) {
-            try {
-                await batch.commit();
-            } catch (err) {
-                console.error("Migration error: ", err);
-            }
-        }
     };
 
     if (loading) {
@@ -970,12 +923,13 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         const updates = {};
         const timestamp = new Date().toISOString();
 
-        const sId = isGeneralAdmin ? user.uid : servant?.id;
+        const rawServantName = typeof servant?.name === 'object' ? servant?.name?.name : (servant?.nameStr || servant?.name);
+        const sId = (isGeneralAdmin ? (user?.uid || servant?.id || 'general_admin') : servant?.id) || 'unknown';
         
-        const currentCode = isGeneralAdmin ? '' : (servant?.code || servant?.servantCode || '');
+        const currentCode = isGeneralAdmin ? (servant?.code || '') : (servant?.code || servant?.servantCode || '');
         const sNameWithCode = isGeneralAdmin 
-            ? (user.email || 'الأمين العام') 
-            : `${servant?.nameStr || servant?.name || 'خادم غير معروف'}${currentCode ? ` - ${currentCode}` : ''}`;
+            ? (rawServantName || user?.email || 'الأمين العام') 
+            : `${rawServantName || 'خادم غير معروف'}${currentCode ? ` - ${currentCode}` : ''}`;
 
         if (partnerModal.isPhone) {
             updates[`phoneVisitations.${partnerModal.missedFriday}`] = {
@@ -1054,12 +1008,13 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         const updates = {};
         const timestamp = new Date().toISOString();
 
-        const sId = isGeneralAdmin ? user.uid : servant?.id;
+        const rawServantName = typeof servant?.name === 'object' ? servant?.name?.name : (servant?.nameStr || servant?.name);
+        const sId = (isGeneralAdmin ? (user?.uid || servant?.id || 'general_admin') : servant?.id) || 'unknown';
         
-        const currentCode = isGeneralAdmin ? '' : (servant?.code || servant?.servantCode || '');
+        const currentCode = isGeneralAdmin ? (servant?.code || '') : (servant?.code || servant?.servantCode || '');
         const sNameWithCode = isGeneralAdmin 
-            ? (user.email || 'الأمين العام') 
-            : `${servant?.nameStr || servant?.name || 'خادم غير معروف'}${currentCode ? ` - ${currentCode}` : ''}`;
+            ? (rawServantName || user?.email || 'الأمين العام') 
+            : `${rawServantName || 'خادم غير معروف'}${currentCode ? ` - ${currentCode}` : ''}`;
 
         if (lateModal.isPhone) {
             updates[`phoneVisitations.${lateModal.periodKey}`] = {
@@ -1297,7 +1252,8 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
         ? Math.round((visitedList.length / denominator) * 100) 
         : 100;
 
-    const years = [2024, 2025, 2026];
+    const currentYr = new Date().getFullYear();
+    const years = [currentYr - 2, currentYr - 1, currentYr, currentYr + 1];
     const months = [
         { value: 1, label: 'يناير (1)' },
         { value: 2, label: 'فبراير (2)' },
@@ -1330,7 +1286,7 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                     <select
                         className="p-3 bg-white dark:bg-[#0f172a] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl outline-none focus:ring-2 focus:ring-blue-500 font-bold max-w-sm w-full transition-colors duration-300 disabled:opacity-75 disabled:cursor-not-allowed cursor-pointer"
                         value={filterStage}
-                        onChange={e => { setFilterStage(e.target.value); setFilterClass(''); }}
+                        onChange={e => updateStageFilter(e.target.value)}
                         disabled={!isGeneralAdmin && allowedStages.length <= 1}
                     >
                         {allowedStages.length > 1 && <option value="">كل المراحل</option>}
@@ -1343,7 +1299,7 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                     <select
                         className="p-3 bg-white dark:bg-[#0f172a] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl outline-none focus:ring-2 focus:ring-blue-500 font-bold max-w-sm w-full transition-colors duration-300 cursor-pointer disabled:opacity-75 disabled:cursor-not-allowed"
                         value={filterClass}
-                        onChange={e => setFilterClass(e.target.value)}
+                        onChange={e => updateClassFilter(e.target.value)}
                         disabled={!isGeneralAdmin && ((filterStage ? (STAGE_CLASS_MAP[filterStage] || []).filter(cls => isGeneralAdmin || allAuthorizedClasses.includes(cls)) : allAuthorizedClasses).length <= 1)}
                     >
                         <option value="">{filterStage ? 'كل فصول المرحلة' : 'كل الفصول'}</option>
@@ -1419,9 +1375,78 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                                 {homeNeedsVisit.length === 0 ? <p className="text-center text-slate-400 text-sm py-8">لا يوجد مخدومين هنا</p> : 
                                     homeNeedsVisit.map(st => (
                                         <div key={st.id} className="relative bg-white dark:bg-[#1e293b] hover:bg-slate-50 dark:hover:bg-[#243146] border border-slate-200 dark:border-slate-700/50 rounded-xl p-4 shadow-sm transition-all duration-200">
-                                            <Link 
-                                                to={getStudentProfileUrl(st.id)} 
-                                                className="font-black text-slate-800 dark:text-slate-100 text-lg mb-1 pl-20 hover:text-blue-600 dark:hover:text-blue-400 hover:underline cursor-pointer transition-colors inline-block"
+                                            {/* Top Bar: Photo on right, Map actions on left */}
+                                            <div className="flex items-center justify-between gap-3 pb-3 mb-3 border-b border-slate-100 dark:border-slate-800/80">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setPhotoModalStudent(st)}
+                                                    className="relative shrink-0 group cursor-pointer focus:outline-none"
+                                                    title="اضغط لعرض وتعديل صورة المخدوم"
+                                                >
+                                                    <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl overflow-hidden border-2 border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 shadow-sm flex items-center justify-center transition-all duration-200 group-hover:scale-105 group-hover:border-blue-500 group-hover:shadow-md">
+                                                        {st.photoUrl ? (
+                                                            <img
+                                                                src={st.photoUrl}
+                                                                alt={st.name}
+                                                                className="w-full h-full object-cover"
+                                                            />
+                                                        ) : (
+                                                            <User className="w-8 h-8 sm:w-10 sm:h-10 text-slate-400 dark:text-slate-500 group-hover:text-blue-500 transition-colors" />
+                                                        )}
+                                                        <div className="absolute inset-0 bg-black/35 opacity-0 group-hover:opacity-100 rounded-2xl transition-opacity flex items-center justify-center text-white">
+                                                            <ZoomIn size={18} />
+                                                        </div>
+                                                    </div>
+                                                    <span className={`absolute -bottom-1 -left-1 text-white p-1 rounded-full shadow-sm group-hover:scale-110 transition-transform ${st.photoUrl ? 'bg-blue-600' : 'bg-amber-500'}`} title={st.photoUrl ? 'تعديل الصورة' : 'إضافة صورة'}>
+                                                        {st.photoUrl ? <Camera size={11} /> : <Plus size={11} />}
+                                                    </span>
+                                                </button>
+
+                                                <div className="flex items-center gap-1.5 shrink-0">
+                                                    {st.homeLocation ? (
+                                                        <>
+                                                            <a
+                                                                href={`https://www.google.com/maps/dir/?api=1&destination=${st.homeLocation.latitude},${st.homeLocation.longitude}`}
+                                                                target="_blank"
+                                                                rel="noopener noreferrer"
+                                                                className="flex items-center gap-1 bg-blue-50 text-blue-600 dark:bg-blue-950/40 dark:text-blue-400 border border-blue-200 dark:border-blue-900/40 px-2 py-0.5 rounded-lg text-xs font-black hover:bg-blue-100 dark:hover:bg-blue-900/60 shadow-sm transition active:scale-95 cursor-pointer shrink-0"
+                                                                title="افتح الاتجاهات على خريطة جوجل"
+                                                            >
+                                                                <MapPin size={11} className="fill-blue-600 dark:fill-blue-400" />
+                                                                <span>خريطة 🗺️</span>
+                                                            </a>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => {
+                                                                    setLocationModal({ show: true, student: st });
+                                                                    setLocationInput(st.homeLocation ? `${st.homeLocation.latitude}, ${st.homeLocation.longitude}` : '');
+                                                                }}
+                                                                className="p-1 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 bg-slate-100 dark:bg-slate-800 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded-lg border border-slate-200 dark:border-slate-700 transition cursor-pointer"
+                                                                title="تعديل الموقع الجغرافي"
+                                                            >
+                                                                <MapPin size={11} />
+                                                            </button>
+                                                        </>
+                                                    ) : (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                                setLocationModal({ show: true, student: st });
+                                                                setLocationInput('');
+                                                            }}
+                                                            className="flex items-center gap-1 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-900/40 px-2 py-0.5 rounded-lg text-xs font-bold hover:bg-emerald-100 dark:hover:bg-emerald-900/60 shadow-sm transition active:scale-95 cursor-pointer shrink-0"
+                                                            title="تحديد الموقع الجغرافي"
+                                                        >
+                                                            <MapPin size={11} />
+                                                            <span>📍 تحديد الموقع</span>
+                                                        </button>
+                                                    )}
+                                                </div>
+                                            </div>
+
+                                            <Link
+                                                to={getStudentProfileUrl(st.id)}
+                                                className="font-black text-slate-800 dark:text-slate-100 text-lg mb-1 hover:text-blue-600 dark:hover:text-blue-400 hover:underline cursor-pointer transition-colors inline-block"
                                                 title="انتقل إلى ملف المخدوم للتعديل"
                                             >
                                                 {st.name}
@@ -1431,46 +1456,6 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                                                     {st.assignedClass}
                                                 </span>
                                             )}
-                                            <div className="absolute top-4 left-4 flex items-center gap-1.5 shrink-0">
-                                                {st.homeLocation ? (
-                                                    <>
-                                                        <a 
-                                                            href={`https://www.google.com/maps/dir/?api=1&destination=${st.homeLocation.latitude},${st.homeLocation.longitude}`}
-                                                            target="_blank"
-                                                            rel="noopener noreferrer"
-                                                            className="flex items-center gap-1 bg-blue-50 text-blue-600 dark:bg-blue-950/40 dark:text-blue-400 border border-blue-200 dark:border-blue-900/40 px-2 py-0.5 rounded-lg text-xs font-black hover:bg-blue-100 dark:hover:bg-blue-900/60 shadow-sm transition active:scale-95 cursor-pointer shrink-0"
-                                                            title="افتح الاتجاهات على خريطة جوجل"
-                                                        >
-                                                            <MapPin size={11} className="fill-blue-600 dark:fill-blue-400" />
-                                                            <span>خريطة 🗺️</span>
-                                                        </a>
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => {
-                                                                setLocationModal({ show: true, student: st });
-                                                                setLocationInput(st.homeLocation ? `${st.homeLocation.latitude}, ${st.homeLocation.longitude}` : '');
-                                                            }}
-                                                            className="p-1 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 bg-slate-100 dark:bg-slate-800 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded-lg border border-slate-200 dark:border-slate-700 transition cursor-pointer"
-                                                            title="تعديل الموقع الجغرافي"
-                                                        >
-                                                            <MapPin size={11} />
-                                                        </button>
-                                                    </>
-                                                ) : (
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => {
-                                                            setLocationModal({ show: true, student: st });
-                                                            setLocationInput('');
-                                                        }}
-                                                        className="flex items-center gap-1 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-900/40 px-2 py-0.5 rounded-lg text-xs font-bold hover:bg-emerald-100 dark:hover:bg-emerald-900/60 shadow-sm transition active:scale-95 cursor-pointer shrink-0"
-                                                        title="تحديد الموقع الجغرافي"
-                                                    >
-                                                        <MapPin size={11} />
-                                                        <span>📍 تحديد الموقع</span>
-                                                    </button>
-                                                )}
-                                            </div>
                                             <div className="space-y-1.5 text-sm text-slate-600 dark:text-slate-400 mb-4">
                                                 <p className="flex items-center gap-2"><Phone size={14} className="text-slate-400 dark:text-slate-500"/> {st.phones?.[0] || '—'} <span className="font-mono text-xs bg-slate-100 dark:bg-[#0f172a] text-slate-600 dark:text-slate-400 px-2 py-0.5 rounded border border-slate-200 dark:border-slate-800">{st.code}</span></p>
                                                 <p className="flex items-start gap-2">
@@ -1523,8 +1508,32 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                                 {homeVisited.length === 0 ? <p className="text-center text-slate-400 text-sm py-8">لا يوجد سجلات هذا الشهر</p> : 
                                     homeVisited.map(st => (
                                         <div key={st.id} className="bg-white dark:bg-[#1e293b] hover:bg-slate-50 dark:hover:bg-[#243146] border border-slate-200 dark:border-slate-700/50 rounded-xl p-4 shadow-sm transition-all duration-200">
-                                            <div className="flex justify-between items-start gap-2">
-                                                <div className="flex-1">
+                                            <div className="flex justify-between items-start gap-3">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setPhotoModalStudent(st)}
+                                                    className="relative shrink-0 group cursor-pointer focus:outline-none mt-0.5"
+                                                    title="اضغط لعرض وتعديل صورة المخدوم"
+                                                >
+                                                    <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl overflow-hidden border-2 border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 shadow-sm flex items-center justify-center transition-all duration-200 group-hover:scale-105 group-hover:border-blue-500 group-hover:shadow-md">
+                                                        {st.photoUrl ? (
+                                                            <img
+                                                                src={st.photoUrl}
+                                                                alt={st.name}
+                                                                className="w-full h-full object-cover"
+                                                            />
+                                                        ) : (
+                                                            <User className="w-8 h-8 sm:w-10 sm:h-10 text-slate-400 dark:text-slate-500 group-hover:text-blue-500 transition-colors" />
+                                                        )}
+                                                        <div className="absolute inset-0 bg-black/35 opacity-0 group-hover:opacity-100 rounded-2xl transition-opacity flex items-center justify-center text-white">
+                                                            <ZoomIn size={18} />
+                                                        </div>
+                                                    </div>
+                                                    <span className={`absolute -bottom-1 -left-1 text-white p-1 rounded-full shadow-sm group-hover:scale-110 transition-transform ${st.photoUrl ? 'bg-blue-600' : 'bg-amber-500'}`} title={st.photoUrl ? 'تعديل الصورة' : 'إضافة صورة'}>
+                                                        {st.photoUrl ? <Camera size={11} /> : <Plus size={11} />}
+                                                    </span>
+                                                </button>
+                                                <div className="flex-1 min-w-0">
                                                     <Link 
                                                         to={getStudentProfileUrl(st.id)}
                                                         className="font-black text-slate-800 dark:text-slate-100 text-lg mb-1 hover:text-blue-600 dark:hover:text-blue-400 hover:underline cursor-pointer transition-colors inline-block"
@@ -1667,7 +1676,7 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                                                                 <a 
                                                                     key={idx} 
                                                                     href={`tel:${opt.phone}`} 
-                                                                    onClick={(e) => {
+                                                                    onClick={() => {
                                                                         setPartnerModal({ show: true, studentId: st.id, isPhone: true, missedFriday: lastFridayStr });
                                                                     }}
                                                                     className={`py-2.5 px-3 border rounded-xl text-xs font-bold transition flex items-center justify-between gap-1 hover:shadow-sm cursor-pointer ${bgClass}`}
@@ -1825,11 +1834,6 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                         <div className="py-20 text-center bg-white dark:bg-[#1e293b] rounded-3xl border border-slate-200 dark:border-slate-800 flex flex-col items-center justify-center gap-4">
                             <Clock size={64} className="text-slate-300 dark:text-slate-600 animate-pulse" />
                             <p className="text-xl font-bold text-slate-400 dark:text-slate-400">برجاء اختيار المرحلة والفصل لعرض كشف الافتقاد</p>
-                        </div>
-                    ) : reportLoading ? (
-                        <div className="py-20 text-center space-y-4">
-                            <div className="w-12 h-12 border-4 border-slate-200 dark:border-slate-800 border-t-indigo-600 rounded-full animate-spin mx-auto"></div>
-                            <p className="text-xl font-bold text-slate-400 dark:text-slate-500">جاري جلب البيانات من Firestore...</p>
                         </div>
                     ) : (
                         <div className="space-y-8">
@@ -2392,6 +2396,14 @@ export default function Visitation({ isEmbedded = false, embeddedStage = '', emb
                     </div>
                 </div>
             )}
+            {/* Student Photo Lightbox & Crop Modal */}
+            <StudentPhotoModal
+                isOpen={!!photoModalStudent}
+                student={photoModalStudent}
+                onClose={() => setPhotoModalStudent(null)}
+                onPhotoUpdated={handlePhotoUpdatedInVisitation}
+                canEdit={true}
+            />
             </div>
         </PullToRefresh>
     );

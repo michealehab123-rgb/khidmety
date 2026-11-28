@@ -1,23 +1,19 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   db, 
   auth, 
   collection, 
   doc, 
-  getDoc, 
   getDocs, 
-  setDoc, 
-  updateDoc, 
-  deleteDoc, 
   writeBatch, 
   query, 
   where, 
-  orderBy, 
-  onSnapshot,
-  deleteField
+  onSnapshot
 } from '../firebase';
 import { EmailAuthProvider, reauthenticateWithCredential } from 'firebase/auth';
 import { logAuditEvent, AUDIT_CATEGORIES } from '../services/auditLogger';
+import { normalizeArabic } from '../utils/arabicSearch';
+import { getStudentStage } from '../utils/storeConfig';
 import { 
   Settings, 
   Trash2, 
@@ -61,13 +57,62 @@ const STAGE_CLASS_MAP = {
   ]
 };
 
-const normalizeArabic = (str) => {
-  if (!str) return '';
-  return str
-    .replace(/[أإآا]/g, 'ا')
-    .replace(/[ىي]/g, 'ي')
-    .replace(/[ةه]/g, 'ه')
-    .trim();
+const isVisitationKeyInRange = (key, startDateStr, endDateStr) => {
+  if (!startDateStr && !endDateStr) return true;
+  const raw = String(key || '').trim();
+  if (/^\d{4}-\d{2}$/.test(raw)) {
+    return isMonthInRange(raw, startDateStr, endDateStr);
+  }
+  const mmYyyy = raw.match(/^(\d{2})-(\d{4})$/);
+  if (mmYyyy) {
+    return isMonthInRange(`${mmYyyy[2]}-${mmYyyy[1]}`, startDateStr, endDateStr);
+  }
+  return isDateInRange(raw, startDateStr, endDateStr);
+};
+
+const extractDocDate = (data) => {
+  if (!data) return null;
+  if (data.createdAt?.toDate) return data.createdAt.toDate();
+  return data.createdAt || data.timestamp || data.date || data.updatedAt || null;
+};
+
+const computeStreakFromDates = (datesArr) => {
+  if (!Array.isArray(datesArr) || datesArr.length === 0) return 0;
+  const uniqueSorted = Array.from(new Set(datesArr.filter(Boolean))).sort().reverse();
+  let streak = 1;
+  for (let i = 1; i < uniqueSorted.length; i++) {
+    const prev = new Date(uniqueSorted[i - 1] + 'T00:00:00').getTime();
+    const curr = new Date(uniqueSorted[i] + 'T00:00:00').getTime();
+    const diffDays = Math.round((prev - curr) / (1000 * 60 * 60 * 24));
+    if (diffDays <= 10 && diffDays >= 1) {
+      streak++;
+    } else {
+      break;
+    }
+  }
+  return streak;
+};
+
+const resolveServantStages = (s) => {
+  if (!s) return [];
+  const stages = new Set();
+  const collect = (raw) => {
+    const norm = normalizeArabic(String(raw || ''));
+    if (!norm) return;
+    if (norm.includes('ابتدائي') || norm.includes('حضانه') || norm.includes('ملائكه')) stages.add('ابتدائي');
+    if (norm.includes('اعدادي')) stages.add('اعدادي');
+    if (norm.includes('ثانوي')) stages.add('ثانوي');
+  };
+  if (Array.isArray(s.assignedStages)) s.assignedStages.forEach(collect);
+  collect(s.assignedStage);
+  collect(s.managedStage);
+  collect(s.grade);
+  if (Array.isArray(s.myClasses)) s.myClasses.forEach(collect);
+  if (Array.isArray(s.managedClasses)) s.managedClasses.forEach(collect);
+  collect(s.assignedClass);
+  collect(s.assignment);
+  collect(s.role);
+  return Array.from(stages);
 };
 
 // Helper: Check if a date string/Timestamp falls within date range
@@ -138,13 +183,20 @@ const resolvePeriod = (mode, year, month, customStart, customEnd) => {
   }
 };
 export default function AdvancedSettingsTab({ activeTab = 'all' }) {
-  const { user, isGeneralAdmin, refreshPageLocks } = useAuth();
+  const { user, servant, isGeneralAdmin } = useAuth();
   
   // States for Soft Deletes History
   const [pendingDeletes, setPendingDeletes] = useState([]);
-  const [loadingHistory, setLoadingHistory] = useState(true);
+  const [loadingHistory, setLoadingHistory] = useState(Boolean(isGeneralAdmin));
   const [actionLoading, setActionLoading] = useState(false);
   const [actionMessage, setActionMessage] = useState(null);
+  const purgingIdsRef = useRef(new Set());
+
+  const auditPerformer = {
+    performerName: servant?.name || user?.email || 'الأمين العام',
+    performerId: servant?.id || user?.uid || 'admin',
+    performerRole: 'أمين عام'
+  };
 
   // States for Granular Reset (Logs)
   const [logType, setLogType] = useState('attendance'); // 'attendance', 'visitation', 'notifications', 'orders', 'servants_followup', 'points_history'
@@ -178,8 +230,8 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
   const [totalResetError, setTotalResetError] = useState('');
   const [totalResetLoading, setTotalResetLoading] = useState(false);
 
-  // Countdown timer trigger
-  const [tick, setTick] = useState(0);
+  // Countdown timer trigger (pure state timestamp refreshed every 10s)
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Dynamic Years List from project start year (2024) to the current year
   const yearsOptions = useMemo(() => {
@@ -193,7 +245,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
   }, []);
 
   useEffect(() => {
-    const timer = setInterval(() => setTick(t => t + 1), 10000); // refresh countdowns every 10s
+    const timer = setInterval(() => setNowMs(Date.now()), 10000); // refresh countdowns every 10s
     return () => clearInterval(timer);
   }, []);
 
@@ -202,7 +254,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
     setSectorClass('all');
   }, [sectorStage]);
 
-  // ── 1. Fetch Soft Deletes History ──────────────────────────────────────────
+  // ── 1. Fetch Soft Deletes History & Purge Expired 24h Batches ──────────────
   useEffect(() => {
     if (!isGeneralAdmin) return;
 
@@ -212,14 +264,40 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
     );
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
-      const list = snapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data()
-      }));
+      const now = Date.now();
+      const activeList = [];
+      const expiredDocs = [];
+
+      snapshot.docs.forEach(docSnap => {
+        const data = { id: docSnap.id, ...docSnap.data() };
+        const expTime = new Date(data.expiresAt).getTime();
+        if (!Number.isNaN(expTime) && expTime <= now) {
+          expiredDocs.push({ ref: docSnap.ref, id: docSnap.id });
+        } else {
+          activeList.push(data);
+        }
+      });
+
       // Sort client-side to prevent Firestore Composite Index requirement!
-      list.sort((a, b) => new Date(b.deletedAt).getTime() - new Date(a.deletedAt).getTime());
-      setPendingDeletes(list);
+      activeList.sort((a, b) => new Date(b.deletedAt).getTime() - new Date(a.deletedAt).getTime());
+      setPendingDeletes(activeList);
       setLoadingHistory(false);
+
+      // Clean up expired soft-delete backups in the background
+      expiredDocs.forEach(async (exp) => {
+        if (purgingIdsRef.current.has(exp.id)) return;
+        purgingIdsRef.current.add(exp.id);
+        try {
+          const itemsSnap = await getDocs(
+            query(collection(db, 'soft_deleted_items'), where('batchId', '==', exp.id))
+          );
+          const purgeOps = itemsSnap.docs.map(itemDoc => (b) => b.delete(itemDoc.ref));
+          purgeOps.push((b) => b.delete(exp.ref));
+          await runBatchedOperations(purgeOps);
+        } catch (err) {
+          console.warn('Expired soft-delete purge warning:', err);
+        }
+      });
     }, (error) => {
       console.error("Error loading soft deletes history:", error);
       setLoadingHistory(false);
@@ -287,11 +365,16 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
   };
 
   const handleUndo = async (batchId) => {
-    if (actionLoading) return;
+    if (!isGeneralAdmin || actionLoading) return;
     setActionLoading(true);
     setActionMessage({ type: 'info', text: 'جاري مراجعة واسترجاع البيانات المحذوفة...' });
 
     try {
+      const targetBatch = pendingDeletes.find(b => b.id === batchId);
+      if (targetBatch && new Date(targetBatch.expiresAt).getTime() <= Date.now()) {
+        throw new Error('انتهت مهلة الـ 24 ساعة المسموحة لاسترجاع هذه العملية.');
+      }
+
       // 1. Fetch restoration items
       const itemsQuery = query(
         collection(db, 'soft_deleted_items'),
@@ -310,7 +393,9 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
         const docRef = doc(db, item.collection, item.docId);
 
         if (item.type === 'document') {
-          operations.push((b) => b.set(docRef, item.previousData));
+          const cleanPrev = { ...(item.previousData || {}) };
+          delete cleanPrev.id;
+          operations.push((b) => b.set(docRef, cleanPrev));
         } else if (item.type === 'update') {
           operations.push((b) => b.update(docRef, item.previousData));
         }
@@ -321,9 +406,18 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
 
       // 3. Mark batch as restored
       const batchRef = doc(db, 'soft_deletes', batchId);
-      operations.push((b) => b.update(batchRef, { status: 'restored' }));
+      operations.push((b) => b.update(batchRef, { status: 'restored', restoredAt: new Date().toISOString() }));
 
       await runBatchedOperations(operations);
+
+      logAuditEvent({
+        action: 'استرجاع بيانات محذوفة (Undo)',
+        category: AUDIT_CATEGORIES.SETTINGS,
+        details: targetBatch?.description || batchId,
+        targetId: batchId,
+        ...auditPerformer
+      });
+
       setActionMessage({ type: 'success', text: 'تم التراجع واسترجاع كافة البيانات بنجاح! ↩️✅' });
     } catch (err) {
       console.error("Undo error:", err);
@@ -335,7 +429,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
 
   // ── 3. Granular Reset: LOGS ──────────────────────────────────────────────────
   const handleResetLogs = async () => {
-    if (actionLoading) return;
+    if (!isGeneralAdmin || actionLoading) return;
 
     const { start, end } = resolvePeriod(logFilterMode, logYear, logMonth, logStartDate, logEndDate);
 
@@ -371,9 +465,22 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
       const isFilteredRange = !!start || !!end;
       const shouldProcess = (targetType) => logType === 'all_logs' || logType === targetType;
 
+      // Track unified per-student updates so multiple reset categories merge cleanly without collisions
+      const studentPrevMap = new Map();
+      const studentNextMap = new Map();
+      const studentRefMap = new Map();
+      const recordStudentChange = (docSnap, prevFields, nextFields) => {
+        const id = docSnap.id;
+        studentRefMap.set(id, docSnap.ref);
+        studentPrevMap.set(id, { ...(studentPrevMap.get(id) || {}), ...prevFields });
+        studentNextMap.set(id, { ...(studentNextMap.get(id) || {}), ...nextFields });
+      };
+
+      const needsStudents = shouldProcess('attendance') || shouldProcess('visitation') || shouldProcess('traits') || shouldProcess('points_history');
+      const studentsSnap = needsStudents ? await getDocs(collection(db, 'students')) : null;
+
       // ── 1. Attendance Logs ──
       if (shouldProcess('attendance')) {
-        const studentsSnap = await getDocs(collection(db, 'students'));
         studentsSnap.docs.forEach(docSnap => {
           const st = docSnap.data();
           const att = st.attendance || [];
@@ -383,19 +490,22 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
           const filteredLiturgy = liturgy.filter(d => !isDateInRange(d, start, end));
 
           if (filteredAtt.length !== att.length || filteredLiturgy.length !== liturgy.length) {
-            itemsToRestore.push({
-              collection: 'students',
-              docId: docSnap.id,
-              type: 'update',
-              previousData: {
+            const newStreak = computeStreakFromDates(filteredAtt);
+            recordStudentChange(
+              docSnap,
+              {
                 attendance: att,
-                liturgyAttendance: liturgy
+                liturgyAttendance: liturgy,
+                currentStreak: st.currentStreak ?? st.attendanceStreak ?? 0,
+                attendanceStreak: st.attendanceStreak ?? 0
+              },
+              {
+                attendance: filteredAtt,
+                liturgyAttendance: filteredLiturgy,
+                currentStreak: newStreak,
+                attendanceStreak: newStreak
               }
-            });
-            originalDeletionsAndUpdates.push((b) => b.update(docSnap.ref, {
-              attendance: filteredAtt,
-              liturgyAttendance: filteredLiturgy
-            }));
+            );
           }
         });
 
@@ -418,73 +528,54 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
 
       // ── 2. Visitation Logs ──
       if (shouldProcess('visitation')) {
-        const studentsSnap = await getDocs(collection(db, 'students'));
         studentsSnap.docs.forEach(docSnap => {
           const st = docSnap.data();
           const hv = st.homeVisitations || {};
           const pv = st.phoneVisitations || {};
 
-          let newHv = { ...hv };
-          let newPv = { ...pv };
+          const newHv = { ...hv };
+          const newPv = { ...pv };
           let changed = false;
 
           Object.keys(hv).forEach(k => {
-            if (isMonthInRange(k, start, end)) {
+            if (isVisitationKeyInRange(k, start, end)) {
               delete newHv[k];
               changed = true;
             }
           });
 
           Object.keys(pv).forEach(k => {
-            if (isMonthInRange(k, start, end)) {
+            if (isVisitationKeyInRange(k, start, end)) {
               delete newPv[k];
               changed = true;
             }
           });
 
           if (changed) {
-            itemsToRestore.push({
-              collection: 'students',
-              docId: docSnap.id,
-              type: 'update',
-              previousData: {
-                homeVisitations: hv,
-                phoneVisitations: pv
-              }
-            });
-            originalDeletionsAndUpdates.push((b) => b.update(docSnap.ref, {
-              homeVisitations: newHv,
-              phoneVisitations: newPv
-            }));
+            recordStudentChange(
+              docSnap,
+              { homeVisitations: hv, phoneVisitations: pv },
+              { homeVisitations: newHv, phoneVisitations: newPv }
+            );
           }
         });
       }
 
-      // ── 3. Traits & Badges Reset ──
+      // ── 3. Traits, Virtues & Badges Reset ──
       if (shouldProcess('traits')) {
-        const studentsSnap = await getDocs(collection(db, 'students'));
         studentsSnap.docs.forEach(docSnap => {
           const st = docSnap.data();
           const traits = st.traits || [];
           const badges = st.badges || [];
           const qualities = st.qualities || [];
+          const virtues = st.virtues || {};
 
-          if (traits.length > 0 || badges.length > 0 || qualities.length > 0) {
-            itemsToRestore.push({
-              collection: 'students',
-              docId: docSnap.id,
-              type: 'update',
-              previousData: {
-                traits: traits,
-                badges: badges,
-                qualities: qualities
-              }
-            });
-            originalDeletionsAndUpdates.push((b) => b.update(docSnap.ref, {
-              traits: [],
-              badges: [],
-              qualities: []
-            }));
+          if (traits.length > 0 || badges.length > 0 || qualities.length > 0 || Object.keys(virtues).length > 0) {
+            recordStudentChange(
+              docSnap,
+              { traits, badges, qualities, virtues },
+              { traits: [], badges: [], qualities: [], virtues: {} }
+            );
           }
         });
       }
@@ -494,7 +585,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
         const notifSnap = await getDocs(collection(db, 'notifications'));
         notifSnap.docs.forEach(docSnap => {
           const data = docSnap.data();
-          const date = data.createdAt?.toDate ? data.createdAt.toDate() : new Date(data.createdAt || Date.now());
+          const date = extractDocDate(data);
           
           if (isDateInRange(date, start, end)) {
             itemsToRestore.push({
@@ -530,7 +621,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
         const ordersSnap = await getDocs(collection(db, 'orders'));
         ordersSnap.docs.forEach(docSnap => {
           const data = docSnap.data();
-          const date = data.createdAt?.toDate ? data.createdAt.toDate() : new Date(data.createdAt || Date.now());
+          const date = extractDocDate(data);
           
           if (isDateInRange(date, start, end)) {
             itemsToRestore.push({
@@ -551,7 +642,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
           const s = docSnap.data();
           const wfu = s.weeklyFollowUp || {};
 
-          let newWfu = { ...wfu };
+          const newWfu = { ...wfu };
           let changed = false;
 
           Object.keys(wfu).forEach(k => {
@@ -584,7 +675,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
 
         pointsHistorySnap.docs.forEach(docSnap => {
           const data = docSnap.data();
-          const date = data.createdAt?.toDate ? data.createdAt.toDate() : new Date(data.createdAt || Date.now());
+          const date = extractDocDate(data);
           
           if (isDateInRange(date, start, end)) {
             itemsToRestore.push({
@@ -596,14 +687,13 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
             originalDeletionsAndUpdates.push((b) => b.delete(docSnap.ref));
 
             const stId = data.studentId;
-            const amount = Number(data.amount || data.points || 0);
+            const amount = Number(data.amount ?? data.points ?? 0);
             if (stId) {
               studentAdjustments[stId] = (studentAdjustments[stId] || 0) + amount;
             }
           }
         });
 
-        const studentsSnap = await getDocs(collection(db, 'students'));
         studentsSnap.docs.forEach(docSnap => {
           const st = docSnap.data();
           const currentPts = st.points || 0;
@@ -617,28 +707,28 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
               newPts = Math.max(0, currentPts - adj);
               changed = true;
             }
-          } else {
-            if (currentPts !== 0) {
-              newPts = 0;
-              changed = true;
-            }
+          } else if (currentPts !== 0) {
+            newPts = 0;
+            changed = true;
           }
 
           if (changed) {
-            itemsToRestore.push({
-              collection: 'students',
-              docId: docSnap.id,
-              type: 'update',
-              previousData: {
-                points: currentPts
-              }
-            });
-            originalDeletionsAndUpdates.push((b) => b.update(docSnap.ref, {
-              points: newPts
-            }));
+            recordStudentChange(docSnap, { points: currentPts }, { points: newPts });
           }
         });
       }
+
+      // Emit one consolidated update per modified student
+      studentNextMap.forEach((nextFields, id) => {
+        const ref = studentRefMap.get(id);
+        itemsToRestore.push({
+          collection: 'students',
+          docId: id,
+          type: 'update',
+          previousData: studentPrevMap.get(id)
+        });
+        originalDeletionsAndUpdates.push((b) => b.update(ref, nextFields));
+      });
 
       if (originalDeletionsAndUpdates.length === 0) {
         setActionMessage({ type: 'info', text: 'لا توجد بيانات مطابقة للفترة المحددة لمسحها.' });
@@ -652,7 +742,8 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
       logAuditEvent({
         action: 'تصفير سجلات نوعية',
         category: AUDIT_CATEGORIES.SETTINGS,
-        details: desc
+        details: desc,
+        ...auditPerformer
       });
       setActionMessage({ type: 'success', text: 'تمت عملية مسح السجلات بنجاح! تذكر أنك تستطيع التراجع عنها من التاريخ أعلاه خلال 24 ساعة. 🚀🗑️' });
     } catch (err) {
@@ -665,7 +756,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
 
   // ── 4. Granular Reset: SERVANTS / STUDENTS ──────────────────────────────────
   const handleSectorReset = async () => {
-    if (actionLoading) return;
+    if (!isGeneralAdmin || actionLoading) return;
 
     const confirmAction = window.confirm(`هل أنت متأكد من مسح (${
       sectorType === 'students' ? 'المخدومين' : 'الخدام (ما عدا الأمناء العموم)'
@@ -682,18 +773,21 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
 
       if (sectorType === 'students') {
         const snap = await getDocs(collection(db, 'students'));
+        const normSectorStage = normalizeArabic(sectorStage);
+        const normSectorClass = normalizeArabic(sectorClass);
         snap.docs.forEach(docSnap => {
           const st = docSnap.data();
           
-          let matchesStage = sectorStage === 'all' || normalizeArabic(st.stage || '') === normalizeArabic(sectorStage);
-          let matchesClass = sectorClass === 'all' || (st.class === sectorClass || st.assignedClass === sectorClass);
+          const sStage = getStudentStage(st);
+          const matchesStage = sectorStage === 'all' || normalizeArabic(sStage) === normSectorStage;
+          const matchesClass = sectorClass === 'all' || normalizeArabic(st.assignedClass || st.class || st.schoolGrade || '') === normSectorClass;
 
           if (matchesStage && matchesClass) {
             itemsToRestore.push({
               collection: 'students',
               docId: docSnap.id,
               type: 'document',
-              previousData: { id: docSnap.id, ...st }
+              previousData: st
             });
             originalDeletionsAndUpdates.push((b) => b.delete(docSnap.ref));
           }
@@ -701,20 +795,23 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
       } else {
         // Servants
         const snap = await getDocs(collection(db, 'servants'));
+        const normSectorClass = normalizeArabic(sectorClass);
         snap.docs.forEach(docSnap => {
           const s = docSnap.data();
+          const roleNorm = normalizeArabic(s.role || '');
           const isGenAdmin = s.isGeneralAdmin === true || 
-                             normalizeArabic(s.role || '') === 'امين عام' || 
-                             normalizeArabic(s.role || '') === 'خادم عام' ||
-                             normalizeArabic(s.role || '') === 'عام' ||
+                             roleNorm === 'امين عام' || 
+                             roleNorm === 'خادم عام' || 
+                             roleNorm === 'عام' ||
                              docSnap.id === auth.currentUser?.uid;
           
           if (isGenAdmin) return;
 
-          const isStageAdmin = normalizeArabic(s.role || '') === 'امين مرحله';
+          const isStageAdmin = roleNorm === 'امين مرحله';
           if (isStageAdmin && !sectorDeleteStageAdmins) return; // Protect stage coordinator if checkbox unchecked
 
-          let matchesStage = sectorStage === 'all' || normalizeArabic(s.assignedStage || s.grade || '') === normalizeArabic(sectorStage);
+          const servantStages = resolveServantStages(s);
+          const matchesStage = sectorStage === 'all' || servantStages.includes(sectorStage);
           
           const servantClasses = [
             ...(s.myClasses || []),
@@ -722,14 +819,14 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
             ...(s.assignedClass ? [s.assignedClass] : []),
             ...(s.assignment ? [s.assignment] : [])
           ];
-          let matchesClass = sectorClass === 'all' || servantClasses.includes(sectorClass);
+          const matchesClass = sectorClass === 'all' || servantClasses.some(c => normalizeArabic(c) === normSectorClass);
 
           if (matchesStage && matchesClass) {
             itemsToRestore.push({
               collection: 'servants',
               docId: docSnap.id,
               type: 'document',
-              previousData: { id: docSnap.id, ...s }
+              previousData: s
             });
             originalDeletionsAndUpdates.push((b) => b.delete(docSnap.ref));
           }
@@ -748,7 +845,8 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
       logAuditEvent({
         action: 'مسح قطاع كامل',
         category: AUDIT_CATEGORIES.SETTINGS,
-        details: desc
+        details: desc,
+        ...auditPerformer
       });
       setActionMessage({ type: 'success', text: 'تم مسح القطاع بنجاح! متاح للتراجع خلال 24 ساعة. 🚀🗑️' });
     } catch (err) {
@@ -761,7 +859,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
 
   // ── 5. Granular Reset: GALLERY ─────────────────────────────────────────────
   const handleStoreReset = async () => {
-    if (actionLoading) return;
+    if (!isGeneralAdmin || actionLoading) return;
 
     const confirmAction = window.confirm(`هل أنت متأكد من تصفير (${
       storeResetType === 'products' ? 'هدايا ومنتجات المعرض بالكامل' : 'جميع طلبات الشراء بالكامل'
@@ -783,7 +881,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
           collection: targetCollection,
           docId: docSnap.id,
           type: 'document',
-          previousData: { id: docSnap.id, ...docSnap.data() }
+          previousData: docSnap.data()
         });
         originalDeletionsAndUpdates.push((b) => b.delete(docSnap.ref));
       });
@@ -800,7 +898,8 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
       logAuditEvent({
         action: 'تصفير بيانات المعرض',
         category: AUDIT_CATEGORIES.SETTINGS,
-        details: desc
+        details: desc,
+        ...auditPerformer
       });
       setActionMessage({ type: 'success', text: 'تم تصفير معرض الصفات بنجاح ومتاح للتراجع. 🛍️✅' });
     } catch (err) {
@@ -814,6 +913,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
   // ── 6. Total Factory Reset (ضبط المصنع بالكامل) ────────────────────────────
   const handleTotalFactoryReset = async (e) => {
     e.preventDefault();
+    if (!isGeneralAdmin) return;
 
     // Resolve date bounds
     const { start, end } = resolvePeriod(totalResetFilterMode, totalResetYear, totalResetMonth, totalResetStartDate, totalResetEndDate);
@@ -856,6 +956,12 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
         'scheduled_notifications',
         'products',
         'orders',
+        'gifts',
+        'events',
+        'event_registrations',
+        'event_servants',
+        'event_squads',
+        'mass_readings',
         'carts',
         'users',
         'settings',
@@ -878,7 +984,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
         const s = docSnap.data();
         const isGenAdmin = s.isGeneralAdmin === true || 
                            normalizeArabic(s.role || '') === 'امين عام' || 
-                           normalizeArabic(s.role || '') === 'خادم عام' ||
+                           normalizeArabic(s.role || '') === 'خادم عام' || 
                            normalizeArabic(s.role || '') === 'عام' ||
                            docSnap.id === currentUser.uid;
         const isStageAdmin = normalizeArabic(s.role || '') === 'امين مرحله';
@@ -901,6 +1007,11 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
 
         const snap = await getDocs(collection(db, colName));
         snap.docs.forEach(docSnap => {
+          // Preserve core platform branding & maintenance lock documents
+          if (colName === 'settings' && (docSnap.id === 'general_info' || docSnap.id === 'page_locks')) {
+            return;
+          }
+
           // If it is 'users' collection:
           if (colName === 'users') {
             // General admins are always protected from user deletion
@@ -916,7 +1027,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
           }
 
           const data = docSnap.data();
-          let recordDate = data.createdAt || data.date || data.updatedAt || null;
+          let recordDate = extractDocDate(data);
           
           if (colName === 'attendance' && !recordDate) {
             recordDate = docSnap.id.split('_')[1] || null;
@@ -927,7 +1038,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
               collection: colName,
               docId: docSnap.id,
               type: 'document',
-              previousData: { id: docSnap.id, ...data }
+              previousData: data
             });
             originalDeletionsAndUpdates.push((b) => b.delete(docSnap.ref));
           }
@@ -941,12 +1052,12 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
 
         if (totalResetDeleteStudents) {
           // Wipe students completely!
-          if (isDateInRange(st.createdAt, start, end)) {
+          if (!isFilteredRange || isDateInRange(extractDocDate(st), start, end)) {
             itemsToRestore.push({
               collection: 'students',
               docId: docSnap.id,
               type: 'document',
-              previousData: { id: docSnap.id, ...st }
+              previousData: st
             });
             originalDeletionsAndUpdates.push((b) => b.delete(docSnap.ref));
           }
@@ -960,28 +1071,64 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
 
           const filteredAtt = att.filter(d => !isDateInRange(d, start, end));
           const filteredLiturgy = liturgy.filter(d => !isDateInRange(d, start, end));
+          const newStreak = computeStreakFromDates(filteredAtt);
           
-          let newHv = { ...hv };
-          let newPv = { ...pv };
+          const newHv = { ...hv };
+          const newPv = { ...pv };
           let changed = false;
 
           Object.keys(hv).forEach(k => {
-            if (isMonthInRange(k, start, end)) {
+            if (isVisitationKeyInRange(k, start, end)) {
               delete newHv[k];
               changed = true;
             }
           });
           Object.keys(pv).forEach(k => {
-            if (isDateInRange(k, start, end)) {
+            if (isVisitationKeyInRange(k, start, end)) {
               delete newPv[k];
               changed = true;
             }
           });
 
-          let newPts = pts;
+          const prevPayload = {
+            attendance: att,
+            liturgyAttendance: liturgy,
+            homeVisitations: hv,
+            phoneVisitations: pv,
+            points: pts,
+            currentStreak: st.currentStreak ?? st.attendanceStreak ?? 0,
+            attendanceStreak: st.attendanceStreak ?? 0
+          };
+          const nextPayload = {
+            attendance: filteredAtt,
+            liturgyAttendance: filteredLiturgy,
+            homeVisitations: newHv,
+            phoneVisitations: newPv,
+            points: isFilteredRange ? pts : 0,
+            currentStreak: newStreak,
+            attendanceStreak: newStreak
+          };
+
           if (!isFilteredRange) {
-            newPts = 0;
-            changed = true;
+            if (pts !== 0) changed = true;
+            if ((st.traits?.length || 0) > 0 || (st.badges?.length || 0) > 0 || (st.qualities?.length || 0) > 0 || Object.keys(st.virtues || {}).length > 0 || (st.pendingGifts || 0) > 0 || Object.keys(st.confessions || {}).length > 0 || Object.keys(st.massReadingCounts || {}).length > 0) {
+              changed = true;
+            }
+            prevPayload.traits = st.traits || [];
+            prevPayload.badges = st.badges || [];
+            prevPayload.qualities = st.qualities || [];
+            prevPayload.virtues = st.virtues || {};
+            prevPayload.pendingGifts = st.pendingGifts || 0;
+            prevPayload.confessions = st.confessions || {};
+            prevPayload.massReadingCounts = st.massReadingCounts || {};
+
+            nextPayload.traits = [];
+            nextPayload.badges = [];
+            nextPayload.qualities = [];
+            nextPayload.virtues = {};
+            nextPayload.pendingGifts = 0;
+            nextPayload.confessions = {};
+            nextPayload.massReadingCounts = {};
           }
 
           if (filteredAtt.length !== att.length || filteredLiturgy.length !== liturgy.length || changed) {
@@ -989,21 +1136,9 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
               collection: 'students',
               docId: docSnap.id,
               type: 'update',
-              previousData: {
-                attendance: att,
-                liturgyAttendance: liturgy,
-                homeVisitations: hv,
-                phoneVisitations: pv,
-                points: pts
-              }
+              previousData: prevPayload
             });
-            originalDeletionsAndUpdates.push((b) => b.update(docSnap.ref, {
-              attendance: filteredAtt,
-              liturgyAttendance: filteredLiturgy,
-              homeVisitations: newHv,
-              phoneVisitations: newPv,
-              points: newPts
-            }));
+            originalDeletionsAndUpdates.push((b) => b.update(docSnap.ref, nextPayload));
           }
         }
       });
@@ -1017,7 +1152,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
         if (isGenAdmin) {
           // General Admins are always preserved. Filter weeklyFollowUp if range active.
           const wfu = s.weeklyFollowUp || {};
-          let newWfu = { ...wfu };
+          const newWfu = { ...wfu };
           let changed = false;
 
           Object.keys(wfu).forEach(k => {
@@ -1047,19 +1182,19 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
 
         if (shouldDeleteProfile) {
           // Wipe servant completely!
-          if (isDateInRange(s.createdAt, start, end)) {
+          if (!isFilteredRange || isDateInRange(extractDocDate(s), start, end)) {
             itemsToRestore.push({
               collection: 'servants',
               docId: docSnap.id,
               type: 'document',
-              previousData: { id: docSnap.id, ...s }
+              previousData: s
             });
             originalDeletionsAndUpdates.push((b) => b.delete(docSnap.ref));
           }
         } else {
           // Preserve servant, just clear weekly followup
           const wfu = s.weeklyFollowUp || {};
-          let newWfu = { ...wfu };
+          const newWfu = { ...wfu };
           let changed = false;
 
           Object.keys(wfu).forEach(k => {
@@ -1095,7 +1230,8 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
       logAuditEvent({
         action: 'ضبط المصنع الكلي للمنصة',
         category: AUDIT_CATEGORIES.SETTINGS,
-        details: desc
+        details: desc,
+        ...auditPerformer
       });
 
       setShowTotalResetModal(false);
@@ -1124,7 +1260,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
   // Helper: Format countdown remaining text
   const getRemainingTime = (expiresAtStr) => {
     const expiresAt = new Date(expiresAtStr);
-    const diff = expiresAt.getTime() - Date.now();
+    const diff = expiresAt.getTime() - nowMs;
     if (diff <= 0) return 'منتهي الصلاحية';
     const hrs = Math.floor(diff / (1000 * 60 * 60));
     const mins = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
@@ -1137,6 +1273,8 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
     return STAGE_CLASS_MAP[sectorStage] || [];
   }, [sectorStage]);
 
+  if (!isGeneralAdmin) return null;
+
   return (
     <div className="space-y-8 animate-in fade-in slide-in-from-bottom-3 duration-300" dir="rtl">
       
@@ -1146,7 +1284,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
           actionMessage.type === 'success' 
             ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-600 dark:text-emerald-400' 
             : actionMessage.type === 'error'
-            ? 'bg-rose-500/10 border-rose-500/20 text-rose-600 dark:text-rose-455'
+            ? 'bg-rose-500/10 border-rose-500/20 text-rose-600 dark:text-rose-400'
             : 'bg-blue-500/10 border-blue-500/20 text-blue-600 dark:text-blue-400'
         }`}>
           <div className="mt-0.5 shrink-0">
@@ -1175,18 +1313,18 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
           </div>
 
           {loadingHistory ? (
-            <div className="flex items-center justify-center gap-2 py-8 text-slate-550 dark:text-slate-400">
+            <div className="flex items-center justify-center gap-2 py-8 text-slate-500 dark:text-slate-400">
               <Loader2 size={20} className="animate-spin text-blue-500" />
               <span className="text-sm font-bold">جاري تحميل سجل عمليات ضبط البيانات...</span>
             </div>
           ) : pendingDeletes.length === 0 ? (
-            <div className="text-center py-8 text-slate-400 dark:text-slate-500 text-sm font-medium border border-dashed border-slate-250 dark:border-slate-800 rounded-xl bg-slate-50/50 dark:bg-slate-950/20">
+            <div className="text-center py-8 text-slate-400 dark:text-slate-500 text-sm font-medium border border-dashed border-slate-200 dark:border-slate-800 rounded-xl bg-slate-50/50 dark:bg-slate-950/20">
               لا توجد عمليات حذف أو ضبط معلقة للتراجع حالياً. جميع البيانات مستقرة ومؤمنة. ✨
             </div>
           ) : (
             <div className="space-y-4">
               {pendingDeletes.map((item) => {
-                const isExpired = new Date(item.expiresAt).getTime() <= Date.now();
+                const isExpired = new Date(item.expiresAt).getTime() <= nowMs;
                 return (
                   <div 
                     key={item.id}
@@ -1259,7 +1397,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
                   <select 
                     value={logType} 
                     onChange={(e) => setLogType(e.target.value)}
-                    className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-850 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-xs font-bold"
+                    className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-xs font-bold"
                   >
                     <option value="all_logs">💥 مسح وتصفير كافة سجلات الخدمة معاً (مسح شامل للسجلات)</option>
                     <option value="attendance">📋 سجلات حضور الخدمة والقداس الأسبوعي (المخدومين)</option>
@@ -1294,14 +1432,14 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
                     <button
                       type="button"
                       onClick={() => setLogFilterMode('quick')}
-                      className={`flex-1 py-1.5 px-2 rounded-lg font-bold text-xs transition-all cursor-pointer border-none ${logFilterMode === 'quick' ? 'bg-slate-100 dark:bg-[#0f172a] text-blue-600 dark:text-blue-400 shadow-sm' : 'text-slate-505 dark:text-slate-400 hover:text-slate-700'}`}
+                      className={`flex-1 py-1.5 px-2 rounded-lg font-bold text-xs transition-all cursor-pointer border-none ${logFilterMode === 'quick' ? 'bg-slate-100 dark:bg-[#0f172a] text-blue-600 dark:text-blue-400 shadow-sm' : 'text-slate-500 dark:text-slate-400 hover:text-slate-700'}`}
                     >
                       السنة والشهر 📅
                     </button>
                     <button
                       type="button"
                       onClick={() => setLogFilterMode('custom')}
-                      className={`flex-1 py-1.5 px-2 rounded-lg font-bold text-xs transition-all cursor-pointer border-none ${logFilterMode === 'custom' ? 'bg-slate-100 dark:bg-[#0f172a] text-blue-600 dark:text-blue-400 shadow-sm' : 'text-slate-505 dark:text-slate-400 hover:text-slate-700'}`}
+                      className={`flex-1 py-1.5 px-2 rounded-lg font-bold text-xs transition-all cursor-pointer border-none ${logFilterMode === 'custom' ? 'bg-slate-100 dark:bg-[#0f172a] text-blue-600 dark:text-blue-400 shadow-sm' : 'text-slate-500 dark:text-slate-400 hover:text-slate-700'}`}
                     >
                       فترة مخصصة ⏱️
                     </button>
@@ -1315,7 +1453,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
                       <select 
                         value={logYear} 
                         onChange={(e) => setLogYear(e.target.value)}
-                        className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-855 dark:text-white rounded-xl p-2 outline-none focus:border-blue-500 text-xs font-bold"
+                        className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-white rounded-xl p-2 outline-none focus:border-blue-500 text-xs font-bold"
                       >
                         <option value="all">كل السنين</option>
                         {yearsOptions.map(y => (
@@ -1329,7 +1467,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
                         value={logMonth} 
                         disabled={logYear === 'all'}
                         onChange={(e) => setLogMonth(e.target.value)}
-                        className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-855 dark:text-white rounded-xl p-2 outline-none focus:border-blue-500 text-xs font-bold disabled:opacity-50"
+                        className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-white rounded-xl p-2 outline-none focus:border-blue-500 text-xs font-bold disabled:opacity-50"
                       >
                         <option value="all">كل الشهور</option>
                         {Array.from({ length: 12 }, (_, i) => i + 1).map(m => (
@@ -1346,7 +1484,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
                         type="date"
                         value={logStartDate}
                         onChange={(e) => setLogStartDate(e.target.value)}
-                        className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-855 dark:text-white rounded-xl p-2 outline-none focus:border-blue-500 text-xs font-bold"
+                        className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-white rounded-xl p-2 outline-none focus:border-blue-500 text-xs font-bold"
                       />
                     </div>
                     <div className="space-y-1">
@@ -1355,7 +1493,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
                         type="date"
                         value={logEndDate}
                         onChange={(e) => setLogEndDate(e.target.value)}
-                        className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-855 dark:text-white rounded-xl p-2 outline-none focus:border-blue-500 text-xs font-bold"
+                        className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-white rounded-xl p-2 outline-none focus:border-blue-500 text-xs font-bold"
                       />
                     </div>
                   </div>
@@ -1365,7 +1503,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
               <button
                 onClick={handleResetLogs}
                 disabled={actionLoading}
-                className="w-full py-3 bg-rose-600/10 hover:bg-rose-600 text-rose-650 dark:text-rose-455 hover:text-white border border-rose-500/20 hover:border-transparent font-bold text-xs rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5"
+                className="w-full py-3 bg-rose-600/10 hover:bg-rose-600 text-rose-600 dark:text-rose-400 hover:text-white border border-rose-500/20 hover:border-transparent font-bold text-xs rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5"
               >
                 <Trash2 size={14} />
                 <span>مسح السجلات المحددة 🗑️</span>
@@ -1386,7 +1524,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
                   <select 
                     value={sectorType} 
                     onChange={(e) => setSectorType(e.target.value)}
-                    className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-850 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-xs font-bold"
+                    className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-xs font-bold"
                   >
                     <option value="students">المخدومين (كشوف الطلاب بالكامل)</option>
                     <option value="servants">الخدام (ما عدا الأمناء العموم)</option>
@@ -1394,7 +1532,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
                 </div>
 
                 {sectorType === 'servants' && (
-                  <label className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-355 cursor-pointer pt-1">
+                  <label className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-300 cursor-pointer pt-1">
                     <input
                       type="checkbox"
                       checked={sectorDeleteStageAdmins}
@@ -1421,7 +1559,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
                     <select 
                       value={sectorStage} 
                       onChange={(e) => setSectorStage(e.target.value)}
-                      className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-850 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-xs font-bold"
+                      className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-xs font-bold"
                     >
                       <option value="all">كل المراحل</option>
                       <option value="ابتدائي">ابتدائي</option>
@@ -1437,7 +1575,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
                       value={sectorClass} 
                       disabled={sectorStage === 'all'}
                       onChange={(e) => setSectorClass(e.target.value)}
-                      className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-850 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-xs font-bold disabled:opacity-50"
+                      className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-xs font-bold disabled:opacity-50"
                     >
                       <option value="all">كل الفصول</option>
                       {classesOptions.map(cls => (
@@ -1451,7 +1589,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
               <button
                 onClick={handleSectorReset}
                 disabled={actionLoading}
-                className="w-full py-3 bg-rose-600/10 hover:bg-rose-600 text-rose-650 dark:text-rose-455 hover:text-white border border-rose-500/20 hover:border-transparent font-bold text-xs rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5"
+                className="w-full py-3 bg-rose-600/10 hover:bg-rose-600 text-rose-600 dark:text-rose-400 hover:text-white border border-rose-500/20 hover:border-transparent font-bold text-xs rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5"
               >
                 <Trash2 size={14} />
                 <span>مسح الفئة المحددة 🗑️</span>
@@ -1472,7 +1610,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
                   <select 
                     value={storeResetType} 
                     onChange={(e) => setStoreResetType(e.target.value)}
-                    className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-850 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-xs font-bold"
+                    className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-white rounded-xl p-2.5 outline-none focus:border-blue-500 text-xs font-bold"
                   >
                     <option value="products">تصفير الهدايا والمنتجات المعروضة بالكامل</option>
                     <option value="orders">تصفير وحذف جميع طلبات شراء الهدايا</option>
@@ -1492,7 +1630,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
               <button
                 onClick={handleStoreReset}
                 disabled={actionLoading}
-                className="w-full py-3 bg-rose-600/10 hover:bg-rose-600 text-rose-650 dark:text-rose-455 hover:text-white border border-rose-500/20 hover:border-transparent font-bold text-xs rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5"
+                className="w-full py-3 bg-rose-600/10 hover:bg-rose-600 text-rose-600 dark:text-rose-400 hover:text-white border border-rose-500/20 hover:border-transparent font-bold text-xs rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5"
               >
                 <Trash2 size={14} />
                 <span>تصفير المعرض المالي 🗑️</span>
@@ -1545,16 +1683,16 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
           <div className="bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 rounded-3xl w-full max-w-lg shadow-2xl p-6 space-y-5 text-slate-800 dark:text-slate-100 overflow-y-auto max-h-[90vh] animate-in zoom-in-95 duration-200">
             
             {/* Modal Header */}
-            <div className="flex items-center gap-3 border-b border-slate-100 dark:border-slate-800 pb-3 text-rose-650 dark:text-rose-500">
+            <div className="flex items-center gap-3 border-b border-slate-100 dark:border-slate-800 pb-3 text-rose-600 dark:text-rose-500">
               <ShieldAlert size={30} className="animate-bounce" />
               <div>
                 <h3 className="text-lg font-black">تحذير أمني خطير: ضبط المصنع للمنصة</h3>
-                <p className="text-xs text-slate-505 dark:text-slate-400 font-bold">أنت على وشك مسح وإفراغ قاعدة البيانات كلياً كأنك تفتح المنصة لأول مرة!</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 font-bold">أنت على وشك مسح وإفراغ قاعدة البيانات كلياً كأنك تفتح المنصة لأول مرة!</p>
               </div>
             </div>
 
             {/* Warning text */}
-            <p className="text-xs font-bold text-slate-550 dark:text-slate-400 leading-relaxed bg-rose-500/5 p-4 rounded-xl border border-rose-500/10">
+            <p className="text-xs font-bold text-slate-500 dark:text-slate-400 leading-relaxed bg-rose-500/5 p-4 rounded-xl border border-rose-500/10">
               يرجى العلم أن هذا الإجراء سيمسح سجلات حضور مدرسة الأحد والقداس والافتقاد ونقاط البونص، والطلبات، والهدايا، والإشعارات، والإعدادات بالكامل. **سيبقى كشف المخدومين والخدام محفوظاً بشكل افتراضي**، ويمكنك تفعيل خيارات حذفهما نهائياً أدناه. العملية تدعم التراجع خلال 24 ساعة.
             </p>
 
@@ -1562,21 +1700,21 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
               
               {/* Optional Date Range Filter for Total Reset */}
               <div className="bg-slate-50 dark:bg-[#0f172a]/60 p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
-                <h4 className="text-xs font-black text-slate-700 dark:text-slate-350">تحديد فترة زمنية للتصفير الكلي (اختياري):</h4>
+                <h4 className="text-xs font-black text-slate-700 dark:text-slate-300">تحديد فترة زمنية للتصفير الكلي (اختياري):</h4>
                 
                 {/* Switcher */}
                 <div className="flex bg-white dark:bg-[#1e293b] p-1 rounded-lg gap-1 border border-slate-200 dark:border-slate-800">
                   <button
                     type="button"
                     onClick={() => setTotalResetFilterMode('quick')}
-                    className={`flex-1 py-1 px-1.5 rounded font-bold text-[10px] transition-all cursor-pointer border-none ${totalResetFilterMode === 'quick' ? 'bg-slate-100 dark:bg-[#0f172a] text-blue-650 dark:text-blue-455 shadow-sm' : 'text-slate-500 hover:text-slate-750'}`}
+                    className={`flex-1 py-1 px-1.5 rounded font-bold text-[10px] transition-all cursor-pointer border-none ${totalResetFilterMode === 'quick' ? 'bg-slate-100 dark:bg-[#0f172a] text-blue-600 dark:text-blue-400 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
                   >
                     السنة والشهر 📅
                   </button>
                   <button
                     type="button"
                     onClick={() => setTotalResetFilterMode('custom')}
-                    className={`flex-1 py-1 px-1.5 rounded font-bold text-[10px] transition-all cursor-pointer border-none ${totalResetFilterMode === 'custom' ? 'bg-slate-100 dark:bg-[#0f172a] text-blue-650 dark:text-blue-455 shadow-sm' : 'text-slate-500 hover:text-slate-750'}`}
+                    className={`flex-1 py-1 px-1.5 rounded font-bold text-[10px] transition-all cursor-pointer border-none ${totalResetFilterMode === 'custom' ? 'bg-slate-100 dark:bg-[#0f172a] text-blue-600 dark:text-blue-400 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
                   >
                     فترة مخصصة ⏱️
                   </button>
@@ -1590,7 +1728,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
                       <select 
                         value={totalResetYear} 
                         onChange={(e) => setTotalResetYear(e.target.value)}
-                        className="w-full bg-white dark:bg-[#1e293b] border border-slate-255 dark:border-slate-850 text-slate-855 dark:text-white rounded-lg p-2 outline-none focus:border-blue-500 text-xs font-bold"
+                        className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-white rounded-lg p-2 outline-none focus:border-blue-500 text-xs font-bold"
                       >
                         <option value="all">كل السنين</option>
                         {yearsOptions.map(y => (
@@ -1604,7 +1742,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
                         value={totalResetMonth} 
                         disabled={totalResetYear === 'all'}
                         onChange={(e) => setTotalResetMonth(e.target.value)}
-                        className="w-full bg-white dark:bg-[#1e293b] border border-slate-255 dark:border-slate-850 text-slate-855 dark:text-white rounded-lg p-2 outline-none focus:border-blue-500 text-xs font-bold disabled:opacity-50"
+                        className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-white rounded-lg p-2 outline-none focus:border-blue-500 text-xs font-bold disabled:opacity-50"
                       >
                         <option value="all">كل الشهور</option>
                         {Array.from({ length: 12 }, (_, i) => i + 1).map(m => (
@@ -1622,7 +1760,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
                         type="date"
                         value={totalResetStartDate}
                         onChange={(e) => setTotalResetStartDate(e.target.value)}
-                        className="w-full bg-white dark:bg-[#1e293b] border border-slate-255 dark:border-slate-850 text-slate-855 dark:text-white rounded-lg p-2 outline-none focus:border-blue-500 text-xs font-bold"
+                        className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-white rounded-lg p-2 outline-none focus:border-blue-500 text-xs font-bold"
                       />
                     </div>
                     <div className="space-y-1">
@@ -1631,7 +1769,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
                         type="date"
                         value={totalResetEndDate}
                         onChange={(e) => setTotalResetEndDate(e.target.value)}
-                        className="w-full bg-white dark:bg-[#1e293b] border border-slate-255 dark:border-slate-850 text-slate-855 dark:text-white rounded-lg p-2 outline-none focus:border-blue-500 text-xs font-bold"
+                        className="w-full bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-white rounded-lg p-2 outline-none focus:border-blue-500 text-xs font-bold"
                       />
                     </div>
                   </div>
@@ -1646,7 +1784,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
                 <h4 className="text-xs font-black text-slate-700 dark:text-slate-300">خيارات حذف الحسابات والكشوف (احتياطي):</h4>
                 
                 <div className="space-y-2.5">
-                  <label className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-305 cursor-pointer">
+                  <label className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-300 cursor-pointer">
                     <input
                       type="checkbox"
                       checked={totalResetDeleteStudents}
@@ -1656,7 +1794,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
                     <span>حذف جميع كشوف وحسابات المخدومين (الطلاب) بالكامل 🗑️</span>
                   </label>
 
-                  <label className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-305 cursor-pointer">
+                  <label className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-300 cursor-pointer">
                     <input
                       type="checkbox"
                       checked={totalResetDeleteServants}
@@ -1666,7 +1804,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
                     <span>حذف جميع كشوف وحسابات الخدام بالكامل (ما عدا الأمناء العموم وأمناء المراحل) 🔒</span>
                   </label>
 
-                  <label className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-305 cursor-pointer">
+                  <label className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-300 cursor-pointer">
                     <input
                       type="checkbox"
                       checked={totalResetDeleteStageAdmins}
@@ -1684,13 +1822,13 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
 
               {/* Text confirmation check */}
               <div className="space-y-1.5">
-                <label className="block text-xs font-black text-slate-655 dark:text-slate-355">
-                  لتأكيد رغبتك، يرجى كتابة <span className="font-black text-rose-600 dark:text-rose-455 select-all font-mono tracking-wider">CONFIRM RESET</span> في المربع أدناه:
+                <label className="block text-xs font-black text-slate-600 dark:text-slate-300">
+                  لتأكيد رغبتك، يرجى كتابة <span className="font-black text-rose-600 dark:text-rose-400 select-all font-mono tracking-wider">CONFIRM RESET</span> في المربع أدناه:
                 </label>
                 <input
                   type="text"
                   dir="ltr"
-                  className="w-full bg-slate-50 dark:bg-[#0f172a] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-855 rounded-xl p-3 focus:ring-2 focus:ring-rose-500 outline-none text-center font-black tracking-widest text-sm"
+                  className="w-full bg-slate-50 dark:bg-[#0f172a] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl p-3 focus:ring-2 focus:ring-rose-500 outline-none text-center font-black tracking-widest text-sm"
                   placeholder="CONFIRM RESET"
                   value={confirmText}
                   onChange={(e) => setConfirmText(e.target.value)}
@@ -1700,12 +1838,12 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
 
               {/* Password Verification check */}
               <div className="space-y-1.5">
-                <label className="block text-xs font-black text-slate-655 dark:text-slate-355">
+                <label className="block text-xs font-black text-slate-600 dark:text-slate-300">
                   الرجاء إدخال كلمة مرور حساب الأدمن الحالي للتحقق الأمني:
                 </label>
                 <input
                   type="password"
-                  className="w-full bg-slate-50 dark:bg-[#0f172a] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-855 rounded-xl p-3 focus:ring-2 focus:ring-rose-500 outline-none font-bold text-center"
+                  className="w-full bg-slate-50 dark:bg-[#0f172a] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl p-3 focus:ring-2 focus:ring-rose-500 outline-none font-bold text-center"
                   placeholder="••••••••"
                   value={adminPassword}
                   onChange={(e) => setAdminPassword(e.target.value)}
@@ -1715,7 +1853,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
 
               {/* Error messages */}
               {totalResetError && (
-                <div className="p-3 bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-455 rounded-xl text-xs font-bold">
+                <div className="p-3 bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 rounded-xl text-xs font-bold">
                   ⚠️ {totalResetError}
                 </div>
               )}
@@ -1737,7 +1875,7 @@ export default function AdvancedSettingsTab({ activeTab = 'all' }) {
                     setTotalResetDeleteServants(false);
                     setTotalResetDeleteStageAdmins(false);
                   }}
-                  className="px-5 py-2.5 bg-slate-100 dark:bg-slate-850 hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold text-xs rounded-xl cursor-pointer transition-all border-none"
+                  className="px-5 py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-bold text-xs rounded-xl cursor-pointer transition-all border-none"
                 >
                   إلغاء الأمر
                 </button>

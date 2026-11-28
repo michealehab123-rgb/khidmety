@@ -1,10 +1,12 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useAuth } from '../context/AuthContext';
 import {
-  db, collection, query, where, getDocs, doc,
+  db, collection, getDocs, doc,
   getDoc, setDoc, updateDoc, onSnapshot, serverTimestamp, increment,
   deleteField, writeBatch
 } from '../firebase';
+import { normalizeArabic } from '../utils/arabicSearch';
+import { getStudentStage as getCanonicalStudentStage } from '../utils/storeConfig';
 import {
   BookOpen, ChevronDown, ChevronUp, CheckCircle2, Clock, User,
   AlertTriangle, RefreshCw, Search, Check, Edit3, Info, X,
@@ -45,12 +47,9 @@ const COLOR_MAP = {
 // Helper — normalize student stage
 function getStudentStage(student) {
   if (!student) return '';
-  const raw = (student.stage || student.assignedStage || student.schoolGrade || student.assignedClass || '').toString();
-  const norm = normalizeArabic(raw);
-  if (norm.includes('ابتداي') || norm.includes('حضانه') || norm.includes('ملائكه')) return 'ابتدائي';
-  if (norm.includes('اعدادي') || norm.includes('اعدادى')) return 'اعدادي';
-  if (norm.includes('ثانوي') || norm.includes('ثانوى')) return 'ثانوي';
-  return raw;
+  const canonical = getCanonicalStudentStage(student);
+  if (canonical) return canonical;
+  return String(student.stage || student.assignedStage || student.schoolGrade || student.assignedClass || '').trim();
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -110,8 +109,16 @@ function getPrevFriday(now = new Date()) {
   return d;
 }
 
-/** Format date as YYYY-MM-DD */
+/** Format date as local YYYY-MM-DD (prevents UTC midnight day drift) */
 function toDateId(date) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/** Legacy UTC ISO date ID fallback for older Friday records */
+function toLegacyUtcDateId(date) {
   return date.toISOString().slice(0, 10);
 }
 
@@ -145,28 +152,30 @@ function getFridayIndexInMonth(friday) {
 // ─────────────────────────────────────────────────────────────
 // Servant stage helper
 // ─────────────────────────────────────────────────────────────
-const normalizeArabic = (str) => {
-  if (!str) return '';
-  return str.replace(/[أإآا]/g, 'ا').replace(/[ىي]/g, 'ي').replace(/[ةه]/g, 'ه').trim();
-};
+function extractCanonicalStages(rawList) {
+  const stages = new Set();
+  const addFromRaw = (raw) => {
+    const norm = normalizeArabic(String(raw || ''));
+    if (!norm) return;
+    if (norm.includes('ابتدائي') || norm.includes('حضانه') || norm.includes('ملائكه')) stages.add('ابتدائي');
+    if (norm.includes('اعدادي')) stages.add('اعدادي');
+    if (norm.includes('ثانوي')) stages.add('ثانوي');
+  };
+  rawList.forEach(addFromRaw);
+  return Array.from(stages);
+}
 
-function getServantStage(servant) {
-  if (!servant) return null;
-  const roleNorm = normalizeArabic(servant.role || '');
-  // Stage servants have their stage in managedStage or we derive from myClasses
-  if (servant.managedStage) return servant.managedStage;
-  const classes = servant.myClasses || (servant.assignedClass ? [servant.assignedClass] : []);
-  for (const cls of classes) {
-    const clsNorm = normalizeArabic(cls);
-    if (clsNorm.includes('ابتدائي') || clsNorm.includes('ابتدائى') || clsNorm.includes('حضانه') || clsNorm.includes('ملائكه')) return 'ابتدائي';
-    if (clsNorm.includes('اعدادي') || clsNorm.includes('اعدادى')) return 'اعدادي';
-    if (clsNorm.includes('ثانوي') || clsNorm.includes('ثانوى')) return 'ثانوي';
-  }
-  // Check from role description
-  if (roleNorm.includes('ابتدائي') || roleNorm.includes('ابتدائى')) return 'ابتدائي';
-  if (roleNorm.includes('اعدادي') || roleNorm.includes('اعدادى')) return 'اعدادي';
-  if (roleNorm.includes('ثانوي') || roleNorm.includes('ثانوى')) return 'ثانوي';
-  return null; // can't determine
+function getServantStages(servant) {
+  if (!servant) return [];
+  const rawSources = [
+    ...(Array.isArray(servant.assignedStages) ? servant.assignedStages : []),
+    servant.assignedStage,
+    servant.managedStage,
+    ...(Array.isArray(servant.myClasses) ? servant.myClasses : []),
+    servant.assignedClass,
+    servant.role
+  ];
+  return extractCanonicalStages(rawSources);
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -311,7 +320,7 @@ function ReadingCard({ reading, fridayData, stage, canEdit, onAssign, onUnassign
   const c = COLOR_MAP[color];
 
   const currentReading = fridayData?.readings?.[key] || {};
-  const { readerId, readerName, readerClass, confirmed, confirmedAt } = currentReading;
+  const { readerId, readerName, readerClass, confirmed } = currentReading;
 
   const [editMode, setEditMode]         = useState(false);
   const [selectedClass, setSelectedClass] = useState('');
@@ -528,24 +537,24 @@ function StudentStatsRow({ student, canEdit, onResetSingle }) {
 export default function MassReadings() {
   const { servant, isGeneralAdmin, isServant, loading: authLoading } = useAuth();
 
-  // ── Compute target Friday ──────────────────────────────────
-  const now = new Date();
-  const isToday = now.getDay() === 5; // is today Friday?
-  const targetFriday = getNextFriday(now);
+  // ── Compute target Friday (stable per mount) ───────────────
+  const [now] = useState(() => new Date());
+  const targetFriday = useMemo(() => getNextFriday(now), [now]);
   const fridayId     = toDateId(targetFriday);
+  const legacyFridayId = toLegacyUtcDateId(targetFriday);
   const fridayStage  = getStageForFriday(targetFriday);
   const fridayIdx    = getFridayIndexInMonth(targetFriday);
   const fridayOrd    = fridayOrdinal(fridayIdx);
 
-  // ── Servant access control ─────────────────────────────────
+  // ── Servant access control (fail-closed) ───────────────────
   const roleNorm     = normalizeArabic(servant?.role || '');
   const isStageServantRole = roleNorm.includes('مرحله');
-  const isClassServantRole = isServant && !isStageServantRole && !isGeneralAdmin;
 
-  const servantStage = getServantStage(servant);
-  const canEdit = isGeneralAdmin || servantStage === fridayStage || servantStage === null;
+  const servantStages = useMemo(() => getServantStages(servant), [servant]);
+  const canEdit = isGeneralAdmin || servantStages.includes(fridayStage);
   // If servant's stage doesn't match this friday's stage, view-only
-  const stageMismatch = !isGeneralAdmin && servantStage !== null && servantStage !== fridayStage;
+  const stageMismatch = !isGeneralAdmin && !servantStages.includes(fridayStage);
+  const canBulkReset = isGeneralAdmin || (isStageServantRole && servantStages.includes(fridayStage));
 
   // ── Data state ─────────────────────────────────────────────
   const [fridayData, setFridayData]   = useState(null);
@@ -745,22 +754,25 @@ export default function MassReadings() {
         });
         setRawStudents(prev => prev.map(s => {
           if (s.id === studentId) {
-            const { massReadingCounts, ...rest } = s;
-            return rest;
+            const next = { ...s };
+            delete next.massReadingCounts;
+            return next;
           }
           return s;
         }));
         setAllStudents(prev => prev.map(s => {
           if (s.id === studentId) {
-            const { massReadingCounts, ...rest } = s;
-            return rest;
+            const next = { ...s };
+            delete next.massReadingCounts;
+            return next;
           }
           return s;
         }));
         setStudentToReset(prev => {
           if (!prev || prev.id !== studentId) return prev;
-          const { massReadingCounts, ...rest } = prev;
-          return rest;
+          const next = { ...prev };
+          delete next.massReadingCounts;
+          return next;
         });
         showToast(`تم مسح كافة قراءات المخدوم ${studentName}`);
       }
@@ -768,7 +780,7 @@ export default function MassReadings() {
       // Also unassign student from any current month mass_readings docs so they are unblocked in selection
       try {
         const monthFridays = getFridaysOfMonth(targetFriday.getFullYear(), targetFriday.getMonth());
-        const monthDateIds = monthFridays.map(f => toDateId(f));
+        const monthDateIds = Array.from(new Set(monthFridays.flatMap(f => [toDateId(f), toLegacyUtcDateId(f)])));
 
         for (const fId of monthDateIds) {
           const fRef = doc(db, 'mass_readings', fId);
@@ -805,38 +817,44 @@ export default function MassReadings() {
     }
   };
 
-  // ── Reset all students stats (for filtered list) ──────────
+  // ── Scoped targets & chunked reset for Stats tab ──────────
+  const bulkResetTargets = useMemo(() => {
+    const withCounts = filteredStatsStudents.filter(s => s.massReadingCounts && Object.keys(s.massReadingCounts).length > 0);
+    if (isGeneralAdmin) return withCounts;
+    return withCounts.filter(s => servantStages.includes(getStudentStage(s)));
+  }, [filteredStatsStudents, isGeneralAdmin, servantStages]);
+
   const handleResetAllStats = async () => {
+    if (!canBulkReset || bulkResetTargets.length === 0) return;
     try {
       setSaving(true);
-      const batch = writeBatch(db);
-      let count = 0;
-      filteredStatsStudents.forEach(student => {
-        if (student.massReadingCounts) {
-          const studentRef = doc(db, 'students', student.id);
-          batch.update(studentRef, { massReadingCounts: deleteField() });
-          count++;
-        }
-      });
-      if (count > 0) {
+      const resetIds = new Set();
+      for (let i = 0; i < bulkResetTargets.length; i += 400) {
+        const chunk = bulkResetTargets.slice(i, i + 400);
+        const batch = writeBatch(db);
+        chunk.forEach(student => {
+          batch.update(doc(db, 'students', student.id), { massReadingCounts: deleteField() });
+          resetIds.add(student.id);
+        });
         await batch.commit();
       }
-      const resetIds = new Set(filteredStatsStudents.map(s => s.id));
       setRawStudents(prev => prev.map(s => {
         if (resetIds.has(s.id)) {
-          const { massReadingCounts, ...rest } = s;
-          return rest;
+          const next = { ...s };
+          delete next.massReadingCounts;
+          return next;
         }
         return s;
       }));
       setAllStudents(prev => prev.map(s => {
         if (resetIds.has(s.id)) {
-          const { massReadingCounts, ...rest } = s;
-          return rest;
+          const next = { ...s };
+          delete next.massReadingCounts;
+          return next;
         }
         return s;
       }));
-      showToast('تم مسح سجل القراءات للمخدومين المعروضين بنجاح ✅');
+      showToast(`تم مسح سجل القراءات لـ ${resetIds.size} مخدوم بنجاح ✅`);
     } catch (err) {
       console.error("Error resetting all stats:", err);
       showToast('حدث خطأ أثناء مسح السجلات', 'error');
@@ -881,27 +899,32 @@ export default function MassReadings() {
     });
   }, [rawStudents, statsStageFilter, statsClassFilter, searchQuery]);
 
-  // ── Listen to friday doc in Firestore ─────────────────────
+  // ── Listen to friday doc in Firestore (with legacy UTC fallback) ──
   useEffect(() => {
     setDataLoading(true);
     const docRef = doc(db, 'mass_readings', fridayId);
-    const unsub = onSnapshot(docRef, (snap) => {
+    const unsub = onSnapshot(docRef, async (snap) => {
       if (snap.exists()) {
         setFridayData(snap.data());
+        setDataLoading(false);
+      } else if (legacyFridayId && legacyFridayId !== fridayId) {
+        const legacySnap = await getDoc(doc(db, 'mass_readings', legacyFridayId)).catch(() => null);
+        setFridayData(legacySnap && legacySnap.exists() ? legacySnap.data() : null);
+        setDataLoading(false);
       } else {
         setFridayData(null);
+        setDataLoading(false);
       }
-      setDataLoading(false);
     }, () => setDataLoading(false));
     return () => unsub();
-  }, [fridayId]);
+  }, [fridayId, legacyFridayId]);
 
   // ── Fetch readers assigned/read in current month ─────────────
   useEffect(() => {
     const fetchMonthReaders = async () => {
       try {
         const monthFridays = getFridaysOfMonth(targetFriday.getFullYear(), targetFriday.getMonth());
-        const monthDateIds = monthFridays.map(f => toDateId(f));
+        const monthDateIds = Array.from(new Set(monthFridays.flatMap(f => [toDateId(f), toLegacyUtcDateId(f)])));
 
         const docsSnaps = await Promise.all(
           monthDateIds.map(id => getDoc(doc(db, 'mass_readings', id)))
@@ -926,7 +949,7 @@ export default function MassReadings() {
     };
 
     fetchMonthReaders();
-  }, [fridayId, fridayData]);
+  }, [fridayId, fridayData, targetFriday]);
 
   // ── Fetch students for this friday's stage ─────────────────
   useEffect(() => {
@@ -954,9 +977,18 @@ export default function MassReadings() {
 
       const prevFri = getPrevFriday(now);
       const prevId  = toDateId(prevFri);
+      const legacyPrevId = toLegacyUtcDateId(prevFri);
 
-      const prevRef = doc(db, 'mass_readings', prevId);
-      const prevSnap = await getDoc(prevRef).catch(() => null);
+      let prevRef = doc(db, 'mass_readings', prevId);
+      let prevSnap = await getDoc(prevRef).catch(() => null);
+      if ((!prevSnap || !prevSnap.exists()) && legacyPrevId !== prevId) {
+        const legacyRef = doc(db, 'mass_readings', legacyPrevId);
+        const legacySnap = await getDoc(legacyRef).catch(() => null);
+        if (legacySnap && legacySnap.exists()) {
+          prevRef = legacyRef;
+          prevSnap = legacySnap;
+        }
+      }
       if (!prevSnap || !prevSnap.exists()) return;
 
       const data = prevSnap.data();
@@ -990,7 +1022,7 @@ export default function MassReadings() {
     };
 
     autoMark();
-  }, []);
+  }, [now]);
 
   // ── Assign reader to a reading ─────────────────────────────
   const handleAssign = async (readingKey, { readerId, readerName, readerClass }) => {
@@ -1105,13 +1137,6 @@ export default function MassReadings() {
       </div>
     );
   }
-
-  // ── Stats tab students list ────────────────────────────────
-  const sortedStudents = [...allStudents].sort((a, b) => {
-    const totalA = Object.values(a.massReadingCounts || {}).reduce((s, v) => s + v, 0);
-    const totalB = Object.values(b.massReadingCounts || {}).reduce((s, v) => s + v, 0);
-    return totalB - totalA;
-  });
 
   const allConfirmed = READINGS.every(r => fridayData?.readings?.[r.key]?.confirmed);
   const allAssigned  = READINGS.every(r => fridayData?.readings?.[r.key]?.readerId);
@@ -1339,13 +1364,13 @@ export default function MassReadings() {
               عدد المخدومين المعروضين: <strong className="text-indigo-600 dark:text-indigo-400">{filteredStatsStudents.length}</strong>
             </span>
 
-            {canEdit && !stageMismatch && filteredStatsStudents.length > 0 && (
+            {canBulkReset && bulkResetTargets.length > 0 && (
               <button
                 onClick={() => setShowResetAllModal(true)}
                 className="flex items-center gap-1.5 px-3 py-1.5 bg-red-50 dark:bg-red-950/30 hover:bg-red-100 dark:hover:bg-red-900/50 text-red-600 dark:text-red-400 border border-red-200 dark:border-red-800/80 rounded-xl text-xs font-bold transition-all whitespace-nowrap shadow-sm"
               >
                 <Trash2 size={13} />
-                مسح سجل المخدومين المعروضين
+                مسح سجل المخدومين المعروضين ({bulkResetTargets.length})
               </button>
             )}
           </div>
@@ -1514,7 +1539,7 @@ export default function MassReadings() {
             </div>
             <h3 className="text-lg font-black text-slate-800 dark:text-slate-100 mb-2">مسح جميع سجلات القراءات نهائياً</h3>
             <p className="text-sm text-slate-600 dark:text-slate-300 mb-6 leading-relaxed">
-              ⚠️ تنبيه هام: هل أنت متأكد من مسح عداد السجلات لجميع مخدومي مرحلة <strong className="text-red-500">{fridayStage}</strong> بالكامل؟ لا يمكن التراجع عن هذه الخطوة.
+              ⚠️ تنبيه هام: هل أنت متأكد من مسح عداد السجلات لعدد <strong className="text-red-500">{bulkResetTargets.length}</strong> مخدوم ({statsStageFilter === 'ALL' ? (isGeneralAdmin ? 'جميع المراحل المعروضة' : `مرحلة ${servantStages.join(' / ')}`) : `مرحلة ${statsStageFilter}`}{statsClassFilter !== 'ALL' ? ` - فصل ${statsClassFilter}` : ''})؟ لا يمكن التراجع عن هذه الخطوة.
             </p>
             <div className="flex gap-3">
               <button

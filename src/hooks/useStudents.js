@@ -5,8 +5,7 @@
  */
 
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { collection, getDocs } from 'firebase/firestore';
-import { db } from '../firebase';
+import { db, collection, getDocs } from '../firebase';
 import { normalizeArabic, filterStudentsForServant } from '../utils/dashboardHelpers';
 
 export const STUDENTS_QUERY_KEY = 'students';
@@ -36,7 +35,17 @@ export function useStudents({ isGeneralAdmin, myStage, servant, enabled = true }
 
     const queryKey = [
         STUDENTS_QUERY_KEY,
-        servant ? { servantId: servant.id, role: servant.role, stage: servant.assignedStage, classes: servant.assignedClass } : { isGeneralAdmin, myStage }
+        servant
+            ? {
+                  servantId: servant.id,
+                  role: servant.role,
+                  stage: servant.assignedStage,
+                  stages: servant.assignedStages,
+                  classes: servant.assignedClass,
+                  myClasses: servant.myClasses,
+                  managedClasses: servant.managedClasses,
+              }
+            : { isGeneralAdmin, myStage }
     ];
 
     const query = useQuery({

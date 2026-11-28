@@ -1,7 +1,8 @@
 import { useState, useEffect, useMemo } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { collection, query, where, onSnapshot, doc, updateDoc, addDoc, db } from '../firebase';
+import { collection, query, where, onSnapshot, doc, updateDoc, runTransaction, serverTimestamp, db } from '../firebase';
+import { getStudentStage } from '../utils/storeConfig';
 import { 
     Users, 
     User, 
@@ -53,11 +54,12 @@ const TRIP_STAGES = [
 ];
 
 export default function ParentDashboard() {
-    const { parent, parentId, logout, appSettings } = useAuth();
+    const { parent, parentId, logout, appSettings, loading: authLoading } = useAuth();
     const navigate = useNavigate();
 
     const [children, setChildren] = useState([]);
     const [selectedChildIndex, setSelectedChildIndex] = useState(0);
+    const [refreshTick, setRefreshTick] = useState(0);
     const [classServants, setClassServants] = useState([]);
     const [loading, setLoading] = useState(true);
     const [copiedPin, setCopiedPin] = useState(false);
@@ -153,7 +155,8 @@ export default function ParentDashboard() {
         }
     };
 
-    const activeChild = children[selectedChildIndex] || null;
+    const safeChildIndex = children.length > 0 ? Math.min(selectedChildIndex, children.length - 1) : 0;
+    const activeChild = children[safeChildIndex] || null;
 
     // Normalizing Arabic strings for robust stage/class matching
     const normalizeArabic = (str) => {
@@ -176,11 +179,39 @@ export default function ParentDashboard() {
         return cleaned;
     };
 
-    // ── 1. Listen to all students associated with this parent ──
+    const knownChildIds = useMemo(() => {
+        const fromChildren = Array.isArray(parent?.children) ? parent.children.map(c => c?.id).filter(Boolean) : [];
+        const fromIds = Array.isArray(parent?.childrenIds) ? parent.childrenIds.filter(Boolean) : [];
+        return Array.from(new Set([...fromChildren, ...fromIds]));
+    }, [parent?.children, parent?.childrenIds]);
+
+    // ── 1. Listen to students associated with this parent ──
     useEffect(() => {
+        if (authLoading) return undefined;
         if (!parentId) {
             navigate('/parent/login');
-            return;
+            return undefined;
+        }
+
+        // Scoped document listeners when known child IDs exist (avoids scanning the entire students collection)
+        if (knownChildIds.length > 0) {
+            const childMap = new Map();
+            const unsubs = knownChildIds.map((cid) =>
+                onSnapshot(doc(db, 'students', cid), (docSnap) => {
+                    if (docSnap.exists()) {
+                        childMap.set(cid, { id: docSnap.id, ...docSnap.data() });
+                    } else {
+                        childMap.delete(cid);
+                    }
+                    const list = Array.from(childMap.values()).sort((a, b) => (a.name || '').localeCompare(b.name || '', 'ar'));
+                    setChildren(list);
+                    setLoading(false);
+                }, (err) => {
+                    console.error("Error listening to scoped child doc:", err);
+                    setLoading(false);
+                })
+            );
+            return () => unsubs.forEach(u => u());
         }
 
         const cleanParent = cleanPhoneNumber(parentId);
@@ -242,7 +273,7 @@ export default function ParentDashboard() {
         });
 
         return () => unsub();
-    }, [parentId, navigate]);
+    }, [parentId, authLoading, knownChildIds, refreshTick, navigate]);
 
     // ── 2. Fetch servants responsible for the active child's class ──
     useEffect(() => {
@@ -252,7 +283,7 @@ export default function ParentDashboard() {
         }
 
         const childClass = normalizeArabic(activeChild.assignedClass || activeChild.schoolGrade || '');
-        const childStage = normalizeArabic(activeChild.schoolGrade || '');
+        const childStage = normalizeArabic(getStudentStage(activeChild));
 
         const unsub = onSnapshot(collection(db, 'servants'), (snap) => {
             const servantsList = [];
@@ -264,11 +295,13 @@ export default function ParentDashboard() {
                 const myClasses = Array.isArray(data.myClasses) ? data.myClasses.map(c => normalizeArabic(c)) : [];
                 const assignedStages = Array.isArray(data.assignedStages) ? data.assignedStages.map(s => normalizeArabic(s)) : [];
                 const assignedStage = normalizeArabic(data.assignedStage || '');
+                const managedStage = normalizeArabic(data.managedStage || '');
+                const roleNorm = normalizeArabic(data.role || '');
 
-                const matchesClass = assignedClass === childClass || myClasses.includes(childClass);
-                const matchesStage = assignedStages.includes(childStage) || assignedStage === childStage;
+                const matchesClass = Boolean(childClass) && (assignedClass === childClass || myClasses.includes(childClass));
+                const matchesStage = Boolean(childStage) && (assignedStages.includes(childStage) || assignedStage === childStage || managedStage === childStage);
 
-                if (matchesClass || (matchesStage && data.role?.includes('مرحله'))) {
+                if (matchesClass || (matchesStage && roleNorm.includes('مرحله'))) {
                     servantsList.push({ id: docSnap.id, ...data });
                 }
             });
@@ -433,33 +466,54 @@ export default function ParentDashboard() {
         try {
             setApprovingReqId(registration.id);
             const regRef = doc(db, 'event_registrations', registration.id);
-            await updateDoc(regRef, {
-                status: isWaitlist ? 'waitlist' : 'confirmed',
-                approvalStatus: 'approved',
-                parentConsent: 'approved',
-                consentType: 'parent_approved_request',
-                consentTimestamp: new Date().toISOString(),
-                busId: isWaitlist ? null : assignedBusId,
-                busName: isWaitlist ? 'في قائمة الانتظار' : (assignedBusName || 'باص 1'),
-                paymentStatus: isPoints ? 'points' : 'unpaid',
-                paymentType: isPoints ? 'points' : 'cash',
-                remainingAmount: isPoints ? 0 : (Number(event.priceCash) || 0),
-                pointsUsed: isPoints ? pointsRequired : 0
-            });
+            const studentRef = doc(db, 'students', child.id);
 
-            if (isPoints && pointsRequired > 0) {
-                await updateDoc(doc(db, 'students', child.id), {
-                    points: Math.max(0, (child.points || 0) - pointsRequired)
+            await runTransaction(db, async (tx) => {
+                const regSnap = await tx.get(regRef);
+                if (!regSnap.exists()) {
+                    throw new Error('لم يتم العثور على طلب الاشتراك.');
+                }
+
+                const shouldDeductPoints = isPoints && !isWaitlist && pointsRequired > 0;
+                let livePoints = 0;
+                if (shouldDeductPoints) {
+                    const childSnap = await tx.get(studentRef);
+                    livePoints = Number(childSnap.data()?.points) || 0;
+                    if (livePoints < pointsRequired) {
+                        throw new Error(`رصيد نقاط ${child.name} هو (${livePoints}) نقطة، وهو غير كافٍ للاستبدال بالنقاط (${pointsRequired} نقطة).`);
+                    }
+                }
+
+                tx.update(regRef, {
+                    status: isWaitlist ? 'waitlist' : 'confirmed',
+                    approvalStatus: 'approved',
+                    parentConsent: 'approved',
+                    consentType: 'parent_approved_request',
+                    consentTimestamp: new Date().toISOString(),
+                    busId: isWaitlist ? null : assignedBusId,
+                    busName: isWaitlist ? 'في قائمة الانتظار' : (assignedBusName || 'باص 1'),
+                    paymentStatus: isWaitlist ? 'unpaid' : (isPoints ? 'points' : 'unpaid'),
+                    paymentType: isPoints ? 'points' : 'cash',
+                    remainingAmount: (isPoints && !isWaitlist) ? 0 : (Number(event.priceCash) || 0),
+                    pointsUsed: shouldDeductPoints ? pointsRequired : 0
                 });
-                await addDoc(collection(db, 'points_history'), {
-                    studentId: child.id,
-                    studentName: child.name,
-                    points: -pointsRequired,
-                    reason: `موافقة ولي الأمر على حجز رحلة: ${event.title}`,
-                    timestamp: new Date().toISOString(),
-                    performedBy: 'بوابة ولي الأمر'
-                });
-            }
+
+                if (shouldDeductPoints) {
+                    tx.update(studentRef, {
+                        points: Math.max(0, livePoints - pointsRequired)
+                    });
+                    const historyRef = doc(collection(db, 'pointsHistory'));
+                    tx.set(historyRef, {
+                        studentId: child.id,
+                        studentName: child.name || '',
+                        amount: -pointsRequired,
+                        points: -pointsRequired,
+                        reason: `موافقة ولي الأمر على حجز رحلة: ${event.title}`,
+                        performedBy: 'بوابة ولي الأمر',
+                        createdAt: serverTimestamp()
+                    });
+                }
+            });
 
             alert(`تمت الموافقة وتأكيد حجز الرحلة لـ (${child.name}) بنجاح 🎉`);
         } catch (err) {
@@ -499,26 +553,32 @@ export default function ParentDashboard() {
         const registeredEventIds = new Set(
             childRegistrations.filter(r => r.status !== 'cancelled').map(r => r.eventId)
         );
-        const childStage = activeChild.assignedStage || activeChild.schoolGrade || '';
-        const childClass = activeChild.assignedClass || '';
+        const canonicalStage = normalizeArabic(getStudentStage(activeChild));
+        const rawStageNorm = normalizeArabic(activeChild.assignedStage || activeChild.schoolGrade || '');
+        const normClass = normalizeArabic(activeChild.assignedClass || '');
 
         return eventsList.filter(e => {
             if (e.status !== 'upcoming' && e.status !== 'active') return false;
             if (registeredEventIds.has(e.id)) return false;
 
             // Check target stages if specified
-            if (e.targetStages && e.targetStages.length > 0 && childStage) {
-                const matchStage = e.targetStages.some(stg => 
-                    childStage.includes(stg) || stg.includes(childStage)
-                );
+            if (e.targetStages && e.targetStages.length > 0 && (canonicalStage || rawStageNorm)) {
+                const matchStage = e.targetStages.some(stg => {
+                    const ns = normalizeArabic(stg);
+                    return (
+                        (canonicalStage && ns === canonicalStage) ||
+                        (rawStageNorm && (rawStageNorm.includes(ns) || ns.includes(rawStageNorm)))
+                    );
+                });
                 if (!matchStage) return false;
             }
 
             // Check target classes if specified
-            if (e.targetClasses && e.targetClasses.length > 0 && childClass) {
-                const matchClass = e.targetClasses.some(cls =>
-                    childClass.includes(cls) || cls.includes(childClass)
-                );
+            if (e.targetClasses && e.targetClasses.length > 0 && normClass) {
+                const matchClass = e.targetClasses.some(cls => {
+                    const nc = normalizeArabic(cls);
+                    return normClass === nc || normClass.includes(nc) || nc.includes(normClass);
+                });
                 if (!matchClass) return false;
             }
 
@@ -663,8 +723,15 @@ export default function ParentDashboard() {
 
             fridaysInMonth.sort((a, b) => new Date(b).getTime() - new Date(a).getTime());
 
+            const parseLocalDate = (ds) => {
+                const parts = String(ds || '').split('-').map(Number);
+                return (parts.length === 3 && parts[0] && parts[1] && parts[2])
+                    ? new Date(parts[0], parts[1] - 1, parts[2])
+                    : new Date(ds);
+            };
+
             const sessions = fridaysInMonth.map(dateStr => {
-                const friDate = new Date(dateStr);
+                const friDate = parseLocalDate(dateStr);
                 const friTime = friDate.getTime();
                 const weekEndTime = friTime + (7 * 24 * 60 * 60 * 1000) - 1;
 
@@ -685,13 +752,13 @@ export default function ParentDashboard() {
 
                 const serviceAttended = serviceDates.some(dStr => {
                     if (dStr === dateStr) return true;
-                    const dTime = new Date(dStr).getTime();
+                    const dTime = parseLocalDate(dStr).getTime();
                     return dTime >= friTime && dTime <= weekEndTime;
                 });
 
                 const massAttended = liturgyDates.some(dStr => {
                     if (dStr === dateStr) return true;
-                    const dTime = new Date(dStr).getTime();
+                    const dTime = parseLocalDate(dStr).getTime();
                     return dTime >= friTime && dTime <= weekEndTime;
                 });
 
@@ -770,7 +837,7 @@ export default function ParentDashboard() {
             overall: {
                 attendedService: totalAttendedService,
                 attendedMass: totalAttendedMass,
-                streak: activeChild.attendanceStreak || 0,
+                streak: activeChild.currentStreak ?? activeChild.attendanceStreak ?? 0,
                 totalPoints: activeChild.points || 0
             },
             monthly: monthlyList,
@@ -846,7 +913,10 @@ export default function ParentDashboard() {
     const parentPin = activeChild?.parentPassword || 'غير محدد';
 
     return (
-        <PullToRefresh onRefresh={async () => window.location.reload()}>
+        <PullToRefresh onRefresh={async () => {
+            setRefreshTick(t => t + 1);
+            await new Promise(r => setTimeout(r, 400));
+        }}>
             <div className="min-h-screen bg-slate-50 dark:bg-[#0f172a] text-slate-900 dark:text-slate-100 pb-16 pt-4 px-3 sm:px-6 transition-colors duration-300" dir="rtl">
                 <div className="max-w-5xl mx-auto space-y-6">
 
@@ -1574,7 +1644,7 @@ export default function ParentDashboard() {
 
                                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                     {availableEventsToBook.map((ev) => {
-                                        const confirmedCount = allRegistrations.filter(r => r.eventId === ev.id && r.status !== 'waitlist').length;
+                                        const confirmedCount = allRegistrations.filter(r => r.eventId === ev.id && (r.status === 'confirmed' || (!r.status && r.status !== 'waitlist' && r.status !== 'cancelled' && r.status !== 'pending_parent_approval'))).length;
                                         const isFull = confirmedCount >= (ev.capacity || 100);
                                         const remainingSeats = Math.max((ev.capacity || 100) - confirmedCount, 0);
 
@@ -1943,7 +2013,7 @@ export default function ParentDashboard() {
                                                 المواظبة المتتالية (استريك)
                                             </span>
                                             <span className="text-2xl font-black text-orange-500 dark:text-orange-400">
-                                                🔥 {activeChild.attendanceStreak || 0} <span className="text-xs font-bold text-slate-400">أسابيع</span>
+                                                🔥 {activeChild.currentStreak ?? activeChild.attendanceStreak ?? 0} <span className="text-xs font-bold text-slate-400">أسابيع</span>
                                             </span>
                                             <span className="text-[11px] font-bold text-slate-400 block">
                                                 الاستمرار بدون انقطاع

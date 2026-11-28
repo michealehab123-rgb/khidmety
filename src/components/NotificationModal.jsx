@@ -5,7 +5,8 @@ import {
   db, 
   collection, 
   query, 
-  orderBy, 
+  orderBy,
+  limit,
   onSnapshot 
 } from '../firebase';
 import { 
@@ -18,76 +19,76 @@ import {
   Sparkles
 } from 'lucide-react';
 
-export default function NotificationModal({ isOpen, onClose }) {
-  const { servant, student, isGeneralAdmin, isServant, isStudent } = useAuth();
-  const { hasUpdate, isUpdating, triggerUpdate } = useAppUpdate();
-  
-  const [loading, setLoading] = useState(true);
-  const [notifications, setNotifications] = useState([]);
-  
-  const currentUserId = servant?.id || student?.id || 'admin';
-  const [deletedIds, setDeletedIds] = useState([]);
+const readDeletedIds = (userId) => {
+  if (!userId) return [];
+  try {
+    const raw = localStorage.getItem(`deletedNotifications_${userId}`);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
 
-  // Load deleted notifications on mount or user change
-  useEffect(() => {
-    if (currentUserId) {
-      try {
-        const list = localStorage.getItem(`deletedNotifications_${currentUserId}`);
-        setDeletedIds(list ? JSON.parse(list) : []);
-      } catch (e) {
-        setDeletedIds([]);
-      }
-    }
-  }, [currentUserId]);
+export default function NotificationModal({ isOpen, onClose }) {
+  const { servant, student, parent, isGeneralAdmin, isServant, isStudent } = useAuth();
+  const { hasUpdate, isUpdating, triggerUpdate } = useAppUpdate();
+
+  const currentUserId = servant?.id || student?.id || parent?.id || 'admin';
+  const modalSessionKey = isOpen ? currentUserId : null;
+
+  const [deletedState, setDeletedState] = useState({ userId: null, ids: null });
+  const deletedIds = deletedState.userId === currentUserId && Array.isArray(deletedState.ids)
+    ? deletedState.ids
+    : readDeletedIds(currentUserId);
+
+  const [snapState, setSnapState] = useState({ sessionKey: null, items: [] });
+  const loading = Boolean(isOpen) && snapState.sessionKey !== modalSessionKey;
+  const notifications = (isOpen && snapState.sessionKey === modalSessionKey ? snapState.items : [])
+    .filter((n) => !deletedIds.includes(n.id));
 
   const handleDeleteNotification = (id) => {
     const updated = [...deletedIds, id];
-    setDeletedIds(updated);
+    setDeletedState({ userId: currentUserId, ids: updated });
     localStorage.setItem(`deletedNotifications_${currentUserId}`, JSON.stringify(updated));
   };
 
   // Real-time listener for incoming notifications
   useEffect(() => {
-    if (!isOpen) return;
-    
-    setLoading(true);
-    const q = query(collection(db, 'notifications'), orderBy('createdAt', 'desc'));
+    if (!isOpen || !modalSessionKey) return undefined;
+
+    const q = query(collection(db, 'notifications'), orderBy('createdAt', 'desc'), limit(100));
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
-      const allNotifications = snapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data(),
-        createdAt: doc.data().createdAt?.toDate ? doc.data().createdAt.toDate() : new Date(),
-        publishAt: doc.data().publishAt?.toDate ? doc.data().publishAt.toDate() : null
+      const allNotifications = snapshot.docs.map(docSnap => ({
+        id: docSnap.id,
+        ...docSnap.data(),
+        createdAt: docSnap.data().createdAt?.toDate ? docSnap.data().createdAt.toDate() : new Date(),
+        publishAt: docSnap.data().publishAt?.toDate ? docSnap.data().publishAt.toDate() : null
       }));
 
       const now = new Date();
       // Filter out scheduled notifications that are set for the future
       const publishedNotifications = allNotifications.filter(n => {
-        // A notification is scheduled for the future only if publishAt is set and is later than createdAt (with 1s tolerance)
         const isScheduledForFuture = n.publishAt && n.createdAt && (n.publishAt.getTime() > n.createdAt.getTime() + 1000);
         if (isScheduledForFuture && n.publishAt > now) return false;
         return true;
       });
 
       // Filter client-side based on role
-      const currentUserId = servant?.id || student?.id || 'admin';
       let filtered = [];
 
       if (isStudent && student) {
-        // Students receive messages targeting students or both, where their ID is included
         filtered = publishedNotifications.filter(n => 
           (n.recipientType === 'students' || n.recipientType === 'both') && 
           n.recipientIds?.includes(student.id)
         );
       } else if (isServant && servant) {
-        // Servants receive messages targeting servants or both, where their ID is included
         filtered = publishedNotifications.filter(n => 
           (n.recipientType === 'servants' || n.recipientType === 'both') && 
           n.recipientIds?.includes(servant.id)
         );
       } else if (isGeneralAdmin) {
-        // General admin sees announcements sent to servants or those they created
         filtered = publishedNotifications.filter(n => 
           n.recipientType === 'servants' || 
           n.recipientType === 'both' || 
@@ -106,14 +107,11 @@ export default function NotificationModal({ isOpen, onClose }) {
       }
 
       const nowMs = Date.now();
-      let updatedMap = { ...openedMap };
+      const updatedMap = { ...openedMap };
       let changed = false;
 
-      // 1. Filter out notifications opened > 24 hours ago or deleted by the user
+      // 1. Filter out notifications opened > 24 hours ago
       const visibleNotifications = filtered.filter(n => {
-        if (deletedIds.includes(n.id)) {
-          return false;
-        }
         const openedTime = openedMap[n.id];
         if (openedTime && (nowMs - openedTime > 24 * 60 * 60 * 1000)) {
           return false;
@@ -121,7 +119,7 @@ export default function NotificationModal({ isOpen, onClose }) {
         return true;
       });
 
-      // 2. Since the modal is open (isOpen is true), record the opened time for all currently visible notifications if they don't have one
+      // 2. Record the opened time for visible notifications not yet opened
       visibleNotifications.forEach(n => {
         if (!updatedMap[n.id]) {
           updatedMap[n.id] = nowMs;
@@ -142,22 +140,21 @@ export default function NotificationModal({ isOpen, onClose }) {
         localStorage.setItem(storageKey, JSON.stringify(updatedMap));
       }
 
-      setNotifications(visibleNotifications);
-      setLoading(false);
+      setSnapState({ sessionKey: modalSessionKey, items: visibleNotifications });
     }, (error) => {
       console.error("Error fetching incoming notifications:", error);
-      setLoading(false);
+      setSnapState({ sessionKey: modalSessionKey, items: [] });
     });
 
     return () => unsubscribe();
-  }, [isOpen, servant, student, isGeneralAdmin, isServant, isStudent, deletedIds]);
+  }, [isOpen, modalSessionKey, currentUserId, servant, student, isGeneralAdmin, isServant, isStudent]);
 
   const formatText = (text) => {
     if (!text) return '';
     const currentName = isStudent 
       ? (student?.name || '') 
       : (isServant || isGeneralAdmin ? (servant?.name || '') : '');
-    return text.replace(/\(name\)/gi, currentName);
+    return String(text).replace(/(\(name\)|\{name\}|\[name\]|<name>)/gi, currentName);
   };
 
   if (!isOpen) return null;
@@ -172,7 +169,7 @@ export default function NotificationModal({ isOpen, onClose }) {
         <div className="bg-[#271e48] text-white p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-2.5">
             <div className="p-2 bg-white/10 rounded-xl">
-              <Bell className="text-teal-400 animate-swing" size={24} />
+              <Bell className="text-teal-400" size={24} />
             </div>
             <div>
               <h3 className="font-black text-xl">مركز الإشعارات</h3>
@@ -250,7 +247,7 @@ export default function NotificationModal({ isOpen, onClose }) {
                 {notifications.map((notif) => (
                   <div 
                     key={notif.id}
-                    className="p-5 rounded-2xl bg-white dark:bg-[#1e293b]/70 border border-slate-100 dark:border-slate-800/80 shadow-sm hover:shadow transition-all duration-350 flex flex-col gap-3 relative overflow-hidden"
+                    className="p-5 rounded-2xl bg-white dark:bg-[#1e293b]/70 border border-slate-100 dark:border-slate-800/80 shadow-sm hover:shadow transition-all duration-300 flex flex-col gap-3 relative overflow-hidden"
                   >
                     {/* Decorative colored strip */}
                     <div className="absolute top-0 right-0 left-0 h-1 bg-[#271e48]"></div>
@@ -276,7 +273,7 @@ export default function NotificationModal({ isOpen, onClose }) {
                       {formatText(notif.body)}
                     </p>
 
-                    <div className="pt-2 border-t border-slate-50 dark:border-slate-800/60 flex items-center justify-between text-xs text-slate-450 dark:text-slate-400">
+                    <div className="pt-2 border-t border-slate-50 dark:border-slate-800/60 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                       <div className="flex items-center gap-1.5 font-bold">
                         <User size={14} className="text-slate-400" />
                         <span>المرسل: {notif.senderName}</span>
@@ -292,4 +289,3 @@ export default function NotificationModal({ isOpen, onClose }) {
     </div>
   );
 }
-

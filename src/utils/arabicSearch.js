@@ -67,8 +67,47 @@ export const getLevenshteinDistance = (a, b) => {
   return row[b.length];
 };
 
+// Dictionary of common Christian / Arabic name variations, aliases, and typos
+export const CHRISTIAN_NAME_SYNONYMS = {
+  'جرجس': ['جورج', 'جورجي', 'جرجس', 'جورجى'],
+  'جورج': ['جرجس', 'جورجي', 'جورج', 'جورجى'],
+  'جورجي': ['جرجس', 'جورج', 'جورجي', 'جورجى'],
+  'جورجى': ['جرجس', 'جورج', 'جورجي', 'جورجى'],
+  'كيرلس': ['كرلس', 'كيرولس', 'كيرلوس', 'كيرلس'],
+  'كرلس': ['كيرلس', 'كيرولس', 'كيرلوس', 'كرلس'],
+  'كيرولس': ['كيرلس', 'كرلس', 'كيرولس', 'كيرلوس'],
+  'كيرلوس': ['كيرلس', 'كرلس', 'كيرولس', 'كيرلوس'],
+  'ميخائيل': ['مخائيل', 'ميخائيل'],
+  'مخائيل': ['ميخائيل', 'مخائيل'],
+  'ابرام': ['ابرآم', 'ابراهيم', 'ابرام'],
+  'ابرآم': ['ابرام', 'ابراهيم', 'ابرآم'],
+  'ابراهيم': ['ابرام', 'ابرآم', 'ابراهيم'],
+  'بيشوي': ['بيشوى', 'بشوي', 'بشوى', 'بيشوي'],
+  'بيشوى': ['بيشوي', 'بشوي', 'بشوى', 'بيشوى'],
+  'بشوي': ['بيشوي', 'بيشوى', 'بشوي', 'بشوى'],
+  'بشوى': ['بيشوي', 'بيشوى', 'بشوي', 'بشوى'],
+  'مرقس': ['مرقص', 'مارك', 'مرقس'],
+  'مارك': ['مرقس', 'مرقص', 'مارك'],
+  'مرقص': ['مرقس', 'مارك', 'مرقص'],
+  'انطونيوس': ['انطون', 'انطوني', 'انطونيوس', 'انطونى'],
+  'انطون': ['انطونيوس', 'انطوني', 'انطون', 'انطونى'],
+  'انطوني': ['انطونيوس', 'انطون', 'انطوني', 'انطونى'],
+  'انطونى': ['انطونيوس', 'انطون', 'انطوني', 'انطونى'],
+  'بولا': ['بولس', 'بولا'],
+  'بولس': ['بولا', 'بولس'],
+  'مكسيموس': ['مكسموس', 'مكسيموس'],
+  'مكسموس': ['مكسيموس', 'مكسموس'],
+  'دوماديوس': ['دماديوس', 'دوماديوس'],
+  'دماديوس': ['دوماديوس', 'دماديوس'],
+  'يوحنا': ['حنا', 'جون', 'يوحنا'],
+  'جون': ['يوحنا', 'حنا', 'جون'],
+  'حنا': ['يوحنا', 'جون', 'حنا'],
+  'فيلوباتير': ['فيلوباتير', 'فيلوباتير'],
+  'ابانوب': ['ابانوب', 'ابنوب']
+};
+
 /**
- * Checks if a query token matches a target token (exact, prefix, substring, or fuzzy).
+ * Checks if a query token matches a target token (exact, prefix, substring, fuzzy, or Christian synonyms).
  */
 export const matchToken = (qToken, tToken) => {
   if (!qToken || !tToken) return false;
@@ -79,7 +118,15 @@ export const matchToken = (qToken, tToken) => {
   // 2. Prefix match
   if (qToken.length >= 3 && tToken.startsWith(qToken)) return true;
 
-  // 3. Fuzzy match (Levenshtein distance for typo tolerance)
+  // 3. Christian name synonyms & variations (e.g. جورج -> جرجس, مارك -> مرقس)
+  const synonyms = CHRISTIAN_NAME_SYNONYMS[qToken];
+  if (synonyms) {
+    if (synonyms.some(syn => tToken.includes(syn) || (syn.length >= 3 && tToken.startsWith(syn)))) {
+      return true;
+    }
+  }
+
+  // 4. Fuzzy match (Levenshtein distance for typo tolerance)
   const qLen = qToken.length;
   const tLen = tToken.length;
 
@@ -98,7 +145,20 @@ export const matchToken = (qToken, tToken) => {
     }
   }
 
-  return getLevenshteinDistance(qToken, tToken) <= maxDistance;
+  if (getLevenshteinDistance(qToken, tToken) <= maxDistance) {
+    return true;
+  }
+
+  // Check fuzzy distance against synonyms as well
+  if (synonyms) {
+    for (const syn of synonyms) {
+      if (getLevenshteinDistance(syn, tToken) <= maxDistance) {
+        return true;
+      }
+    }
+  }
+
+  return false;
 };
 
 /**
@@ -109,8 +169,8 @@ export const matchArabicText = (query, targetText) => {
   if (!query || !query.trim()) return true;
   if (!targetText) return false;
 
-  const normQuery = normalizeArabic(query);
-  const normTarget = normalizeArabic(targetText);
+  const normQuery = normalizeArabicAndCompound(query);
+  const normTarget = normalizeArabicAndCompound(targetText);
 
   if (!normQuery) return true;
   if (!normTarget) return false;
@@ -176,14 +236,11 @@ export const filterByArabicSearch = (items, query, fieldExtractor) => {
  */
 export const normalizeCompoundNames = (text) => {
   if (!text) return '';
-  let str = String(text);
-  return str
-    .replace(/\bعبد\s+/g, 'عبد')
-    .replace(/\bأبو\s+/g, 'ابو')
-    .replace(/\bابو\s+/g, 'ابو')
-    .replace(/\bأم\s+/g, 'ام')
-    .replace(/\bام\s+/g, 'ام')
-    .replace(/\bمار\s+/g, 'مار');
+  return String(text)
+    .replace(/(^|\s)عبد\s+/g, '$1عبد')
+    .replace(/(^|\s)[أإآا]بو\s+/g, '$1ابو')
+    .replace(/(^|\s)[أإآا]م\s+/g, '$1ام')
+    .replace(/(^|\s)مار\s+/g, '$1مار');
 };
 
 /**

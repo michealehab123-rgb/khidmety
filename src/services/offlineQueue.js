@@ -7,7 +7,7 @@
  * • دعم الزر اليدوي للتحديث وتنبيهات الحالة
  */
 
-import { doc, updateDoc, getDoc, setDoc, writeBatch, collection, db } from '../firebase';
+import { doc, updateDoc, getDoc, collection, runTransaction, db } from '../firebase';
 import { Network } from '@capacitor/network';
 import { queryClient } from '../lib/queryClient';
 
@@ -19,44 +19,66 @@ const STORE_IMAGES = 'pending_image_uploads';
 const STORE_VISITATIONS = 'pending_visitations';
 const STORE_ATTENDANCE = 'pending_attendance';
 
-const IMGBB_API_KEY = '5b981ef8e6073a4244e0fd1a51cf5876';
+const IMGBB_API_KEY = import.meta.env.VITE_IMGBB_API_KEY || '';
+
+let dbPromise = null;
 
 function openDB() {
-    return new Promise((resolve, reject) => {
+    if (dbPromise) return dbPromise;
+
+    dbPromise = new Promise((resolve, reject) => {
         if (typeof indexedDB === 'undefined') {
+            dbPromise = null;
             reject(new Error('IndexedDB is not supported'));
             return;
         }
         const request = indexedDB.open(DB_NAME, DB_VERSION);
         request.onupgradeneeded = (e) => {
-            const db = e.target.result;
-            if (!db.objectStoreNames.contains(STORE_IMAGES)) {
-                db.createObjectStore(STORE_IMAGES, { keyPath: 'id' });
+            const database = e.target.result;
+            if (!database.objectStoreNames.contains(STORE_IMAGES)) {
+                database.createObjectStore(STORE_IMAGES, { keyPath: 'id' });
             }
-            if (!db.objectStoreNames.contains(STORE_VISITATIONS)) {
-                db.createObjectStore(STORE_VISITATIONS, { keyPath: 'id' });
+            if (!database.objectStoreNames.contains(STORE_VISITATIONS)) {
+                database.createObjectStore(STORE_VISITATIONS, { keyPath: 'id' });
             }
-            if (!db.objectStoreNames.contains(STORE_ATTENDANCE)) {
-                db.createObjectStore(STORE_ATTENDANCE, { keyPath: 'id' });
+            if (!database.objectStoreNames.contains(STORE_ATTENDANCE)) {
+                database.createObjectStore(STORE_ATTENDANCE, { keyPath: 'id' });
             }
         };
-        request.onsuccess = (e) => resolve(e.target.result);
-        request.onerror = (e) => reject(e.target.error);
+        request.onsuccess = (e) => {
+            const database = e.target.result;
+            database.onclose = () => {
+                dbPromise = null;
+            };
+            database.onversionchange = () => {
+                database.close();
+                dbPromise = null;
+            };
+            resolve(database);
+        };
+        request.onerror = (e) => {
+            dbPromise = null;
+            reject(e.target.error);
+        };
     });
+
+    return dbPromise;
 }
 
 // ── Queue Subscription / Event Listener Mechanism ──────────────────────────
 const queueListeners = new Set();
 let isProcessing = false;
 let pendingRetry = false;
+let activeListenerSubscribers = 0;
+let sharedListenerCleanup = null;
 
 export async function getTotalPendingCount() {
     try {
-        const db = await openDB();
+        const database = await openDB();
         const counts = await Promise.all([
-            getStoreCount(db, STORE_IMAGES),
-            getStoreCount(db, STORE_VISITATIONS),
-            getStoreCount(db, STORE_ATTENDANCE)
+            getStoreCount(database, STORE_IMAGES),
+            getStoreCount(database, STORE_VISITATIONS),
+            getStoreCount(database, STORE_ATTENDANCE)
         ]);
         return counts.reduce((a, b) => a + b, 0);
     } catch {
@@ -64,10 +86,10 @@ export async function getTotalPendingCount() {
     }
 }
 
-function getStoreCount(db, storeName) {
+function getStoreCount(database, storeName) {
     return new Promise((resolve) => {
         try {
-            const tx = db.transaction(storeName, 'readonly');
+            const tx = database.transaction(storeName, 'readonly');
             const store = tx.objectStore(storeName);
             const req = store.count();
             req.onsuccess = () => resolve(req.result || 0);
@@ -175,7 +197,7 @@ export function dataURLtoBlob(dataurl) {
 
 export async function addPendingImageTask({ productId, file, tempUrlIndex }) {
     try {
-        const db = await openDB();
+        const database = await openDB();
         const dataUrl = await fileToDataURL(file);
         const task = {
             id: `img_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
@@ -188,7 +210,7 @@ export async function addPendingImageTask({ productId, file, tempUrlIndex }) {
         };
 
         await new Promise((resolve, reject) => {
-            const tx = db.transaction(STORE_IMAGES, 'readwrite');
+            const tx = database.transaction(STORE_IMAGES, 'readwrite');
             const store = tx.objectStore(STORE_IMAGES);
             const req = store.put(task);
             req.onsuccess = () => resolve(task);
@@ -207,7 +229,7 @@ export async function addPendingImageTask({ productId, file, tempUrlIndex }) {
 
 export async function addPendingVisitationTask({ studentId, updates, type = 'visitation' }) {
     try {
-        const db = await openDB();
+        const database = await openDB();
         const task = {
             id: `vis_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
             studentId,
@@ -217,7 +239,7 @@ export async function addPendingVisitationTask({ studentId, updates, type = 'vis
         };
 
         await new Promise((resolve, reject) => {
-            const tx = db.transaction(STORE_VISITATIONS, 'readwrite');
+            const tx = database.transaction(STORE_VISITATIONS, 'readwrite');
             const store = tx.objectStore(STORE_VISITATIONS);
             const req = store.put(task);
             req.onsuccess = () => resolve(task);
@@ -236,7 +258,7 @@ export async function addPendingVisitationTask({ studentId, updates, type = 'vis
 
 export async function addPendingAttendanceTask({ studentId, dateStr, points = 0, attendedLiturgy = false, servantName = '', details = {} }) {
     try {
-        const db = await openDB();
+        const database = await openDB();
         const task = {
             id: `att_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
             studentId,
@@ -249,7 +271,7 @@ export async function addPendingAttendanceTask({ studentId, dateStr, points = 0,
         };
 
         await new Promise((resolve, reject) => {
-            const tx = db.transaction(STORE_ATTENDANCE, 'readwrite');
+            const tx = database.transaction(STORE_ATTENDANCE, 'readwrite');
             const store = tx.objectStore(STORE_ATTENDANCE);
             const req = store.put(task);
             req.onsuccess = () => resolve(task);
@@ -266,9 +288,9 @@ export async function addPendingAttendanceTask({ studentId, dateStr, points = 0,
 
 // ── Helper Generic Get/Delete ───────────────────────────────────────────────
 
-function getAllFromStore(db, storeName) {
+function getAllFromStore(database, storeName) {
     return new Promise((resolve, reject) => {
-        const tx = db.transaction(storeName, 'readonly');
+        const tx = database.transaction(storeName, 'readonly');
         const store = tx.objectStore(storeName);
         const req = store.getAll();
         req.onsuccess = () => resolve(req.result || []);
@@ -276,9 +298,9 @@ function getAllFromStore(db, storeName) {
     });
 }
 
-function deleteFromStore(db, storeName, id) {
+function deleteFromStore(database, storeName, id) {
     return new Promise((resolve, reject) => {
-        const tx = db.transaction(storeName, 'readwrite');
+        const tx = database.transaction(storeName, 'readwrite');
         const store = tx.objectStore(storeName);
         const req = store.delete(id);
         req.onsuccess = () => resolve();
@@ -296,9 +318,14 @@ export async function processOfflineQueue() {
         return;
     }
 
+    const pendingBefore = await getTotalPendingCount();
+    if (pendingBefore === 0) return;
+
     isProcessing = true;
     pendingRetry = false;
     notifyQueueListeners();
+
+    let syncedStudents = false;
 
     try {
         const dbInstance = await openDB();
@@ -312,9 +339,14 @@ export async function processOfflineQueue() {
                     const stRef = doc(db, 'students', task.studentId);
                     await updateDoc(stRef, task.updates);
                     await deleteFromStore(dbInstance, STORE_VISITATIONS, task.id);
+                    syncedStudents = true;
                     console.log(`✅ [AutoSync] Visitation synced for student: ${task.studentId}`);
                 } catch (taskErr) {
-                    console.error(`[AutoSync] Visitation task ${task.id} error:`, taskErr);
+                    if (taskErr?.code === 'not-found' || String(taskErr?.message || '').includes('No document to update')) {
+                        await deleteFromStore(dbInstance, STORE_VISITATIONS, task.id).catch(() => {});
+                    } else {
+                        console.error(`[AutoSync] Visitation task ${task.id} error:`, taskErr);
+                    }
                 }
             }
         }
@@ -326,24 +358,28 @@ export async function processOfflineQueue() {
             for (const task of attendanceTasks) {
                 try {
                     const studentRef = doc(db, 'students', task.studentId);
-                    const studentSnap = await getDoc(studentRef);
+                    const result = await runTransaction(db, async (transaction) => {
+                        const studentSnap = await transaction.get(studentRef);
+                        if (!studentSnap.exists()) {
+                            return { deleted: true };
+                        }
 
-                    if (studentSnap.exists()) {
                         const studentData = studentSnap.data();
                         const attendance = Array.isArray(studentData.attendance) ? [...studentData.attendance] : [];
                         const liturgyAttendance = Array.isArray(studentData.liturgyAttendance) ? [...studentData.liturgyAttendance] : [];
 
-                        if (!attendance.includes(task.dateStr)) {
+                        const wasAlreadyPresent = attendance.includes(task.dateStr);
+                        if (!wasAlreadyPresent) {
                             attendance.push(task.dateStr);
                         }
                         if (task.attendedLiturgy && !liturgyAttendance.includes(task.dateStr)) {
                             liturgyAttendance.push(task.dateStr);
                         }
 
-                        const newPoints = (studentData.points || 0) + (task.points || 0);
+                        const pointsToAdd = !wasAlreadyPresent ? (Number(task.points) || 0) : 0;
+                        const newPoints = (Number(studentData.points) || 0) + pointsToAdd;
 
-                        const batch = writeBatch(db);
-                        batch.update(studentRef, {
+                        transaction.update(studentRef, {
                             attendance,
                             liturgyAttendance,
                             points: newPoints
@@ -351,29 +387,33 @@ export async function processOfflineQueue() {
 
                         // Daily attendance doc
                         const dailyAttRef = doc(db, 'attendance', `${task.studentId}_${task.dateStr}`);
-                        batch.set(dailyAttRef, {
+                        transaction.set(dailyAttRef, {
                             studentId: task.studentId,
                             date: task.dateStr,
                             status: 'present',
-                            pointsAdded: task.points || 0,
+                            pointsAdded: pointsToAdd,
                             attendedLiturgy: task.attendedLiturgy || false,
                             servantName: task.servantName || '',
                             updatedAt: new Date()
                         }, { merge: true });
 
-                        if (task.points > 0) {
+                        if (pointsToAdd > 0) {
                             const histRef = doc(collection(db, 'pointsHistory'));
-                            batch.set(histRef, {
+                            transaction.set(histRef, {
                                 studentId: task.studentId,
-                                amount: task.points,
-                                points: task.points,
-                                reason: `حضور أوفلاين تم مزامنته (+${task.points})`,
+                                amount: pointsToAdd,
+                                points: pointsToAdd,
+                                reason: `حضور أوفلاين تم مزامنته (+${pointsToAdd})`,
                                 createdAt: new Date()
                             });
                         }
 
-                        await batch.commit();
-                        await deleteFromStore(dbInstance, STORE_ATTENDANCE, task.id);
+                        return { deleted: false };
+                    });
+
+                    await deleteFromStore(dbInstance, STORE_ATTENDANCE, task.id);
+                    if (!result?.deleted) {
+                        syncedStudents = true;
                         console.log(`✅ [AutoSync] Attendance synced for student: ${task.studentId}`);
                     }
                 } catch (taskErr) {
@@ -388,6 +428,23 @@ export async function processOfflineQueue() {
             console.log(`🔄 [AutoSync] Processing ${imageTasks.length} offline image upload task(s)...`);
             for (const task of imageTasks) {
                 try {
+                    if (!task.fileDataUrl || typeof task.fileDataUrl !== 'string' || !task.fileDataUrl.includes(',')) {
+                        await deleteFromStore(dbInstance, STORE_IMAGES, task.id);
+                        continue;
+                    }
+
+                    const productRef = doc(db, 'products', task.productId);
+                    const preSnap = await getDoc(productRef);
+                    if (!preSnap.exists()) {
+                        await deleteFromStore(dbInstance, STORE_IMAGES, task.id);
+                        continue;
+                    }
+
+                    if (!IMGBB_API_KEY) {
+                        console.warn('[AutoSync] Missing VITE_IMGBB_API_KEY; skipping image upload.');
+                        break;
+                    }
+
                     const blob = dataURLtoBlob(task.fileDataUrl);
                     const fd = new FormData();
                     fd.append('image', blob, task.fileName || 'image.jpg');
@@ -405,7 +462,6 @@ export async function processOfflineQueue() {
 
                     if (resData?.data?.url) {
                         const permanentUrl = resData.data.url;
-                        const productRef = doc(db, 'products', task.productId);
                         const freshSnap = await getDoc(productRef);
 
                         if (freshSnap.exists()) {
@@ -448,9 +504,10 @@ export async function processOfflineQueue() {
             }
         }
 
-        // Invalidate queries so UI reflects freshly synced data
-        queryClient.invalidateQueries({ queryKey: ['students'] });
-        queryClient.invalidateQueries({ queryKey: ['servants'] });
+        // Only invalidate student queries when student records were actually synced
+        if (syncedStudents) {
+            queryClient.invalidateQueries({ queryKey: ['students'] });
+        }
     } catch (err) {
         console.error('[AutoSync] processOfflineQueue error:', err);
     } finally {
@@ -468,50 +525,75 @@ export async function processOfflineQueue() {
 export function initOfflineQueueListener() {
     if (typeof window === 'undefined') return () => {};
 
-    const triggerSync = () => {
-        console.log('🌐 [AutoSync] Network connection active! Triggering full auto-sync for all tasks...');
-        processOfflineQueue();
-    };
+    activeListenerSubscribers += 1;
 
-    // 1. Web online event listener
-    window.addEventListener('online', triggerSync);
+    if (activeListenerSubscribers === 1) {
+        let disposed = false;
+        let capacitorNetworkHandle = null;
 
-    // 2. Capacitor Network plugin listener (for native Android/iOS mobile)
-    let capacitorNetworkHandle = null;
-    try {
-        if (Network && typeof Network.addListener === 'function') {
-            Network.addListener('networkStatusChange', (status) => {
-                if (status && status.connected) {
-                    console.log('📱 [AutoSync] Capacitor network changed to connected!');
-                    triggerSync();
-                }
-            }).then((handle) => {
-                capacitorNetworkHandle = handle;
-            }).catch(() => {});
+        const triggerSync = () => {
+            console.log('🌐 [AutoSync] Network connection active! Triggering full auto-sync for all tasks...');
+            processOfflineQueue();
+        };
+
+        // 1. Web online event listener
+        window.addEventListener('online', triggerSync);
+
+        // 2. Capacitor Network plugin listener (for native Android/iOS mobile)
+        try {
+            if (Network && typeof Network.addListener === 'function') {
+                Network.addListener('networkStatusChange', (status) => {
+                    if (status && status.connected) {
+                        console.log('📱 [AutoSync] Capacitor network changed to connected!');
+                        triggerSync();
+                    }
+                }).then((handle) => {
+                    if (disposed && handle && typeof handle.remove === 'function') {
+                        handle.remove().catch(() => {});
+                    } else {
+                        capacitorNetworkHandle = handle;
+                    }
+                }).catch(() => {});
+            }
+        } catch (e) {
+            console.warn('Capacitor Network listener not available in web context:', e);
         }
-    } catch (e) {
-        console.warn('Capacitor Network listener not available in web context:', e);
-    }
 
-    // 3. Trigger immediate check if online on initialization
-    if (navigator.onLine) {
-        processOfflineQueue();
-    }
-
-    // 4. Periodic heartbeat check every 30 seconds
-    const interval = setInterval(() => {
+        // 3. Trigger immediate check if online on initialization
         if (navigator.onLine) {
             processOfflineQueue();
         }
-    }, 30 * 1000);
 
+        // 4. Periodic heartbeat check every 30 seconds
+        const interval = setInterval(() => {
+            if (navigator.onLine) {
+                processOfflineQueue();
+            }
+        }, 30 * 1000);
+
+        sharedListenerCleanup = () => {
+            disposed = true;
+            window.removeEventListener('online', triggerSync);
+            if (capacitorNetworkHandle && typeof capacitorNetworkHandle.remove === 'function') {
+                try {
+                    capacitorNetworkHandle.remove();
+                } catch {
+                    /* ignore cleanup errors */
+                }
+            }
+            clearInterval(interval);
+        };
+    }
+
+    let cleaned = false;
     return () => {
-        window.removeEventListener('online', triggerSync);
-        if (capacitorNetworkHandle && typeof capacitorNetworkHandle.remove === 'function') {
-            try {
-                capacitorNetworkHandle.remove();
-            } catch {}
+        if (cleaned) return;
+        cleaned = true;
+        activeListenerSubscribers = Math.max(0, activeListenerSubscribers - 1);
+        if (activeListenerSubscribers === 0 && sharedListenerCleanup) {
+            const cleanup = sharedListenerCleanup;
+            sharedListenerCleanup = null;
+            cleanup();
         }
-        clearInterval(interval);
     };
 }

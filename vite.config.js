@@ -3,7 +3,9 @@ import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const currentBuildTime = Date.now();
 
 // Plugin لتوليد version.json تلقائياً في المجلد العام (public) عند كل Build
@@ -59,20 +61,25 @@ export default defineConfig({
       injectRegister: null, // منعمل autoRegister للـ sw.js - هنعمل ده يدوياً في main.jsx
       
       workbox: {
-        skipWaiting: true,
-        clientsClaim: true,
+        skipWaiting: false,
+        clientsClaim: false,
         cleanupOutdatedCaches: true,
         // الإشعارات دي بتتم عن طريق firebase-messaging-sw.js مش هنا
         // هنا بنعمل caching للملفات الأساسية بس
         runtimeCaching: [],
         // تمكين التشغيل أوفلاين للصفحات وتحميل index.html
         navigateFallback: '/index.html',
+        navigateFallbackDenylist: [/^\/api\//],
         importScripts: ['/firebase-messaging-sw.js'],
         maximumFileSizeToCacheInBytes: 5 * 1024 * 1024
       },
       
-      includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'favicon.svg', 'favicon-96x96.png'],
+      includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'favicon.svg', 'favicon-96x96.png', 'offline.html'],
       manifest: {
+        id: '/',
+        start_url: '/',
+        scope: '/',
+        lang: 'ar',
         name: 'Khidmety',
         short_name: 'Khidmety',
         description: 'An integrated system for managing Sunday school attendance, visitation tracking, points, and rewards dynamically.',
@@ -95,13 +102,14 @@ export default defineConfig({
           {
             src: 'web-app-manifest-512x512.png',
             sizes: '512x512',
-            type: 'image/png'
+            type: 'image/png',
+            purpose: 'any'
           },
           {
             src: 'web-app-manifest-512x512.png',
             sizes: '512x512',
             type: 'image/png',
-            purpose: 'any maskable'
+            purpose: 'maskable'
           }
         ]
       }

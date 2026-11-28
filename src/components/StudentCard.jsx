@@ -1,10 +1,16 @@
 import { QRCodeSVG } from 'qrcode.react';
 
 import { Printer, User, Award } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
 
 
 
 export default function StudentCard({ student }) {
+  const { appSettings } = useAuth() || {};
+  const churchName = appSettings?.churchName || 'كنيسة السيدة العذراء مريم ببنها';
+  const serviceName = appSettings?.serviceName || 'خدمة مدارس الأحد';
+  const academicYear = appSettings?.academicYear || '2026 / 2027';
+  const logoUrl = appSettings?.logoUrl || '/m.png';
 
   if (!student) return null;
 
@@ -30,7 +36,7 @@ export default function StudentCard({ student }) {
 
         id={`student-card-${student.id}`}
 
-        className="print-card-container w-full max-w-[500px] aspect-[85/54] bg-gradient-to-b from-blue-900 via-slate-905 to-slate-950 text-white rounded-[2.4cqw] p-[4%] shadow-2xl relative overflow-hidden flex flex-col justify-between border-[0.4cqw] border-amber-500/30"
+        className="print-card-container w-full max-w-[500px] aspect-[85/54] bg-gradient-to-b from-blue-900 via-slate-900 to-slate-950 text-white rounded-[2.4cqw] p-[4%] shadow-2xl relative overflow-hidden flex flex-col justify-between border-[0.4cqw] border-amber-500/30"
 
         dir="rtl"
 
@@ -52,7 +58,7 @@ export default function StudentCard({ student }) {
 
           <img 
 
-            src="/m.png" 
+            src={logoUrl} 
 
             alt="logo" 
 
@@ -62,13 +68,13 @@ export default function StudentCard({ student }) {
 
           <h2 className="text-[3.2cqw] font-black tracking-wide bg-gradient-to-l from-amber-400 to-yellow-300 bg-clip-text text-transparent">
 
-            كنيسة السيدة العذراء مريم
+            {churchName}
 
           </h2>
 
           <p className="text-[2cqw] font-bold text-slate-400 uppercase tracking-widest mt-[0.5%]">
 
-            خدمة مدارس الأحد
+            {serviceName}
 
           </p>
 
@@ -208,7 +214,7 @@ export default function StudentCard({ student }) {
 
           <span>كارنيه التحضير الذكي للأنشطة</span>
 
-          <span className="text-amber-500/80 font-black">2026 / 2027</span>
+          <span className="text-amber-500/80 font-black">{academicYear}</span>
 
         </div>
 

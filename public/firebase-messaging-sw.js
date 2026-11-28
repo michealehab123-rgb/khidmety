@@ -4,8 +4,8 @@
 // ===================================================================
 
 // استخدام نفس نسخة Firebase المستخدمة في المشروع (compat mode لازم في SW)
-importScripts('https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js');
-importScripts('https://www.gstatic.com/firebasejs/10.12.0/firebase-messaging-compat.js');
+importScripts('https://www.gstatic.com/firebasejs/12.8.0/firebase-app-compat.js');
+importScripts('https://www.gstatic.com/firebasejs/12.8.0/firebase-messaging-compat.js');
 
 const firebaseConfig = {
   apiKey: "AIzaSyD5j3-Gvs3fBkbkFCQypFQ4uZBB3nhAWeI",
@@ -24,10 +24,13 @@ const messaging = firebase.messaging();
 messaging.onBackgroundMessage((payload) => {
   console.log('[FCM SW] Background message received:', payload);
 
-  // نقوم دائماً بعرض الإشعار يدوياً لضمان تشغيل الأيكونة وتوجيه المستخدم عند الضغط
-  const notificationTitle = payload.data?.title || payload.notification?.title || 'إشعار جديد';
+  // لو الإشعار يحتوي على notification payload، المتصفح يعرضه تلقائياً لتجنب التكرار
+  if (payload?.notification) return;
+
+  // نقوم بعرض الإشعار يدوياً لرسائل الـ data-only لضمان تشغيل الأيكونة وتوجيه المستخدم عند الضغط
+  const notificationTitle = payload.data?.title || 'إشعار جديد';
   const notificationOptions = {
-    body: payload.data?.body || payload.notification?.body || '',
+    body: payload.data?.body || '',
     icon: '/web-app-manifest-192x192.png',
     badge: '/favicon-96x96.png',
     tag: payload.data?.tag || `msg-${Date.now()}`,
@@ -46,29 +49,41 @@ self.addEventListener('notificationclick', (event) => {
   console.log('[FCM SW] Notification click received:', event);
   event.notification.close();
 
+  const rawTarget = event.notification?.data?.url || event.notification?.data?.click_action || '/';
+  let targetUrl = '/';
+  try {
+    const resolved = new URL(rawTarget, self.location.origin);
+    if (resolved.origin === self.location.origin) {
+      targetUrl = resolved.href;
+    } else {
+      targetUrl = self.location.origin + '/';
+    }
+  } catch {
+    targetUrl = self.location.origin + '/';
+  }
+
   event.waitUntil(
     clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
-      // لو التطبيق مفتوح بالفعل، بنعمله focus
+      // لو التطبيق مفتوح بالفعل، بنعمله focus ونوجّهه للرابط المطلوب إن أمكن
       for (const client of clientList) {
         if (client.url && 'focus' in client) {
+          if (targetUrl !== self.location.origin + '/' && 'navigate' in client) {
+            return client.navigate(targetUrl).then((navigatedClient) => (navigatedClient || client).focus());
+          }
           return client.focus();
         }
       }
-      // لو مش مفتوح، بنفتحه
+      // لو مش مفتوح، بنفتحه على الرابط المطلوب
       if (clients.openWindow) {
-        return clients.openWindow('/');
+        return clients.openWindow(targetUrl);
       }
     })
   );
 });
 
-// ===== تثبيت الـ Service Worker فوراً بدون انتظار =====
-self.addEventListener('install', (event) => {
-  console.log('[FCM SW] Service Worker installed.');
-  self.skipWaiting();
-});
-
-self.addEventListener('activate', (event) => {
-  console.log('[FCM SW] Service Worker activated.');
-  event.waitUntil(clients.claim());
+// ===== الاستماع لطلب تفعيل التحديث يدوياً عند موافقة المستخدم =====
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });

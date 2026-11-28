@@ -23,7 +23,7 @@ export default function PullToRefresh({ children, onRefresh, className = '' }) {
     const isDragging = useRef(false);
     const containerRef = useRef(null);
 
-    const handleTouchStart = (e) => {
+    const handleTouchStart = useCallback((e) => {
         if (isRefreshing) return;
         // فقط إذا كان المستخدم في أعلى الصفحة تماماً
         const scrollTop = window.scrollY || document.documentElement.scrollTop || 0;
@@ -31,7 +31,7 @@ export default function PullToRefresh({ children, onRefresh, className = '' }) {
             startY.current = e.touches[0].clientY;
             isDragging.current = true;
         }
-    };
+    }, [isRefreshing]);
 
     const handleTouchMove = useCallback((e) => {
         if (!isDragging.current || isRefreshing) return;
@@ -83,6 +83,13 @@ export default function PullToRefresh({ children, onRefresh, className = '' }) {
         }
     }, [pullDistance, onRefresh, isRefreshing]);
 
+    const handleTouchCancel = useCallback(() => {
+        if (!isDragging.current) return;
+        isDragging.current = false;
+        setPullDistance(0);
+        setHasPassedThreshold(false);
+    }, []);
+
     useEffect(() => {
         const el = containerRef.current;
         if (!el) return;
@@ -90,13 +97,15 @@ export default function PullToRefresh({ children, onRefresh, className = '' }) {
         el.addEventListener('touchstart', handleTouchStart, { passive: true });
         el.addEventListener('touchmove', handleTouchMove, { passive: true });
         el.addEventListener('touchend', handleTouchEnd);
+        el.addEventListener('touchcancel', handleTouchCancel);
 
         return () => {
             el.removeEventListener('touchstart', handleTouchStart);
             el.removeEventListener('touchmove', handleTouchMove);
             el.removeEventListener('touchend', handleTouchEnd);
+            el.removeEventListener('touchcancel', handleTouchCancel);
         };
-    }, [handleTouchMove, handleTouchEnd]);
+    }, [handleTouchStart, handleTouchMove, handleTouchEnd, handleTouchCancel]);
 
     const rotation = Math.min(360, (pullDistance / THRESHOLD) * 360);
 

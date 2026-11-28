@@ -1,18 +1,18 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { STAGE_CLASSES } from '../constants';
-import { matchArabicText } from '../utils/arabicSearch';
+import { matchArabicText, normalizeArabic } from '../utils/arabicSearch';
 import { 
   db, 
+  auth,
   doc, 
   setDoc, 
-  getDoc, 
+  updateDoc,
   collection, 
   addDoc, 
   getDocs, 
   query, 
   where, 
-  orderBy, 
   onSnapshot, 
   serverTimestamp,
   deleteDoc
@@ -37,7 +37,7 @@ import {
 } from 'lucide-react';
 
 export default function NotificationSettings({ quickSendOnly = false }) {
-  const { servant, isGeneralAdmin, isStageServant, isClassServant, authorizedClasses } = useAuth();
+  const { user, servant, isGeneralAdmin, isStageServant, isClassServant, authorizedClasses } = useAuth();
   
   // Navigation / Tabs within Settings Hub
   const [activeSubTab, setActiveSubTab] = useState(quickSendOnly ? 'send' : 'settings'); // 'settings' | 'send' | 'history'
@@ -101,22 +101,18 @@ export default function NotificationSettings({ quickSendOnly = false }) {
   // Lists fetched from DB
   const [historyList, setHistoryList] = useState([]);
 
+  const [nowTimestamp, setNowTimestamp] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNowTimestamp(Date.now()), 60000);
+    return () => clearInterval(timer);
+  }, []);
+
   const visibleHistoryList = useMemo(() => {
-    const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const oneDayAgo = new Date(nowTimestamp - 24 * 60 * 60 * 1000);
     return historyList.filter(log => !log.createdAt || log.createdAt > oneDayAgo);
-  }, [historyList]);
+  }, [historyList, nowTimestamp]);
 
   const ALL_CLASSES = useMemo(() => Object.values(STAGE_CLASSES).flat(), []);
-
-  // Setup Arabic normalization helper
-  const normalizeArabic = (str) => {
-    if (!str) return '';
-    return str
-      .replace(/[أإآا]/g, 'ا')
-      .replace(/[ىي]/g, 'ي')
-      .replace(/[ةه]/g, 'ه')
-      .trim();
-  };
 
   const myStages = useMemo(() => {
     if (isGeneralAdmin) return Object.keys(STAGE_CLASSES);
@@ -148,7 +144,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
         }
       }
     }
-    return stages.length > 0 ? stages : Object.keys(STAGE_CLASSES);
+    return stages;
   }, [servant, authorizedClasses, isGeneralAdmin]);
 
   const myClasses = useMemo(() => {
@@ -217,7 +213,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
         ]);
 
         const servants = servantsSnap.docs
-          .filter(d => d.data().status === 'approved' && d.data().isActive !== false)
+          .filter(d => d.data().status === 'approved' && d.data().isActive !== false && d.data().isDeleted !== true)
           .map(d => ({
             id: d.id,
             name: typeof d.data().name === 'object' ? d.data().name.name : d.data().name || '',
@@ -232,7 +228,9 @@ export default function NotificationSettings({ quickSendOnly = false }) {
             isServant: true
           }));
 
-        const students = studentsSnap.docs.map(d => ({
+        const students = studentsSnap.docs
+          .filter(d => d.data().isDeleted !== true)
+          .map(d => ({
           id: d.id,
           name: typeof d.data().name === 'object' ? d.data().name.name : d.data().name || '',
           phone: d.data().phone || '',
@@ -369,18 +367,18 @@ export default function NotificationSettings({ quickSendOnly = false }) {
 
     return list;
   }, [
-    isGeneralAdmin,
     isStageServant,
     isClassServant,
     allDbServants,
     allDbStudents,
     myClasses,
-    myStage,
+    myStages,
+    servant?.id,
+    editingAlertId,
     gaTargetType,
     gaServantFilter,
     gaServantClass,
     gaStudentFilter,
-    gaStudentStages,
     gaStudentClasses,
     enableAttendanceFilter,
     attendanceFilterType
@@ -416,15 +414,15 @@ export default function NotificationSettings({ quickSendOnly = false }) {
         if (alert.createdBy === servant.id) return true;
         
         // If created by stage admin of their stage
-        const isCreatorStageAdmin = creatorRole.includes('مرحله') || creatorRole.includes('مرحلة');
-        if (isCreatorStageAdmin && alert.creatorStage === servant.stage) {
+        const isCreatorStageAdmin = creatorRole.includes('مرحله') || creatorRole.includes('مرحلة') || creatorRole === 'stage_admin';
+        if (isCreatorStageAdmin && alert.creatorStage && myStages.includes(alert.creatorStage)) {
           // Hide if it targets servants
           if (alert.targetType === 'servants') return false;
           return true;
         }
         
         // If created by another servant of their class/stage
-        const myClassesNorm = (servant.myClasses || (servant.assignedClass ? [servant.assignedClass] : [])).map(c => normalizeArabic(c));
+        const myClassesNorm = myClasses.map(c => normalizeArabic(c));
         const alertClassesNorm = (alert.studentClasses || []).map(c => normalizeArabic(c));
         const hasClassOverlap = alertClassesNorm.some(c => myClassesNorm.includes(c));
         
@@ -434,7 +432,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
       
       return false;
     });
-  }, [settings.periodicAlerts, isGeneralAdmin, isStageServant, isClassServant, servant]);
+  }, [settings.periodicAlerts, isGeneralAdmin, isStageServant, isClassServant, servant, myStages, myClasses]);
 
   // Auto-select matched recipients when list changes
   useEffect(() => {
@@ -476,11 +474,56 @@ export default function NotificationSettings({ quickSendOnly = false }) {
     return () => unsub();
   }, [activeSubTab, isGeneralAdmin, servant]);
 
-  // Handle saving general settings
+  // Handle saving general settings (role-scoped to avoid overwriting other stages/classes or global switches)
   const handleSaveSettings = async () => {
     setSavingSettings(true);
     try {
-      await setDoc(doc(db, 'settings', 'notifications'), settings, { merge: true });
+      const settingsRef = doc(db, 'settings', 'notifications');
+      if (isGeneralAdmin) {
+        await setDoc(settingsRef, {
+          birthdayEnabled: Boolean(settings.birthdayEnabled),
+          birthdayTime: settings.birthdayTime || '00:00',
+          birthdayServantMessage: settings.birthdayServantMessage || '',
+          birthdayStudentMessage: settings.birthdayStudentMessage || '',
+          stageBirthdayServantMessages: settings.stageBirthdayServantMessages || {},
+          classBirthdayMessages: settings.classBirthdayMessages || {},
+        }, { merge: true });
+      } else {
+        const scopedUpdate = {};
+        if (isStageServant) {
+          myStages.forEach((st) => {
+            if (settings.stageBirthdayServantMessages && st in settings.stageBirthdayServantMessages) {
+              scopedUpdate[`stageBirthdayServantMessages.${st}`] = settings.stageBirthdayServantMessages[st];
+            }
+          });
+        }
+        myClasses.forEach((cls) => {
+          if (settings.classBirthdayMessages && cls in settings.classBirthdayMessages) {
+            scopedUpdate[`classBirthdayMessages.${cls}`] = settings.classBirthdayMessages[cls];
+          }
+        });
+
+        if (Object.keys(scopedUpdate).length === 0) {
+          showToast('لا توجد تغييرات مصرح بتحديثها لدورك الحالي.', 'error');
+          setSavingSettings(false);
+          return;
+        }
+
+        try {
+          await updateDoc(settingsRef, scopedUpdate);
+        } catch {
+          const fallbackPayload = {};
+          if (isStageServant) {
+            fallbackPayload.stageBirthdayServantMessages = Object.fromEntries(
+              myStages.map(st => [st, settings.stageBirthdayServantMessages?.[st] || ''])
+            );
+          }
+          fallbackPayload.classBirthdayMessages = Object.fromEntries(
+            myClasses.map(cls => [cls, settings.classBirthdayMessages?.[cls] || ''])
+          );
+          await setDoc(settingsRef, fallbackPayload, { merge: true });
+        }
+      }
       showToast('تم حفظ إعدادات الإشعارات بنجاح!');
     } catch (error) {
       console.error("Error saving notification settings:", error);
@@ -584,7 +627,11 @@ export default function NotificationSettings({ quickSendOnly = false }) {
         studentClasses: gaStudentClasses,
         selectedRecipients: selectedRecipients,
         enableAttendanceFilter: enableAttendanceFilter,
-        attendanceFilterType: attendanceFilterType
+        attendanceFilterType: attendanceFilterType,
+        createdBy: isGeneralAdmin ? 'admin' : (servant?.id || 'admin'),
+        creatorRole: isGeneralAdmin ? 'admin' : (isStageServant ? 'stage_admin' : (servant?.role || 'servant')),
+        creatorStage: isGeneralAdmin ? '' : myStage,
+        creatorName: servant?.name || 'غير محدد'
       };
       updatedAlerts.push(newAlert);
     } else {
@@ -646,8 +693,9 @@ export default function NotificationSettings({ quickSendOnly = false }) {
         enableAttendanceFilter: enableAttendanceFilter,
         attendanceFilterType: attendanceFilterType,
         createdBy: isGeneralAdmin ? 'admin' : (servant?.id || 'admin'),
-        creatorRole: isGeneralAdmin ? 'admin' : (servant?.role || 'admin'),
-        creatorStage: isGeneralAdmin ? '' : (servant?.stage || '')
+        creatorRole: isGeneralAdmin ? 'admin' : (isStageServant ? 'stage_admin' : (servant?.role || 'servant')),
+        creatorStage: isGeneralAdmin ? '' : myStage,
+        creatorName: servant?.name || 'غير محدد'
       };
 
       const updatedAlerts = [...(settings.periodicAlerts || []), newAlert];
@@ -723,12 +771,14 @@ export default function NotificationSettings({ quickSendOnly = false }) {
       });
       const targetTokens = [...tokenSet];
 
+      const resolvedSenderId = servant?.id || user?.uid || 'admin';
+
       if (isScheduled) {
         // جدولة الإشعار ليتم إرساله لاحقاً بواسطة الـ Server Cron Job
         const scheduledDoc = {
           title: manualTitle.trim(),
           body: manualBody.trim(),
-          senderId: servant?.id || 'admin',
+          senderId: resolvedSenderId,
           senderName: servant?.name || 'الأمين العام',
           senderRole: servant?.role || 'أمين عام',
           recipientType: (isGeneralAdmin || isStageServant) ? gaTargetType : 'students',
@@ -749,7 +799,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
         const notificationDoc = {
           title: manualTitle.trim(),
           body: manualBody.trim(),
-          senderId: servant?.id || 'admin',
+          senderId: resolvedSenderId,
           senderName: servant?.name || 'الأمين العام',
           senderRole: servant?.role || 'أمين عام',
           recipientType: (isGeneralAdmin || isStageServant) ? gaTargetType : 'students',
@@ -776,8 +826,11 @@ export default function NotificationSettings({ quickSendOnly = false }) {
               .replace(/\(name\)/g, name)
               .replace(/\{name\}/g, name)
               .replace(/\[name\]/g, name)
-              .replace(/\<name\>/g, name);
+              .replace(/<name>/g, name);
           };
+
+          const backendBaseUrl = import.meta.env.VITE_BACKEND_URL || 'https://server-ochre-one-17.vercel.app';
+          const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '';
 
           for (const recipient of targetRecipients) {
             const recipientTokens = [];
@@ -793,13 +846,17 @@ export default function NotificationSettings({ quickSendOnly = false }) {
             for (const targetToken of recipientTokens) {
               try {
                 console.log(`[FCM Send] Sending personalized notification to: ${recipient.name} (${targetToken.substring(0, 10)}...)`);
-                const response = await fetch('https://server-ochre-one-17.vercel.app/api/send-notification', {
+                const response = await fetch(`${backendBaseUrl}/api/send-notification`, {
                   method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
+                  headers: {
+                    'Content-Type': 'application/json',
+                    ...(idToken ? { Authorization: `Bearer ${idToken}` } : {})
+                  },
                   body: JSON.stringify({ 
                     token: targetToken,
                     title: pTitle,
-                    body: pBody
+                    body: pBody,
+                    senderId: resolvedSenderId
                   })
                 });
                 const data = await response.json();
@@ -953,21 +1010,21 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                 {/* Form Input fields */}
                 <div className="lg:col-span-2 bg-white dark:bg-[#1e293b] p-6 rounded-3xl shadow-md border border-slate-100 dark:border-slate-800 transition-colors duration-300 flex flex-col justify-between">
                   <div className="space-y-4">
-                    <div className="flex items-center gap-2 pb-3 border-b border-slate-150 dark:border-slate-800">
+                    <div className="flex items-center gap-2 pb-3 border-b border-slate-200 dark:border-slate-800">
                       <Edit size={18} className="text-indigo-500" />
                       <h3 className="font-black text-lg text-slate-800 dark:text-white">تعديل التنبيه الدوري 📝</h3>
                     </div>
 
                     {/* Day & Time Scheduler Card */}
-                    <div className="p-3 bg-indigo-50/30 dark:bg-[#0f172a]/40 rounded-2xl border border-indigo-150/40 dark:border-slate-800/85 space-y-3">
+                    <div className="p-3 bg-indigo-50/30 dark:bg-[#0f172a]/40 rounded-2xl border border-indigo-200/40 dark:border-slate-800/85 space-y-3">
                       {/* Day Selector */}
                       <div>
-                        <label className="block text-slate-500 dark:text-slate-450 text-xs font-bold mb-1.5">أيام الإرسال الدورية:</label>
+                        <label className="block text-slate-500 dark:text-slate-400 text-xs font-bold mb-1.5">أيام الإرسال الدورية:</label>
                         <div className="grid grid-cols-4 gap-2">
                           {['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'].map(day => {
                             const isChecked = alertDays.includes(day);
                             return (
-                              <label key={day} className="flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-350 cursor-pointer">
+                              <label key={day} className="flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-300 cursor-pointer">
                                 <input
                                   type="checkbox"
                                   checked={isChecked}
@@ -989,7 +1046,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
 
                       {/* Time Selector */}
                       <div>
-                        <label className="block text-slate-500 dark:text-slate-450 text-xs font-bold mb-1.5">وقت الإرسال الدقيق:</label>
+                        <label className="block text-slate-500 dark:text-slate-400 text-xs font-bold mb-1.5">وقت الإرسال الدقيق:</label>
                         <input 
                           type="time" 
                           className="w-full py-2 px-3 bg-white dark:bg-[#0f172a] text-slate-800 dark:text-white border border-slate-200 dark:border-slate-800 focus:ring-2 focus:ring-indigo-500 rounded-lg text-sm font-bold"
@@ -1024,7 +1081,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                       {/* Servants Filter Section */}
                       {(isGeneralAdmin || isStageServant) && (gaTargetType === 'servants' || gaTargetType === 'both') && (
                         <div className="p-3 bg-indigo-50/50 dark:bg-indigo-950/20 rounded-2xl border border-indigo-100/50 dark:border-indigo-900/30 space-y-2">
-                          <label className="block text-indigo-700 dark:text-indigo-455 text-xs font-black">تحديد الخدام المستهدفين</label>
+                          <label className="block text-indigo-700 dark:text-indigo-400 text-xs font-black">تحديد الخدام المستهدفين</label>
                           <select
                             className="w-full py-2 px-3 bg-white dark:bg-[#0f172a] text-slate-800 dark:text-white border border-slate-200 dark:border-slate-800 focus:ring-1 focus:ring-indigo-500 rounded-lg text-sm cursor-pointer"
                             value={gaServantFilter}
@@ -1038,7 +1095,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
 
                           {gaServantFilter === 'specificClass' && (
                             <select
-                              className="w-full py-2 px-3 bg-white dark:bg-[#0f172a] text-slate-800 dark:text-white border border-slate-200 dark:border-slate-800 focus:ring-1 focus:ring-indigo-500 rounded-lg text-sm mt-2 cursor-pointer font-bold text-slate-700 dark:text-slate-350"
+                              className="w-full py-2 px-3 bg-white dark:bg-[#0f172a] text-slate-800 dark:text-white border border-slate-200 dark:border-slate-800 focus:ring-1 focus:ring-indigo-500 rounded-lg text-sm mt-2 cursor-pointer font-bold text-slate-700 dark:text-slate-300"
                               value={gaServantClass}
                               onChange={(e) => setGaServantClass(e.target.value)}
                             >
@@ -1054,7 +1111,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                       {/* Students Filter Section */}
                       {(gaTargetType === 'students' || gaTargetType === 'both') && (
                         <div className="p-3 bg-teal-50/50 dark:bg-teal-950/20 rounded-2xl border border-teal-100/50 dark:border-teal-900/30 space-y-2">
-                          <label className="block text-teal-700 dark:text-teal-450 text-xs font-black">تحديد المخدومين المستهدفين</label>
+                          <label className="block text-teal-700 dark:text-teal-400 text-xs font-black">تحديد المخدومين المستهدفين</label>
                           <select
                             className="w-full py-2 px-3 bg-white dark:bg-[#0f172a] text-slate-800 dark:text-white border border-slate-200 dark:border-slate-800 focus:ring-1 focus:ring-[#271e48] rounded-lg text-sm cursor-pointer mb-2"
                             value={gaStudentFilter}
@@ -1068,7 +1125,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                             <div className="space-y-3 pt-2">
                               {/* Stage Checkboxes */}
                               <div>
-                                <span className="block text-xs text-slate-450 font-bold mb-1.5">اختر المراحل المستهدفة:</span>
+                                <span className="block text-xs text-slate-400 font-bold mb-1.5">اختر المراحل المستهدفة:</span>
                                 <div className="flex flex-wrap gap-3">
                                   {['ابتدائي', 'اعدادي', 'ثانوي'].map(stg => {
                                     const isDisabled = !isGeneralAdmin && !myStages.includes(stg);
@@ -1077,7 +1134,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                                     if (isDisabled && !isGeneralAdmin) return null;
                                     
                                     return (
-                                      <label key={stg} className="flex items-center gap-1.5 text-sm font-bold text-slate-700 dark:text-slate-350 cursor-pointer">
+                                      <label key={stg} className="flex items-center gap-1.5 text-sm font-bold text-slate-700 dark:text-slate-300 cursor-pointer">
                                         <input
                                           type="checkbox"
                                           checked={isChecked}
@@ -1109,7 +1166,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                               {gaStudentStages.length > 0 && (
                                 <div className="pt-2 border-t border-slate-100 dark:border-slate-800/60">
                                   <div className="flex items-center justify-between mb-2">
-                                    <span className="block text-xs text-slate-455 font-bold">اختر الفصول المستهدفة:</span>
+                                    <span className="block text-xs text-slate-400 font-bold">اختر الفصول المستهدفة:</span>
                                     <button
                                       type="button"
                                       onClick={() => {
@@ -1134,7 +1191,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                                     </button>
                                   </div>
                                   
-                                  <div className="grid grid-cols-2 gap-2 bg-slate-50 dark:bg-[#0f172a]/50 p-2.5 rounded-xl max-h-40 overflow-y-auto border border-slate-150 dark:border-slate-800/40">
+                                  <div className="grid grid-cols-2 gap-2 bg-slate-50 dark:bg-[#0f172a]/50 p-2.5 rounded-xl max-h-40 overflow-y-auto border border-slate-200 dark:border-slate-800/40">
                                     {gaStudentStages.map(stg => {
                                       const stageClasses = STAGE_CLASSES[stg] || [];
                                       const filteredClasses = isGeneralAdmin 
@@ -1175,7 +1232,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                          <label className="flex items-center gap-2 cursor-pointer select-none text-xs font-black text-amber-700 dark:text-amber-400">
                            <input
                              type="checkbox"
-                             className="w-3.5 h-3.5 rounded text-amber-600 border-slate-350 focus:ring-amber-500"
+                             className="w-3.5 h-3.5 rounded text-amber-600 border-slate-300 focus:ring-amber-500"
                              checked={enableAttendanceFilter}
                              onChange={(e) => setEnableAttendanceFilter(e.target.checked)}
                            />
@@ -1198,7 +1255,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                     </div>
 
                     <div>
-                      <label className="block text-slate-500 dark:text-slate-450 text-sm font-bold mb-1.5 font-sans">عنوان الإشعار الدوري</label>
+                      <label className="block text-slate-500 dark:text-slate-400 text-sm font-bold mb-1.5 font-sans">عنوان الإشعار الدوري</label>
                       <input 
                         type="text" 
                         placeholder="أدخل عنواناً واضحاً للتنبيه"
@@ -1209,7 +1266,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                     </div>
 
                     <div>
-                      <label className="block text-slate-500 dark:text-slate-450 text-sm font-bold mb-1.5 font-sans">محتوى الرسالة</label>
+                      <label className="block text-slate-500 dark:text-slate-400 text-sm font-bold mb-1.5 font-sans">محتوى الرسالة</label>
                       <textarea
                         rows={5}
                         placeholder="اكتب هنا نص الرسالة الدوري..."
@@ -1231,7 +1288,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                   <div className="flex gap-3 mt-6">
                     <button
                       onClick={handleCancelEdit}
-                      className="flex-1 flex items-center justify-center gap-1.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-350 py-3.5 rounded-xl font-black text-base transition-all border-none cursor-pointer"
+                      className="flex-1 flex items-center justify-center gap-1.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 py-3.5 rounded-xl font-black text-base transition-all border-none cursor-pointer"
                     >
                       إلغاء
                     </button>
@@ -1248,7 +1305,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
 
                 {/* Right Columns: Recipients List Selection */}
                 <div className="lg:col-span-1 bg-white dark:bg-[#1e293b] p-6 rounded-3xl shadow-md border border-slate-100 dark:border-slate-800 flex flex-col">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-150 dark:border-slate-800 mb-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800 mb-4">
                     <div className="flex items-center gap-2.5">
                       <div className="p-2 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-600 dark:text-indigo-400 rounded-xl">
                         <UserCheck size={20} />
@@ -1286,7 +1343,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                         <label className="flex items-center gap-2.5 cursor-pointer select-none">
                           <input
                             type="checkbox"
-                            className="w-4 h-4 rounded text-indigo-600 border-slate-350 focus:ring-indigo-500 dark:border-slate-700"
+                            className="w-4 h-4 rounded text-indigo-600 border-slate-300 focus:ring-indigo-500 dark:border-slate-700"
                             checked={filteredRecipients.length > 0 && selectedRecipients.length === filteredRecipients.length}
                             onChange={(e) => handleSelectAll(e.target.checked)}
                             disabled={filteredRecipients.length === 0}
@@ -1358,7 +1415,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                   <div>
                     <div className="flex items-center justify-between pb-4 border-b border-slate-100 dark:border-slate-800 mb-6">
                       <div className="flex items-center gap-2.5">
-                        <div className="p-2 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-600 dark:text-indigo-450 rounded-xl">
+                        <div className="p-2 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-600 dark:text-indigo-400 rounded-xl">
                           <CalendarDays size={22} />
                         </div>
                         <div>
@@ -1380,18 +1437,18 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                           filteredPeriodicAlerts.map(alert => (
                             <div 
                               key={alert.id}
-                              className="p-3 bg-slate-50 dark:bg-[#0f172a]/40 rounded-2xl border border-slate-150 dark:border-slate-800/80 flex flex-col gap-2 relative overflow-hidden group transition-all"
+                              className="p-3 bg-slate-50 dark:bg-[#0f172a]/40 rounded-2xl border border-slate-200 dark:border-slate-800/80 flex flex-col gap-2 relative overflow-hidden group transition-all"
                             >
                               <div className="flex items-center justify-between gap-4">
                                 <div className="flex items-center gap-2">
-                                  <div className={`p-1.5 rounded-lg ${alert.enabled ? 'bg-indigo-500/10 text-indigo-500' : 'bg-slate-200 dark:bg-slate-800 text-slate-450'}`}>
+                                  <div className={`p-1.5 rounded-lg ${alert.enabled ? 'bg-indigo-500/10 text-indigo-500' : 'bg-slate-200 dark:bg-slate-800 text-slate-400'}`}>
                                     <Bell size={14} className={alert.enabled ? "animate-swing" : ""} />
                                   </div>
                                   <div>
                                     <span className="block text-[11px] font-black text-slate-700 dark:text-slate-200">
                                       {alert.title ? `${alert.title} - ` : ''}كل يوم: {alert.days?.join('، ')}
                                     </span>
-                                    <span className="block text-[9px] font-bold text-slate-400 dark:text-slate-550 mt-0.5">
+                                    <span className="block text-[9px] font-bold text-slate-400 dark:text-slate-500 mt-0.5">
                                       الساعة {alert.time} ({alert.targetType === 'servants' ? 'الخدام' : 'المخدومين'})
                                     </span>
                                   </div>
@@ -1419,7 +1476,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
 
                                   <button
                                     onClick={() => handleDeleteAlert(alert.id)}
-                                    className="p-1 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-450 hover:text-rose-600 rounded-lg cursor-pointer border-none bg-transparent"
+                                    className="p-1 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-rose-600 rounded-lg cursor-pointer border-none bg-transparent"
                                     title="حذف"
                                   >
                                     <Trash2 size={14} />
@@ -1427,7 +1484,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                                 </div>
                               </div>
 
-                              <p className="text-xs text-slate-500 dark:text-slate-350 bg-white dark:bg-[#0f172a] p-2.5 rounded-xl border border-slate-100 dark:border-slate-800/40 leading-relaxed font-semibold whitespace-pre-line text-right">
+                              <p className="text-xs text-slate-500 dark:text-slate-300 bg-white dark:bg-[#0f172a] p-2.5 rounded-xl border border-slate-100 dark:border-slate-800/40 leading-relaxed font-semibold whitespace-pre-line text-right">
                                 {alert.message}
                               </p>
                               {alert.creatorName && (
@@ -1476,7 +1533,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                   </div>
 
                   <div className="space-y-5">
-                    <div className="bg-slate-50 dark:bg-[#0f172a] p-3 rounded-2xl border border-slate-100 dark:border-slate-800 text-l text-slate-500 dark:text-white flex items-start gap-2">
+                    <div className="bg-slate-50 dark:bg-[#0f172a] p-3 rounded-2xl border border-slate-100 dark:border-slate-800 text-sm text-slate-500 dark:text-white flex items-start gap-2">
                       <Sparkles size={16} className="text-amber-500 shrink-0 mt-0.5" />
                       <span>يعمل النظام تلقائياً عبر جدولة Cloud Function يومياً في تمام الساعة <b>12:00 AM (منتصف الليل)</b> لمطابقة تواريخ الميلاد وإرسال النصوص التالية. استخدم الرمز <code>{"{name}"}</code> لطباعة اسم الشخص تلقائياً.</span>
                     </div>
@@ -1626,7 +1683,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                         <div className="space-y-4 max-h-[350px] overflow-y-auto pr-1">
                           {(STAGE_CLASSES[birthdayStudentStageTab] || []).map(className => (
                             <div key={className} className="bg-slate-50/50 dark:bg-slate-900/20 p-3 rounded-2xl border border-slate-100 dark:border-slate-800/40">
-                              <label className="block text-slate-600 dark:text-slate-350 text-xs font-bold mb-1">
+                              <label className="block text-slate-600 dark:text-slate-300 text-xs font-bold mb-1">
                                 {className}
                               </label>
                               <textarea
@@ -1657,7 +1714,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                           <p className="text-xs text-slate-400 mb-1">الرسائل المخصصة لفصول مرحلة {myStage} تحت مسؤوليتك.</p>
                           {myClasses.map(className => (
                             <div key={className} className="bg-slate-50/50 dark:bg-slate-900/20 p-3 rounded-2xl border border-slate-100 dark:border-slate-800/40">
-                              <label className="block text-slate-600 dark:text-slate-350 text-xs font-bold mb-1">
+                              <label className="block text-slate-600 dark:text-slate-300 text-xs font-bold mb-1">
                                 {className}
                               </label>
                               <textarea
@@ -1688,7 +1745,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                           <p className="text-xs text-slate-400 mb-1">الرسائل المخصصة لفصولك.</p>
                           {myClasses.map(className => (
                             <div key={className} className="bg-slate-50/50 dark:bg-slate-900/20 p-3 rounded-2xl border border-slate-100 dark:border-slate-800/40">
-                              <label className="block text-slate-600 dark:text-slate-350 text-xs font-bold mb-1">
+                              <label className="block text-slate-600 dark:text-slate-300 text-xs font-bold mb-1">
                                 {className}
                               </label>
                               <textarea
@@ -1741,7 +1798,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
               {/* Form Input fields */}
               <div className="lg:col-span-2 bg-white dark:bg-[#1e293b] p-6 rounded-3xl shadow-md border border-slate-100 dark:border-slate-800 transition-colors duration-300 flex flex-col justify-between">
                 <div className="space-y-4">
-                  <div className="flex items-center gap-2 pb-3 border-b border-slate-150 dark:border-slate-800">
+                  <div className="flex items-center gap-2 pb-3 border-b border-slate-200 dark:border-slate-800">
                     <Send size={18} className="text-teal-500" />
                     <h3 className="font-black text-lg text-slate-800 dark:text-white">تفاصيل الإشعار</h3>
                   </div>
@@ -1771,7 +1828,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                     {/* Servants Filter Section */}
                     {(isGeneralAdmin || isStageServant) && (gaTargetType === 'servants' || gaTargetType === 'both') && (
                       <div className="p-3 bg-indigo-50/50 dark:bg-indigo-950/20 rounded-2xl border border-indigo-100/50 dark:border-indigo-900/30 space-y-2">
-                        <label className="block text-indigo-700 dark:text-indigo-455 text-xs font-black">تحديد الخدام المستهدفين</label>
+                        <label className="block text-indigo-700 dark:text-indigo-400 text-xs font-black">تحديد الخدام المستهدفين</label>
                         <select
                           className="w-full py-2 px-3 bg-white dark:bg-[#0f172a] text-slate-800 dark:text-white border border-slate-200 dark:border-slate-800 focus:ring-1 focus:ring-[#271e48] rounded-lg text-sm cursor-pointer"
                           value={gaServantFilter}
@@ -1785,7 +1842,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
 
                         {gaServantFilter === 'specificClass' && (
                           <select
-                            className="w-full py-2 px-3 bg-white dark:bg-[#0f172a] text-slate-800 dark:text-white border border-slate-200 dark:border-slate-800 focus:ring-1 focus:ring-[#271e48] rounded-lg text-sm mt-2 cursor-pointer font-bold text-slate-700 dark:text-slate-350"
+                            className="w-full py-2 px-3 bg-white dark:bg-[#0f172a] text-slate-800 dark:text-white border border-slate-200 dark:border-slate-800 focus:ring-1 focus:ring-[#271e48] rounded-lg text-sm mt-2 cursor-pointer font-bold text-slate-700 dark:text-slate-300"
                             value={gaServantClass}
                             onChange={(e) => setGaServantClass(e.target.value)}
                           >
@@ -1801,7 +1858,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                     {/* Students Filter Section */}
                     {(gaTargetType === 'students' || gaTargetType === 'both') && (
                       <div className="p-3 bg-teal-50/50 dark:bg-teal-950/20 rounded-2xl border border-teal-100/50 dark:border-teal-900/30 space-y-2">
-                        <label className="block text-teal-700 dark:text-teal-450 text-xs font-black">تحديد المخدومين المستهدفين</label>
+                        <label className="block text-teal-700 dark:text-teal-400 text-xs font-black">تحديد المخدومين المستهدفين</label>
                         <select
                           className="w-full py-2 px-3 bg-white dark:bg-[#0f172a] text-slate-800 dark:text-white border border-slate-200 dark:border-slate-800 focus:ring-1 focus:ring-[#271e48] rounded-lg text-sm cursor-pointer mb-2"
                           value={gaStudentFilter}
@@ -1881,7 +1938,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                                   </button>
                                 </div>
                                 
-                                <div className="grid grid-cols-2 gap-2 bg-slate-50 dark:bg-[#0f172a]/50 p-2.5 rounded-xl max-h-40 overflow-y-auto border border-slate-150 dark:border-slate-800/40">
+                                <div className="grid grid-cols-2 gap-2 bg-slate-50 dark:bg-[#0f172a]/50 p-2.5 rounded-xl max-h-40 overflow-y-auto border border-slate-200 dark:border-slate-800/40">
                                   {gaStudentStages.map(stg => {
                                     const stageClasses = STAGE_CLASSES[stg] || [];
                                     const filteredClasses = isGeneralAdmin 
@@ -1920,7 +1977,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                           <label className="flex items-center gap-2 cursor-pointer select-none text-xs font-black text-amber-700 dark:text-amber-400">
                             <input
                               type="checkbox"
-                              className="w-3.5 h-3.5 rounded text-amber-600 border-slate-350 focus:ring-amber-500"
+                              className="w-3.5 h-3.5 rounded text-amber-600 border-slate-300 focus:ring-amber-500"
                               checked={enableAttendanceFilter}
                               onChange={(e) => setEnableAttendanceFilter(e.target.checked)}
                             />
@@ -1944,17 +2001,70 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                     )}
                   </div>
 
-                  {/* Periodic Checkbox Toggle */}
-                  <div className="p-3 bg-slate-50 dark:bg-[#0f172a] rounded-2xl border border-slate-150 dark:border-slate-800 space-y-3">
-                    <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                  {/* Schedule Mode: Immediate vs One-Time Scheduled vs Periodic */}
+                  <div className="p-3 bg-slate-50 dark:bg-[#0f172a] rounded-2xl border border-slate-200 dark:border-slate-800 space-y-3">
+                    {!isPeriodic && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setPublishType('now')}
+                          className={`py-2 px-3 rounded-xl text-xs font-black transition-all cursor-pointer border ${
+                            publishType === 'now'
+                              ? 'bg-teal-600 text-white border-teal-600 shadow-sm'
+                              : 'bg-white dark:bg-[#1e293b] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          إرسال فوري الآن ⚡
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPublishType('custom')}
+                          className={`py-2 px-3 rounded-xl text-xs font-black transition-all cursor-pointer border ${
+                            publishType === 'custom'
+                              ? 'bg-amber-600 text-white border-amber-600 shadow-sm'
+                              : 'bg-white dark:bg-[#1e293b] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          جدولة لمرة واحدة 📅
+                        </button>
+                      </div>
+                    )}
+
+                    {!isPeriodic && publishType === 'custom' && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-slate-200 dark:border-slate-800 animate-in fade-in duration-200">
+                        <div>
+                          <label className="block text-slate-500 dark:text-slate-300 text-xs font-bold mb-1">تاريخ النشر:</label>
+                          <input
+                            type="date"
+                            value={publishDate}
+                            onChange={(e) => setPublishDate(e.target.value)}
+                            className="w-full py-2 px-3 bg-white dark:bg-[#1e293b] text-slate-800 dark:text-white border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-bold"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-slate-500 dark:text-slate-300 text-xs font-bold mb-1">وقت النشر:</label>
+                          <input
+                            type="time"
+                            value={publishTime}
+                            onChange={(e) => setPublishTime(e.target.value)}
+                            className="w-full py-2 px-3 bg-white dark:bg-[#1e293b] text-slate-800 dark:text-white border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-bold"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <label className="flex items-center gap-2.5 cursor-pointer select-none pt-1">
                       <input
                         type="checkbox"
-                        className="w-4 h-4 rounded text-teal-600 border-slate-350 focus:ring-teal-500 dark:border-slate-700"
+                        className="w-4 h-4 rounded text-teal-600 border-slate-300 focus:ring-teal-500 dark:border-slate-700"
                         checked={isPeriodic}
                         onChange={(e) => {
                           setIsPeriodic(e.target.checked);
-                          if (e.target.checked && alertDays.length === 0) {
-                            setAlertDays(['الجمعة']); // default day
+                          if (e.target.checked) {
+                            setPublishType('now');
+                            if (alertDays.length === 0) {
+                              setAlertDays(['الجمعة']); // default day
+                            }
                           }
                         }}
                       />
@@ -1981,7 +2091,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                                         setAlertDays(prev => prev.filter(d => d !== day));
                                       }
                                     }}
-                                    className="rounded text-teal-650 focus:ring-teal-500 w-3.5 h-3.5"
+                                    className="rounded text-teal-600 focus:ring-teal-500 w-3.5 h-3.5"
                                   />
                                   <span>{day}</span>
                                 </label>
@@ -1995,7 +2105,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                           <label className="block text-slate-500 dark:text-white text-xs font-bold mb-1.5">وقت الإرسال الدقيق:</label>
                           <input 
                             type="time" 
-                            className="w-full py-2 px-3 bg-white dark:bg-[#0f172a] text-slate-800 dark:text-white border border-slate-200 dark:border-whit focus:ring-2 focus:ring-teal-500 rounded-lg text-sm font-bold"
+                            className="w-full py-2 px-3 bg-white dark:bg-[#0f172a] text-slate-800 dark:text-white border border-slate-200 dark:border-white focus:ring-2 focus:ring-teal-500 rounded-lg text-sm font-bold"
                             value={alertTime}
                             onChange={(e) => setAlertTime(e.target.value)}
                           />
@@ -2057,7 +2167,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
 
               {/* Recipients List Selection */}
               <div className="lg:col-span-1 bg-white dark:bg-[#1e293b] p-6 rounded-3xl shadow-md border border-slate-100 dark:border-slate-800 transition-colors duration-300 flex flex-col">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-150 dark:border-slate-800 mb-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800 mb-4">
                   <div className="flex items-center gap-2.5">
                     <div className="p-2 bg-teal-50 dark:bg-teal-950/40 text-teal-600 dark:text-teal-400 rounded-xl">
                       {isGeneralAdmin || isStageServant ? <UserCheck size={20} /> : <Users size={20} />}
@@ -2095,20 +2205,20 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                       <label className="flex items-center gap-2.5 cursor-pointer select-none">
                         <input
                           type="checkbox"
-                          className="w-4 h-4 rounded text-teal-600 border-slate-350 focus:ring-teal-500 dark:border-slate-700"
+                          className="w-4 h-4 rounded text-teal-600 border-slate-300 focus:ring-teal-500 dark:border-slate-700"
                           checked={filteredRecipients.length > 0 && selectedRecipients.length === filteredRecipients.length}
                           onChange={(e) => handleSelectAll(e.target.checked)}
                           disabled={filteredRecipients.length === 0}
                         />
                         <span className="text-xs font-black text-slate-700 dark:text-slate-300">تحديد الكل ({filteredRecipients.length})</span>
                       </label>
-                      <span className="text-xs text-slate-450 dark:text-slate-400">محدد حالياً: {selectedRecipients.length} مستلم</span>
+                      <span className="text-xs text-slate-400 dark:text-slate-400">محدد حالياً: {selectedRecipients.length} مستلم</span>
                     </div>
 
                     {/* Checkbox Grid */}
                     <div className="flex-1 max-h-[350px] overflow-y-auto pr-1 space-y-2">
                       {filteredRecipients.length === 0 ? (
-                        <div className="text-center py-12 text-slate-450 dark:text-slate-500 text-xs">
+                        <div className="text-center py-12 text-slate-400 dark:text-slate-500 text-xs">
                           لا توجد نتائج مطابقة لبحثك في النطاق المسموح.
                         </div>
                       ) : (
@@ -2163,7 +2273,7 @@ export default function NotificationSettings({ quickSendOnly = false }) {
           {/* TAB 3: History logs */}
           {activeSubTab === 'history' && (
             <div className="bg-white dark:bg-[#1e293b] p-6 rounded-3xl shadow-md border border-slate-100 dark:border-slate-800 transition-colors duration-300">
-              <div className="flex items-center gap-2.5 pb-4 border-b border-slate-150 dark:border-slate-800 mb-6">
+              <div className="flex items-center gap-2.5 pb-4 border-b border-slate-200 dark:border-slate-800 mb-6">
                 <div className="p-2 bg-violet-50 dark:bg-violet-950/40 text-violet-600 dark:text-violet-400 rounded-xl">
                   <History size={20} />
                 </div>
@@ -2195,11 +2305,11 @@ export default function NotificationSettings({ quickSendOnly = false }) {
                               تم البث 📣
                             </span>
                           )}
-                          <span className="text-xs text-slate-450 dark:text-slate-400">
+                          <span className="text-xs text-slate-400 dark:text-slate-400">
                             أنشئ في: {log.createdAt.toLocaleString('ar-EG', { dateStyle: 'medium', timeStyle: 'short' })}
                           </span>
                         </div>
-                        <h4 className="font-black text-l text-[#271e48] dark:text-white">{log.title}</h4>
+                        <h4 className="font-black text-lg text-[#271e48] dark:text-white">{log.title}</h4>
                         <p className="text-lg text-slate-600 dark:text-white leading-relaxed max-w-2xl">{log.body}</p>
                       </div>
 

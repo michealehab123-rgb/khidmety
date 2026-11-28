@@ -1,5 +1,5 @@
-import { lazy, Suspense, useEffect, useRef } from 'react';
-import { BrowserRouter, Routes, Route, Navigate, useNavigate } from 'react-router-dom';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { BrowserRouter, Routes, Route, Navigate, useNavigate, useLocation } from 'react-router-dom';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { queryClient } from './lib/queryClient';
 import { AppUpdateProvider } from './context/AppUpdateContext';
@@ -11,6 +11,7 @@ import OfflineBanner from './components/OfflineBanner';
 import MobileNativeBridge from './components/MobileNativeBridge';
 import ErrorBoundary from './components/ErrorBoundary';
 import { initOfflineQueueListener } from './services/offlineQueue';
+import ServantActivityGuardModal from './components/modals/ServantActivityGuardModal';
 
 // ── دالة ذكية لتحميل الصفحات الكسولة مع إعادة المحاولة التلقائية والتحديث عند انقطاع الاتصال أو تحديث السيرفر ──
 function lazyWithRetry(componentImport) {
@@ -51,6 +52,7 @@ const Cart             = lazyWithRetry(() => import('./pages/Cart'));
 // ── Servant Portal ───────────────────────────────────────────────────────────
 const ServantDashboard     = lazyWithRetry(() => import('./pages/ServantDashboard'));
 const ServantProfile       = lazyWithRetry(() => import('./pages/ServantProfile'));
+const ServantFollowUpReport = lazyWithRetry(() => import('./pages/ServantFollowUpReport'));
 const AdminAttendance      = lazyWithRetry(() => import('./pages/AdminAttendance'));
 const Visitation           = lazyWithRetry(() => import('./pages/Visitation'));
 const AdminOrders          = lazyWithRetry(() => import('./pages/AdminOrders'));
@@ -75,7 +77,7 @@ const Events        = lazyWithRetry(() => import('./pages/Events'));
 
 // ── استيرادات الفايربيز الخاصة بالإشعارات ────────────────────────────────────────
 import { isSupported as isMessagingSupported, getMessaging, getToken } from 'firebase/messaging';
-import { db, doc, updateDoc, arrayUnion, arrayRemove, deleteField, setDoc, getDoc } from './firebase';
+import { db, doc, updateDoc, deleteField, getDoc } from './firebase';
 
 // ── Loading Spinner أثناء تحميل الصفحة الكسولة ───────────────────────────────
 function PageLoader() {
@@ -96,7 +98,8 @@ function RootRedirect() {
     if (loading || servant === undefined) return;
 
     const isRemembered = localStorage.getItem('rememberMe') === 'true' || localStorage.getItem('remember_me') === 'true';
-    if (isRemembered) {
+    const hasActiveSession = isRemembered || sessionStorage.getItem('tempSessionActive') === 'true';
+    if (hasActiveSession) {
       if (isGeneralAdmin) {
         navigate('/admin', { replace: true });
         return;
@@ -127,17 +130,25 @@ function RootRedirect() {
 function NotificationTracker() {
   const { 
     loading, 
-    user, 
+    user,
     servant, 
     student, 
     isGeneralAdmin, 
     isStageServant, 
     isClassServant, 
     isServant, 
-    isStudent 
+    isStudent,
+    isParent
   } = useAuth();
 
   const lastRegisteredUserId = useRef(null);
+  const [onlineTick, setOnlineTick] = useState(0);
+
+  useEffect(() => {
+    const handleOnline = () => setOnlineTick((t) => t + 1);
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, []);
 
   useEffect(() => {
     const pending = localStorage.getItem('pendingTokenRemoval');
@@ -174,83 +185,53 @@ function NotificationTracker() {
       console.log('[FCM Tracker] Device is offline, skipping notification registration.');
       return;
     }
-    console.log('[FCM Tracker] Triggered. Loading:', loading, 'User:', user?.uid, 'Servant:', servant?.id, 'Student:', student?.id);
-    
-    if (loading || servant === undefined) {
-      console.log('[FCM Tracker] Auth state is loading or servant is undefined, skipping...');
+
+    if (loading || servant === undefined || isParent) {
       return;
     }
 
-    // فحص شامل وذكي جداً للامساك بالـ ID تحت أي مسمى جوة الـ Context
-    const currentUserId = 
-      user?.uid || 
-      user?.id || 
-      servant?.id || 
-      servant?.uid || 
-      student?.id ||
-      student?.uid;
+    let collectionName = '';
+    let currentUserId = null;
 
-    console.log('[FCM Tracker] Resolved currentUserId:', currentUserId);
+    if (isStudent && student?.id) {
+      collectionName = 'students';
+      currentUserId = student.id;
+    } else if ((isGeneralAdmin || isStageServant || isClassServant || isServant) && (servant?.id || user?.uid)) {
+      collectionName = 'servants';
+      currentUserId = servant?.id || user?.uid;
+    }
 
-    if (!currentUserId) {
-      console.log('[FCM Tracker] No active user ID found, resetting flag and skipping...');
+    if (!currentUserId || !collectionName) {
       lastRegisteredUserId.current = null;
       return;
     }
 
     // تحقق من خيار "تذكرني" - لا نسجل توكن الإشعارات إلا إذا تم تفعيل تذكرني
-    const isRemembered = localStorage.getItem('rememberMe') === 'true';
+    const isRemembered = localStorage.getItem('rememberMe') === 'true' || localStorage.getItem('remember_me') === 'true';
     if (!isRemembered) {
       console.log('[FCM Tracker] rememberMe is false/null. Skipping token registration.');
       return;
     }
 
     if (lastRegisteredUserId.current === currentUserId) {
-      console.log('[FCM Tracker] Token already registered for this user ID, skipping...');
       return;
     }
 
-    // تحديد الجدول بناءً على الصلاحيات أو الإيميل/الكود المتاح
-    let collectionName = '';
-    if (isGeneralAdmin || isStageServant || isClassServant || isServant) {
-      collectionName = 'servants';
-    } else if (isStudent) {
-      collectionName = 'students';
-    } else {
-      // Fallback هندسي ذكي جداً: لو المتغيرات مجتش، نفتش في بيانات الحساب نفسه
-      const targetUser = user || servant || student;
-      if (targetUser?.email && targetUser.email.includes('church.com')) {
-        collectionName = 'servants';
-      } else if (targetUser?.code) {
-        collectionName = 'students';
+    isMessagingSupported().then((supported) => {
+      if (!supported) {
+        console.log('[FCM Tracker] Messaging not supported in this browser context.');
+        return;
       }
-    }
+      try {
+        const messaging = getMessaging();
+        console.log('[FCM Tracker] Requesting notification permission...');
 
-    console.log('[FCM Tracker] Resolved collectionName:', collectionName);
-
-    if (collectionName && currentUserId) {
-      isMessagingSupported().then((supported) => {
-        if (!supported) {
-          console.log('[FCM Tracker] Messaging not supported in this browser context.');
-          return;
-        }
-        try {
-          const messaging = getMessaging();
-          console.log('[FCM Tracker] Requesting notification permission...');
-        
         Notification.requestPermission().then((permission) => {
           console.log('[FCM Tracker] Notification permission result:', permission);
           if (permission === 'granted') {
-            // ✅ نستخدم الـ SW اللي اتسجل بالفعل في main.jsx (firebase-messaging-sw.js)
-            // مش بنسجله تاني عشان منسببش تعارض
             if ('serviceWorker' in navigator) {
-              console.log('[FCM Tracker] Waiting for existing firebase SW to be ready...');
-              
-              // نستنى الـ SW اللي اتسجل مسبقاً في main.jsx
               navigator.serviceWorker.ready
                 .then((registration) => {
-                  console.log('[FCM Tracker] SW ready. Controller:', registration.active?.scriptURL);
-                  
                   const activeWorker = registration.active || registration.waiting || registration.installing;
                   const swUrl = activeWorker?.scriptURL || '';
                   if (!swUrl.includes('sw.js') && !swUrl.includes('firebase-messaging-sw')) {
@@ -261,7 +242,6 @@ function NotificationTracker() {
                   return registration;
                 })
                 .then((registration) => {
-                  console.log('[FCM Tracker] Requesting FCM Token with VAPID key...');
                   return getToken(messaging, { 
                     vapidKey: 'BDnkjGySbQVnoSQXpcJB5YafONwklqK5edNUoEuyTJqOdYz2PvQby40zDrT5303ukwxwa_sIBDUqLZ43LUE6L-g',
                     serviceWorkerRegistration: registration
@@ -269,7 +249,6 @@ function NotificationTracker() {
                 })
                 .then((currentToken) => {
                   if (currentToken) {
-                    console.log('[FCM Tracker] Token retrieved successfully:', currentToken.substring(0, 20) + '...');
                     const backendUrl = import.meta.env.VITE_BACKEND_URL || 'https://server-ochre-one-17.vercel.app';
                     fetch(`${backendUrl}/api/register-token`, {
                       method: 'POST',
@@ -283,28 +262,13 @@ function NotificationTracker() {
                     .then(res => res.json())
                     .then((data) => {
                       if (data.success) {
-                        console.log(`[FCM ✅] Token registered and cleaned up via Vercel server for: ${collectionName}/${currentUserId}`);
+                        console.log(`[FCM ✅] Token registered via server for: ${collectionName}/${currentUserId}`);
                         lastRegisteredUserId.current = currentUserId;
                       } else {
                         console.error(`[FCM ❌] Token registration error:`, data.error);
                       }
-
-                      // ── حذف التوكن تلقائياً عند إغلاق التاب لو لم يكن rememberMe مفعلاً ──
-                      const isRemembered = localStorage.getItem('rememberMe') === 'true';
-                      if (!isRemembered) {
-                        const cleanupOnClose = () => {
-                          // Beacon API للإرسال بعد إغلاق الصفحة
-                          // بستخدم منطق اللوجاوت بدلاًمن هنا لأن beforeunload لا يقدر يكمل async operations
-                          console.log('[FCM Cleanup] Tab closing, non-persistent session — removing token...');
-                          // نستخدم localStorage كإشارة للـ NotificationTracker بعد الفتح التالي
-                          localStorage.setItem('pendingTokenRemoval', JSON.stringify({ collectionName, currentUserId, token: currentToken }));
-                        };
-                        window.addEventListener('beforeunload', cleanupOnClose);
-                        // تنظيف الـ listener لو تغير الـ Effect
-                        return () => window.removeEventListener('beforeunload', cleanupOnClose);
-                      }
                     })
-                    .catch((err) => console.error('[FCM ❌] Firestore write failed:', err));
+                    .catch((err) => console.error('[FCM ❌] Token registration request failed:', err));
                   } else {
                     console.warn('[FCM Tracker] getToken() returned null - check VAPID key and SW registration.');
                   }
@@ -320,11 +284,15 @@ function NotificationTracker() {
       } catch (error) {
         console.error('[FCM Error] Initialization failed:', error);
       }
-      }).catch(() => {});
-    }
-  }, [loading, user, servant, student, isGeneralAdmin, isStageServant, isClassServant, isServant, isStudent]);
+    }).catch(() => {});
+  }, [loading, user, servant, student, isGeneralAdmin, isStageServant, isClassServant, isServant, isStudent, isParent, onlineTick]);
 
   return null;
+}
+
+function MainErrorBoundary({ children }) {
+  const location = useLocation();
+  return <ErrorBoundary resetKey={location.pathname}>{children}</ErrorBoundary>;
 }
 
 function AutoSyncListener() {
@@ -347,11 +315,12 @@ function App() {
             <OfflineBanner />
             <AutoSyncListener />
             <NotificationTracker />
+            <ServantActivityGuardModal />
             <CartProvider>
               <div className="min-h-screen bg-slate-50 dark:bg-[#0f172a] text-slate-900 dark:text-slate-50 font-sans transition-colors duration-300">
                 <Navbar />
                 <main className="container mx-auto pb-10">
-                  <ErrorBoundary>
+                  <MainErrorBoundary>
                     <Suspense fallback={<PageLoader />}>
                       <Routes>
 
@@ -373,6 +342,7 @@ function App() {
 
                         {/* STUDENT PORTAL */}
                         <Route path="/student/dashboard"   element={<ProtectedRoute><StudentDashboard /></ProtectedRoute>} />
+                        <Route path="/student/virtues"     element={<ProtectedRoute><StudentVirtues /></ProtectedRoute>} />
                         <Route path="/student/events"      element={<ProtectedRoute><Events /></ProtectedRoute>} />
                         <Route path="/student/store"       element={<ProtectedRoute><StudentStore /></ProtectedRoute>} />
                         <Route path="/student/product/:id" element={<ProtectedRoute><StudentProduct /></ProtectedRoute>} />
@@ -382,6 +352,7 @@ function App() {
                         {/* SERVANT PORTAL */}
                         <Route path="/servant/dashboard"  element={<ProtectedRoute><ServantDashboard /></ProtectedRoute>} />
                         <Route path="/servant/profile"    element={<ProtectedRoute><ServantProfile /></ProtectedRoute>} />
+                        <Route path="/servant/reports"    element={<ProtectedRoute><ServantFollowUpReport /></ProtectedRoute>} />
                         <Route path="/servant/events"     element={<ProtectedRoute><Events /></ProtectedRoute>} />
                         <Route path="/servant/attendance" element={<ProtectedRoute><AdminAttendance /></ProtectedRoute>} />
                         <Route path="/servant/visitation" element={<ProtectedRoute><Visitation /></ProtectedRoute>} />
@@ -409,6 +380,7 @@ function App() {
                         <Route path="/admin/visitation"     element={<ProtectedRoute><Visitation /></ProtectedRoute>} />
                         <Route path="/admin/student/:id"    element={<ProtectedRoute><AdminStudentProfile /></ProtectedRoute>} />
                         <Route path="/admin/scanner"        element={<ProtectedRoute><QrScannerPage /></ProtectedRoute>} />
+                        <Route path="/admin/ai"             element={<ProtectedRoute><AiDashboard /></ProtectedRoute>} />
 
                         {/* Shared Tool Routes */}
                         <Route path="/my-class"       element={<ProtectedRoute><MyClass /></ProtectedRoute>} />
@@ -417,10 +389,11 @@ function App() {
 
                         {/* Catch-all */}
                         <Route path="/server/*" element={<Navigate to="/admin" replace />} />
+                        <Route path="*" element={<Navigate to="/" replace />} />
 
                       </Routes>
                     </Suspense>
-                  </ErrorBoundary>
+                  </MainErrorBoundary>
                 </main>
               </div>
             </CartProvider>

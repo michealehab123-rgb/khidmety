@@ -1,9 +1,24 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate, useLocation, Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { Lock, Mail, ArrowLeft, ShieldCheck, AlertCircle, Sun, Moon } from 'lucide-react';
+import { ShieldCheck, Sun, Moon } from 'lucide-react';
 import { doc, getDoc, db, collection, query, where, getDocs } from '../firebase';
 import { normalizeArabic, convertArabicNumerals } from '../utils/dashboardHelpers';
+
+const buildPhoneVariants = (raw) => {
+  const digits = convertArabicNumerals(String(raw || '')).replace(/\D/g, '');
+  if (digits.length < 10) return [];
+  let local = digits;
+  if (local.startsWith('0020') && local.length === 14) {
+    local = '0' + local.substring(4);
+  } else if (local.startsWith('20') && local.length === 12) {
+    local = '0' + local.substring(2);
+  } else if (local.length === 10 && local.startsWith('1')) {
+    local = '0' + local;
+  }
+  const withoutLeadingZero = local.startsWith('0') ? local.substring(1) : local;
+  return [...new Set([raw.trim(), digits, local, withoutLeadingZero, `2${local}`, `+2${local}`])];
+};
 
 const AdminLogin = () => {
   const [email, setEmail] = useState('');
@@ -60,7 +75,7 @@ const AdminLogin = () => {
         const saved = localStorage.getItem('savedAccounts');
         if (saved) {
           const list = JSON.parse(saved);
-          const match = list.find(a => 
+          const match = list.find(a =>
             (a.email && a.email.toLowerCase() === cleanInput) ||
             (String(a.code || '') === codeCandidate || String(a.id || '') === codeCandidate || String(a.id || '') === rawInput) ||
             (a.phone && String(a.phone) === rawInput)
@@ -68,17 +83,11 @@ const AdminLogin = () => {
 
           if (match) {
             const savedPass = convertArabicNumerals(String(match.password || match.code || match.servantCode || '').trim());
-            if (savedPass === rawPassword || match.password === password || (!match.password && match.type === 'admin')) {
-              if (match.type === 'admin') {
-                localStorage.setItem('rememberMe', 'true');
-                localStorage.setItem('servantId', match.id);
-                navigate('/admin', { replace: true });
-                return;
-              } else {
-                await loginServantByCode(match, rememberMe);
-                navigate('/servant', { replace: true });
-                return;
-              }
+            const isValidOfflinePass = Boolean(savedPass) && (savedPass === rawPassword || (Boolean(match.password) && match.password === password));
+            if (isValidOfflinePass) {
+              await loginServantByCode(match, rememberMe);
+              navigate(match.type === 'admin' ? '/admin' : '/servant', { replace: true });
+              return;
             } else {
               setError('كلمة المرور غير صحيحة.');
               setLoading(false);
@@ -86,45 +95,74 @@ const AdminLogin = () => {
             }
           }
         }
-      } catch (e) {
-        console.warn("Offline admin auth check failed:", e);
+      } catch (offlineErr) {
+        console.warn("Offline admin auth check failed:", offlineErr);
       }
+      setError('لا يوجد اتصال بالإنترنت ولم يتم العثور على هذا الحساب محفوظاً على الجهاز.');
+      setLoading(false);
+      return;
     }
 
     try {
-      // ── 1. محاولة البحث في سجل الخدام والأمناء في Firestore أولاً ──
+      // ── 1. محاولة البحث المستهدف في سجل الخدام والأمناء في Firestore أولاً ──
       let servantDoc = null;
 
       try {
         // فحص بالـ ID المباشر
-        const docById = await getDoc(doc(db, 'servants', rawInput));
-        if (docById.exists()) {
-          servantDoc = docById;
-        } else if (codeCandidate !== rawInput) {
-          const docByCode = await getDoc(doc(db, 'servants', codeCandidate));
-          if (docByCode.exists()) servantDoc = docByCode;
+        if (rawInput) {
+          const docById = await getDoc(doc(db, 'servants', rawInput));
+          if (docById.exists()) {
+            servantDoc = docById;
+          } else if (codeCandidate && codeCandidate !== rawInput) {
+            const docByCode = await getDoc(doc(db, 'servants', codeCandidate));
+            if (docByCode.exists()) servantDoc = docByCode;
+          }
         }
 
-        // فحص شامل عبر getDocs في حالة عدم التطابق المباشر للـ ID
-        if (!servantDoc) {
-          const snapAll = await getDocs(collection(db, 'servants'));
-          const found = snapAll.docs.find(d => {
-            const data = d.data();
-            const dCode = convertArabicNumerals(String(data.code || data.servantCode || ''));
-            const dEmail = String(data.email || '').toLowerCase().trim();
-            const dPhone = String(data.phone || '').trim();
-            const dId = String(d.id).trim();
+        // استعلامات مفهرسة بديلة بدون تحميل الجدول بالكامل
+        if (!servantDoc && codeCandidate) {
+          const numCandidate = Number(codeCandidate);
+          const codeValues = [...new Set([
+            rawInput,
+            codeCandidate,
+            ...(Number.isFinite(numCandidate) ? [numCandidate] : [])
+          ].filter(v => v !== ''))];
 
-            return (
-              dId === rawInput ||
-              dId === codeCandidate ||
-              (dCode && (dCode === rawInput || dCode === codeCandidate)) ||
-              (dEmail && (dEmail === cleanInput || dEmail === `${codeCandidate}@church.com` || dEmail === `${rawInput}@church.com`)) ||
-              (dPhone && (dPhone === rawInput || dPhone.endsWith(rawInput)))
-            );
-          });
-          if (found) {
-            servantDoc = found;
+          if (codeValues.length > 0) {
+            const byCodeSnap = await getDocs(query(collection(db, 'servants'), where('code', 'in', codeValues)));
+            if (!byCodeSnap.empty) {
+              servantDoc = byCodeSnap.docs[0];
+            } else {
+              const byServantCodeSnap = await getDocs(query(collection(db, 'servants'), where('servantCode', 'in', codeValues)));
+              if (!byServantCodeSnap.empty) {
+                servantDoc = byServantCodeSnap.docs[0];
+              }
+            }
+          }
+        }
+
+        if (!servantDoc && cleanInput) {
+          const emailValues = [...new Set([
+            cleanInput,
+            ...(codeCandidate ? [`${codeCandidate}@church.com`] : []),
+            ...(rawInput && !rawInput.includes('@') ? [`${rawInput}@church.com`] : [])
+          ].filter(Boolean))];
+
+          if (emailValues.length > 0) {
+            const byEmailSnap = await getDocs(query(collection(db, 'servants'), where('email', 'in', emailValues)));
+            if (!byEmailSnap.empty) {
+              servantDoc = byEmailSnap.docs[0];
+            }
+          }
+        }
+
+        if (!servantDoc) {
+          const phoneVariants = buildPhoneVariants(rawInput);
+          if (phoneVariants.length > 0) {
+            const byPhoneSnap = await getDocs(query(collection(db, 'servants'), where('phone', 'in', phoneVariants)));
+            if (!byPhoneSnap.empty) {
+              servantDoc = byPhoneSnap.docs[0];
+            }
           }
         }
       } catch (fsErr) {
@@ -142,37 +180,46 @@ const AdminLogin = () => {
                                    roleNorm === 'عام' ||
                                    roleNorm === 'admin';
 
-        if (!isGeneralAdminUser && (servantData.status !== 'approved' || servantData.isActive === false)) {
-          if (servantData.status === 'pending') {
-            setError('هذا الحساب قيد المراجعة والقبول. يرجى الانتظار لحين التفعيل من المسؤول.');
-          } else {
-            setError('هذا الحساب غير مفعل أو تم إيقافه. يرجى التواصل مع المسؤول.');
-          }
-          setLoading(false);
-          return;
-        }
-
-        // التحقق من كلمة المرور (مع دعم كلمة المرور الافتراضية للكود)
+        // التحقق من كلمة المرور المخزنة في Firestore (أو الانتقال إلى Firebase Auth إذا كان الحساب بدون كلمة سر كود)
         const servantPassword = convertArabicNumerals(String(servantData.password || servantData.code || servantData.servantCode || '').trim());
 
-        if (servantPassword && servantPassword !== rawPassword && servantData.password !== password) {
-          setError('كلمة المرور غير صحيحة. يرجى التأكد وإعادة المحاولة.');
-          setLoading(false);
+        if (!servantPassword) {
+          if (!cleanInput.includes('@')) {
+            setError('هذا الحساب يتطلب تسجيل الدخول بالبريد الإلكتروني وكلمة المرور.');
+            setLoading(false);
+            return;
+          }
+          // Fall through to Path 2 (Firebase Auth email/password verification)
+        } else {
+          if (!isGeneralAdminUser && (servantData.status !== 'approved' || servantData.isActive === false)) {
+            if (servantData.status === 'pending') {
+              setError('هذا الحساب قيد المراجعة والقبول. يرجى الانتظار لحين التفعيل من المسؤول.');
+            } else {
+              setError('هذا الحساب غير مفعل أو تم إيقافه. يرجى التواصل مع المسؤول.');
+            }
+            setLoading(false);
+            return;
+          }
+
+          if (servantPassword !== rawPassword && servantData.password !== password) {
+            setError('كلمة المرور غير صحيحة. يرجى التأكد وإعادة المحاولة.');
+            setLoading(false);
+            return;
+          }
+
+          await logout(false);
+          await loginServantByCode(servantData, rememberMe);
+
+          if (isGeneralAdminUser) {
+            navigate('/admin', { replace: true });
+          } else {
+            navigate('/servant', { replace: true });
+          }
           return;
         }
-
-        await logout(false);
-        await loginServantByCode(servantData, rememberMe);
-
-        if (isGeneralAdminUser) {
-          navigate('/admin', { replace: true });
-        } else {
-          navigate('/servant', { replace: true });
-        }
-        return;
       }
 
-      // ── 2. إذا لم يكن مسجلاً كخادم، وكانت صيغة إدخال بريد إلكتروني → فحص Firebase Auth (الأدمن العام) ──
+      // ── 2. إذا لم يكن مسجلاً بكلمة سر كود، وكانت صيغة الإدخال بريد إلكتروني → فحص Firebase Auth (الأدمن العام) ──
       if (cleanInput.includes('@')) {
         try {
           await logout(false);
@@ -191,10 +238,11 @@ const AdminLogin = () => {
                                        roleNorm === 'امين عام' || 
                                        roleNorm === 'خادم عام' || 
                                        roleNorm === 'عام' || 
+                                       roleNorm === 'admin' ||
                                        cleanInput === 'michealehab123@gmail.com';
 
             if (!isGeneralAdminUser && (userData.status !== 'approved' || userData.isActive === false)) {
-              await logout();
+              await logout(false);
               if (userData.status === 'pending') {
                 setError('هذا الحساب قيد المراجعة. يرجى الانتظار لحين التفعيل من المسؤول.');
               } else {
@@ -257,7 +305,7 @@ const AdminLogin = () => {
 
       <div className="w-full max-w-md bg-white dark:bg-[#1e293b] p-8 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200">
         <div className="text-center mb-8">
-          <div className="bg-blue-600 dark:bg-blue-500/10 w-16 h-16 rounded-xl flex items-center justify-center mx-auto mb-4 shadow-md">
+          <div className="bg-blue-600/10 dark:bg-blue-500/10 w-16 h-16 rounded-xl flex items-center justify-center mx-auto mb-4 shadow-md">
             <ShieldCheck size={32} className="text-blue-600 dark:text-blue-400" />
           </div>
           <h1 className="text-2xl font-black text-slate-900 dark:text-white">لوحة التحكم</h1>
@@ -312,7 +360,7 @@ const AdminLogin = () => {
           )}
 
           {error && (
-            <div className="p-3 bg-rose-50 dark:bg-rose-955/25 text-rose-600 dark:text-rose-450 rounded-lg text-sm font-bold border border-rose-100 dark:border-rose-900/30">
+            <div className="p-3 bg-rose-50 dark:bg-rose-950/30 text-rose-600 dark:text-rose-400 rounded-lg text-sm font-bold border border-rose-100 dark:border-rose-900/30">
               {error}
             </div>
           )}
@@ -326,8 +374,8 @@ const AdminLogin = () => {
           </button>
         </form>
 
-        <div className="mt-8 pt-6 border-t border-slate-150 dark:border-slate-800 text-center flex flex-col gap-3">
-            <Link to="/servant/register" className="text-blue-600 dark:text-blue-450 font-black hover:underline text-base">خادم جديد؟ سجل هنا</Link>
+        <div className="mt-8 pt-6 border-t border-slate-200 dark:border-slate-800 text-center flex flex-col gap-3">
+            <Link to="/servant/register" className="text-blue-600 dark:text-blue-400 font-black hover:underline text-base">خادم جديد؟ سجل هنا</Link>
             <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400 pt-1">
                 <Link to={location.search.includes('addAccount=true') ? "/parent/login?addAccount=true" : "/parent/login"} className="hover:text-blue-500 dark:hover:text-blue-300 transition-colors">
                     بوابة ولي الأمر

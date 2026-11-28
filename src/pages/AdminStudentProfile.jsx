@@ -1,116 +1,63 @@
-import { useState, useEffect } from 'react';
-import { useParams, Link, useNavigate, useLocation } from 'react-router-dom';
+import { useState, useEffect, useMemo, useRef } from 'react';
+import { useParams, Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { isStoreVisibleForStudent } from '../utils/storeConfig';
-import { doc, onSnapshot, updateDoc, setDoc, addDoc, increment, arrayUnion, arrayRemove, collection, query, where, getDocs, serverTimestamp, db, runTransaction, getDoc, deleteDoc, writeBatch, deleteField } from '../firebase';
-import { ArrowRight, Edit, Save, X, Plus, Check, CalendarDays, Key, Smartphone, MapPin, User, Hash, Info, Star, Trash2, Activity, Heart, BookOpen, Award, ShoppingCart, PhoneCall, Clock, Home, AlertCircle, AlertTriangle, CheckCircle, XCircle, Copy, MessageSquare, Users, Sparkles } from 'lucide-react';
+import { doc, onSnapshot, updateDoc, setDoc, addDoc, increment, arrayUnion, collection, query, where, getDocs, serverTimestamp, db, runTransaction, getDoc, deleteDoc, writeBatch, deleteField } from '../firebase';
+import { ArrowRight, X, Plus, Check, CalendarDays, Key, Smartphone, MapPin, User, Hash, Info, Star, Trash2, Activity, BookOpen, ShoppingCart, PhoneCall, Clock, Home, AlertCircle, AlertTriangle, CheckCircle, XCircle, Copy, MessageSquare, Users } from 'lucide-react';
 import { logAuditEvent, AUDIT_CATEGORIES } from '../services/auditLogger';
+import { STAGE_CLASS_MAP } from '../constants';
+import { normalizeArabic, calculateStreak, getSafeClassId } from '../utils/dashboardHelpers';
+import StudentPhotoModal from '../components/StudentPhotoModal';
 
-const compressImage = (file, maxWidth = 400, maxHeight = 400) => {
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.readAsDataURL(file);
-        reader.onload = (event) => {
-            const img = new Image();
-            img.src = event.target.result;
-            img.onload = () => {
-                const canvas = document.createElement('canvas');
-                let width = img.width;
-                let height = img.height;
+const MODULE_LOAD_TIME = Date.now();
 
-                if (width > height) {
-                    if (width > maxWidth) {
-                        height = Math.round((height * maxWidth) / width);
-                        width = maxWidth;
-                    }
-                } else {
-                    if (height > maxHeight) {
-                        width = Math.round((width * maxHeight) / height);
-                        height = maxHeight;
-                    }
-                }
-
-                canvas.width = width;
-                canvas.height = height;
-                const ctx = canvas.getContext('2d');
-                ctx.drawImage(img, 0, 0, width, height);
-                const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
-                resolve(dataUrl);
-            };
-            img.onerror = (err) => reject(err);
-        };
-        reader.onerror = (err) => reject(err);
-    });
-};
-
-const STAGE_CLASS_MAP = {
-    'ابتدائي': ['حضانة/ملائكة', 'أولى ابتدائى', 'ثانية ابتدائى', 'ثالثة ابتدائى', 'رابعة ابتدائى', 'خامسة ابتدائى', 'سادسة ابتدائي'],
-    'اعدادي': ['اولي اعدادي', 'تانيه اعدادي', 'تالته اعدادي'],
-    'ثانوي': ['اولي ثانوي', 'تانيه ثانوي', 'تالته ثانوي'],
-};
-
-
-const normalizeArabic = (str) => {
-    if (!str) return '';
-    return str
-        .replace(/[أإآا]/g, 'ا')
-        .replace(/[ىي]/g, 'ي')
-        .replace(/[ةه]/g, 'ه')
-        .trim();
-};
-
-const calculateStreak = (dates) => {
-    if (!dates || dates.length === 0) return 0;
-    const sortedDates = [...dates].map(d => new Date(d)).sort((a, b) => b - a);
-    let streak = 0;
-    let current = sortedDates[0];
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const diffTime = Math.abs(today - current);
-    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-    if (diffDays > 8) {
-        return 0;
+const safeParseShortcuts = (raw) => {
+    if (!raw) return [5, 10, 20];
+    try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) && parsed.length > 0 ? parsed : [5, 10, 20];
+    } catch {
+        return [5, 10, 20];
     }
-    streak = 1;
-    for (let i = 1; i < sortedDates.length; i++) {
-        const prev = sortedDates[i];
-        const diff = (current - prev) / (1000 * 60 * 60 * 24);
-        if (diff >= 6 && diff <= 8) {
-            streak++;
-            current = prev;
-        } else if (diff < 6) {
-            continue;
-        } else {
-            break;
+};
+
+const parseLocalDateStr = (dateStr) => {
+    if (!dateStr) return null;
+    if (typeof dateStr === 'string') {
+        const match = dateStr.trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+        if (match) {
+            return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]), 12, 0, 0, 0);
         }
     }
-    return streak;
+    const d = new Date(dateStr);
+    return Number.isNaN(d.getTime()) ? null : d;
 };
-
 
 export default function AdminStudentProfile() {
     const { id } = useParams();
     const navigate = useNavigate();
-    const { servant, isGeneralAdmin, isServant, loading: authLoading } = useAuth();
+    const { user, servant, isGeneralAdmin, isServant, isStageServant: authIsStageServant, authorizedClasses, loading: authLoading } = useAuth();
 
     const roleNorm = servant?.role ? normalizeArabic(servant.role) : '';
-    const isStageServant = roleNorm.includes('مرحله');
+    const isStageServant = authIsStageServant || roleNorm.includes('مرحله');
     const isClassServant = roleNorm.includes('فصل') || roleNorm === 'خادم';
 
-    const allowedClasses = [
-        ...(servant?.managedClasses || []),
-        ...(servant?.myClasses || []),
-        ...(servant?.assignedClass ? [servant.assignedClass] : [])
-    ].map(c => normalizeArabic(c));
-
-    const getStagesForServant = () => {
+    const allowedStages = useMemo(() => {
         if (isGeneralAdmin) {
             return ['ابتدائي', 'اعدادي', 'ثانوي'];
         }
-        
+
+        const directClasses = [
+            ...(Array.isArray(authorizedClasses) ? authorizedClasses : []),
+            ...(servant?.managedClasses || []),
+            ...(servant?.myClasses || []),
+            ...(servant?.assignedClass ? [servant.assignedClass] : [])
+        ].map(normalizeArabic).filter(Boolean);
+
         if (isStageServant) {
             if (Array.isArray(servant?.assignedStages) && servant.assignedStages.length > 0) {
-                return servant.assignedStages.filter(st => Object.keys(STAGE_CLASS_MAP).includes(st));
+                const matched = servant.assignedStages.filter(st => Object.keys(STAGE_CLASS_MAP).includes(st));
+                if (matched.length > 0) return matched;
             }
             const rawStage = servant?.assignedStage || servant?.grade || '';
             const normalizedRawStage = normalizeArabic(rawStage);
@@ -118,25 +65,49 @@ export default function AdminStudentProfile() {
             if (normalizedRawStage.includes('ابتدائي')) stages.push('ابتدائي');
             if (normalizedRawStage.includes('اعدادي')) stages.push('اعدادي');
             if (normalizedRawStage.includes('ثانوي')) stages.push('ثانوي');
-            return stages.length > 0 ? stages : [];
+            if (stages.length > 0) return stages;
         }
-        
-        if (isClassServant) {
+
+        if (isClassServant || directClasses.length > 0) {
             const stages = [];
             Object.keys(STAGE_CLASS_MAP).forEach(st => {
                 const classesForStage = STAGE_CLASS_MAP[st] || [];
-                const hasAccess = classesForStage.some(cls => allowedClasses.includes(normalizeArabic(cls)));
-                if (hasAccess) {
+                if (classesForStage.some(cls => directClasses.includes(normalizeArabic(cls)))) {
                     stages.push(st);
                 }
             });
             return stages;
         }
-        
-        return [];
-    };
 
-    const allowedStages = getStagesForServant();
+        return [];
+    }, [isGeneralAdmin, isStageServant, isClassServant, servant, authorizedClasses]);
+
+    const effectiveAllowedClasses = useMemo(() => {
+        if (isGeneralAdmin) return Object.values(STAGE_CLASS_MAP).flat();
+        if (!servant) return [];
+        if (isStageServant) {
+            const managed = Array.isArray(servant.managedClasses) && servant.managedClasses.length > 0
+                ? servant.managedClasses
+                : [];
+            if (managed.length > 0) return managed;
+            return allowedStages.flatMap(st => STAGE_CLASS_MAP[st] || []);
+        }
+        if (Array.isArray(authorizedClasses) && authorizedClasses.length > 0) {
+            return authorizedClasses;
+        }
+        const fallback = [
+            ...(Array.isArray(servant.myClasses) ? servant.myClasses : []),
+            servant.assignedClass,
+            servant.assignment
+        ].filter(Boolean);
+        return fallback;
+    }, [isGeneralAdmin, isStageServant, servant, allowedStages, authorizedClasses]);
+
+    const normalizedAllowedClasses = useMemo(
+        () => effectiveAllowedClasses.map(normalizeArabic),
+        [effectiveAllowedClasses]
+    );
+
     const shouldDisableStageDropdown = !isGeneralAdmin && allowedStages.length <= 1;
 
     const [student, setStudent] = useState(null);
@@ -149,7 +120,6 @@ export default function AdminStudentProfile() {
     const [isMutatingConfession, setIsMutatingConfession] = useState(false);
     const [confessionMonth, setConfessionMonth] = useState(String(new Date().getMonth() + 1).padStart(2, '0'));
     const [confessionYear, setConfessionYear] = useState(String(new Date().getFullYear()));
-    const [manualPassword, setManualPassword] = useState('');
     const [activeTab, setActiveTab] = useState('info'); // 'info' | 'visitations' | 'purchases' | 'traitsLog'
     const [attendanceConfigs, setAttendanceConfigs] = useState({});
     const [visitationSubTab, setVisitationSubTab] = useState('home'); // 'home' | 'phone'
@@ -157,13 +127,11 @@ export default function AdminStudentProfile() {
     const [ordersLoading, setOrdersLoading] = useState(true);
     const [traitsLog, setTraitsLog] = useState([]);
     const [traitsLoading, setTraitsLoading] = useState(true);
-    const [shortcuts, setShortcuts] = useState(() => {
-        const saved = localStorage.getItem('points_shortcuts');
-        return saved ? JSON.parse(saved) : [5, 10, 20];
-    });
+    const [shortcuts, setShortcuts] = useState(() => safeParseShortcuts(localStorage.getItem('points_shortcuts')));
 
     const [attendancePointsInput, setAttendancePointsInput] = useState('');
     const [storeConfigs, setStoreConfigs] = useState([]);
+    const toastTimerRef = useRef(null);
     
     useEffect(() => {
         const unsub = onSnapshot(collection(db, 'store_config'), (snapshot) => {
@@ -180,14 +148,22 @@ export default function AdminStudentProfile() {
     const [toast, setToast] = useState({ show: false, message: '', type: 'success' });
     const [copiedParentPin, setCopiedParentPin] = useState(false);
     const showToast = (message, type = 'success') => {
+        if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
         setToast({ show: true, message, type });
-        setTimeout(() => {
+        toastTimerRef.current = setTimeout(() => {
             setToast(prev => ({ ...prev, show: false }));
         }, 4500);
     };
 
     useEffect(() => {
+        return () => {
+            if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+        };
+    }, []);
+
+    useEffect(() => {
         if (authLoading) return;
+        if (!isGeneralAdmin && !isServant) return;
         setOrdersLoading(true);
         const q = query(collection(db, 'orders'), where('studentId', '==', id));
         const unsub = onSnapshot(q, (snap) => {
@@ -207,12 +183,12 @@ export default function AdminStudentProfile() {
             setOrdersLoading(false);
         });
         return () => unsub();
-    }, [id, authLoading]);
+    }, [id, authLoading, isGeneralAdmin, isServant]);
 
     // Helper function for sorting fallback
     const getCleanCreatedAtTime = (st) => {
         if (!st) return 0;
-        if (st.createdAt === null) return Date.now();
+        if (st.createdAt === null) return MODULE_LOAD_TIME;
         if (typeof st.createdAt === 'undefined') return 0;
         if (typeof st.createdAt.toDate === 'function') return st.createdAt.toDate().getTime();
         if (st.createdAt && typeof st.createdAt.seconds === 'number') return st.createdAt.seconds * 1000;
@@ -223,6 +199,7 @@ export default function AdminStudentProfile() {
     // Fetch Traits / Points History
     useEffect(() => {
         if (authLoading) return;
+        if (!isGeneralAdmin && !isServant) return;
         setTraitsLoading(true);
         const q = query(collection(db, 'pointsHistory'), where('studentId', '==', id));
         const unsub = onSnapshot(q, (snap) => {
@@ -236,14 +213,14 @@ export default function AdminStudentProfile() {
             setTraitsLoading(false);
         });
         return () => unsub();
-    }, [id, authLoading]);
+    }, [id, authLoading, isGeneralAdmin, isServant]);
     const [showAddShortcut, setShowAddShortcut] = useState(false);
     const [newShortcut, setNewShortcut] = useState('');
 
     useEffect(() => {
         const handleStorageChange = (e) => {
             if (e.key === 'points_shortcuts') {
-                setShortcuts(JSON.parse(e.newValue));
+                setShortcuts(safeParseShortcuts(e.newValue));
             }
         };
         window.addEventListener('storage', handleStorageChange);
@@ -267,7 +244,7 @@ export default function AdminStudentProfile() {
     }, [shortcuts]);
 
     const addNewShortcut = () => {
-        const val = parseInt(newShortcut);
+        const val = parseInt(newShortcut, 10);
         if (val > 0 && !shortcuts.includes(val)) {
             setShortcuts([...shortcuts, val].sort((a, b) => a - b));
             setNewShortcut('');
@@ -282,39 +259,26 @@ export default function AdminStudentProfile() {
     useEffect(() => {
         if (authLoading) return;
 
+        if (!isGeneralAdmin && !isServant) {
+            navigate('/admin/login', { replace: true });
+            return;
+        }
+
         setLoading(true);
         const unsub = onSnapshot(doc(db, 'students', id), (docSnap) => {
             if (docSnap.exists()) {
                 const data = docSnap.data();
                 
                 // Strict Security Check: prevent direct URL tampering/unauthorized profile access
-                if (!isGeneralAdmin && isServant && servant) {
-                    const roleNorm = servant.role ? normalizeArabic(servant.role) : '';
-                    const isStageServant = roleNorm === 'امين مرحله';
-                    const isClassServant = roleNorm === 'امين فصل' || roleNorm === 'خادم فصل' || roleNorm === 'خادم';
-                    
-                    const studentClass = data.assignedClass || data.schoolGrade || '';
-                    const normStudentClass = normalizeArabic(studentClass);
+                if (!isGeneralAdmin && servant) {
+                    const normStudentClass = normalizeArabic(data.assignedClass || '');
+                    const normStudentGrade = normalizeArabic(data.schoolGrade || '');
+                    const normAllowedStages = allowedStages.map(normalizeArabic);
 
-                    if (isStageServant) {
-                        const myManagedClasses = (servant.managedClasses || []).map(c => normalizeArabic(c));
-                        const isManaged = myManagedClasses.includes(normStudentClass);
-                        if (!isManaged) {
-                            alert('عذراً، لا تملك صلاحية الوصول لبيانات هذا المخدوم.');
-                            navigate('/servant/profile');
-                            return;
-                        }
-                    } else if (isClassServant) {
-                        const myClasses = servant.myClasses || (servant.assignedClass ? [servant.assignedClass] : []);
-                        const myNormClasses = myClasses.map(c => normalizeArabic(c));
-                        const isAssigned = myNormClasses.includes(normStudentClass);
-                        if (!isAssigned) {
-                            alert('عذراً، لا تملك صلاحية الوصول لبيانات هذا المخدوم.');
-                            navigate('/servant/profile');
-                            return;
-                        }
-                    } else {
-                        // Fallback security check if role is unrecognized
+                    const classAllowed = normStudentClass && normalizedAllowedClasses.includes(normStudentClass);
+                    const stageAllowed = isStageServant && (!Array.isArray(servant.managedClasses) || servant.managedClasses.length === 0) && normAllowedStages.includes(normStudentGrade);
+
+                    if (!classAllowed && !stageAllowed) {
                         alert('عذراً، لا تملك صلاحية الوصول لبيانات هذا المخدوم.');
                         navigate('/servant/profile');
                         return;
@@ -333,11 +297,6 @@ export default function AdminStudentProfile() {
                         return [''];
                     };
 
-                    let resolvedParentPassword = data.parentPassword || '';
-                    if (!resolvedParentPassword) {
-                        resolvedParentPassword = Math.floor(10000 + Math.random() * 90000).toString();
-                    }
-
                     setFormData({
                         name: data.name || '',
                         code: data.code || '',
@@ -349,7 +308,7 @@ export default function AdminStudentProfile() {
                         assignedClass: data.assignedClass || '',
                         notes: data.notes || '',
                         password: data.password || data.code || '',
-                        parentPassword: resolvedParentPassword,
+                        parentPassword: data.parentPassword || '',
                         phone: data.phone || '',
                         address: data.address || '',
                         parentsContacts: data.parentsContacts || [],
@@ -361,33 +320,37 @@ export default function AdminStudentProfile() {
             setLoading(false);
         });
         return () => unsub();
-    }, [id, editMode, authLoading, isGeneralAdmin, isServant, servant, navigate]);
+    }, [id, editMode, authLoading, isGeneralAdmin, isServant, isStageServant, servant, allowedStages, normalizedAllowedClasses, navigate]);
 
-    const handleUpdateAdminPassword = async () => {
-        if (!manualPassword) {
-            alert('الرجاء كتابة كلمة مرور جديدة!');
-            return;
-        }
-        if (window.confirm('هل أنت متأكد من تحديث كلمة المرور لهذا المخدوم؟')) {
-            try {
-                await updateDoc(doc(db, 'students', id), {
-                    password: manualPassword,
-                    isPasswordChanged: true,
-                    lastPasswordUpdate: serverTimestamp()
-                });
-                alert('تم تحديث كلمة المرور بنجاح');
-                setManualPassword('');
-            } catch (error) {
-                console.error("Error updating password:", error);
-                alert('حدث خطأ أثناء تحديث كلمة المرور');
-            }
+    const handleGenerateAndSaveParentPassword = async () => {
+        const newPin = Math.floor(10000 + Math.random() * 90000).toString();
+        try {
+            await updateDoc(doc(db, 'students', id), { parentPassword: newPin });
+            setFormData(prev => ({ ...prev, parentPassword: newPin }));
+            showToast('تم توليد وحفظ كلمة سر ولي الأمر بنجاح 🔑✅', 'success');
+        } catch (error) {
+            console.error('Error saving parent password:', error);
+            showToast('حدث خطأ أثناء حفظ كلمة سر ولي الأمر ❌', 'error');
         }
     };
 
     const handleSave = async () => {
+        const trimmedName = (formData.name || '').trim();
+        const trimmedCode = String(formData.code || '').trim();
+        if (!trimmedName || !trimmedCode) {
+            alert('برجاء إدخال اسم وكود المخدوم');
+            return;
+        }
+
         try {
-            if (formData.code && formData.code !== student.code) {
-                const codeQuery = query(collection(db, 'students'), where('code', '==', formData.code));
+            const oldCode = String(student.code || '').trim();
+            const oldStage = student.schoolGrade || '';
+            const newStage = formData.schoolGrade || '';
+            const codeChanged = trimmedCode !== oldCode;
+            const stageChanged = normalizeArabic(oldStage) !== normalizeArabic(newStage);
+
+            if (codeChanged) {
+                const codeQuery = query(collection(db, 'students'), where('code', '==', trimmedCode));
                 const querySnapshot = await getDocs(codeQuery);
                 const isDuplicate = querySnapshot.docs.some(d => d.id !== id);
                 if (isDuplicate) {
@@ -396,11 +359,18 @@ export default function AdminStudentProfile() {
                 }
             }
 
+            const cleanedPhones = (formData.phones || []).map(p => (p || '').trim()).filter(Boolean);
+            const cleanedAddresses = (formData.addresses || []).map(a => (a || '').trim()).filter(Boolean);
+
             const finalData = {
                 ...formData,
+                name: trimmedName,
+                code: trimmedCode,
                 parentPassword: formData.parentPassword || '',
-                phones: (formData.phones || []).filter(p => p.trim() !== ''),
-                addresses: (formData.addresses || []).filter(a => a.trim() !== ''),
+                phones: cleanedPhones,
+                addresses: cleanedAddresses,
+                phone: cleanedPhones[0] || '',
+                address: cleanedAddresses[0] || '',
                 parentsContacts: (formData.parentsContacts || []).filter(c => c.phone && c.phone.trim() !== ''),
             };
 
@@ -414,7 +384,54 @@ export default function AdminStudentProfile() {
                 finalData.lastPasswordUpdate = serverTimestamp();
             }
 
-            await setDoc(doc(db, 'students', id), finalData, { merge: true });
+            if (codeChanged || stageChanged) {
+                const metadataRef = doc(db, 'metadata', 'students_keys');
+                const studentRef = doc(db, 'students', id);
+
+                await runTransaction(db, async (transaction) => {
+                    const metaSnap = await transaction.get(metadataRef);
+                    const metaData = metaSnap.data() || { usedCodesByStage: {} };
+                    const usedCodesByStage = { ...(metaData.usedCodesByStage || {}) };
+                    Object.keys(usedCodesByStage).forEach(k => {
+                        usedCodesByStage[k] = Array.isArray(usedCodesByStage[k]) ? [...usedCodesByStage[k]] : [];
+                    });
+
+                    if (oldCode && oldStage) {
+                        const oldKey = Object.keys(usedCodesByStage).find(k => normalizeArabic(k) === normalizeArabic(oldStage));
+                        if (oldKey && usedCodesByStage[oldKey]) {
+                            const oldNum = Number(oldCode);
+                            usedCodesByStage[oldKey] = usedCodesByStage[oldKey].filter(c => Number(c) !== oldNum);
+                        }
+                    }
+
+                    if (trimmedCode && newStage) {
+                        const newKey = Object.keys(usedCodesByStage).find(k => normalizeArabic(k) === normalizeArabic(newStage)) || newStage;
+                        if (!usedCodesByStage[newKey]) usedCodesByStage[newKey] = [];
+                        const newNum = Number(trimmedCode);
+                        if (!Number.isNaN(newNum) && !usedCodesByStage[newKey].some(c => Number(c) === newNum)) {
+                            usedCodesByStage[newKey].push(newNum);
+                        }
+                    }
+
+                    transaction.set(studentRef, finalData, { merge: true });
+                    transaction.set(metadataRef, { usedCodesByStage }, { merge: true });
+                });
+            } else {
+                await setDoc(doc(db, 'students', id), finalData, { merge: true });
+            }
+
+            const actorName = typeof servant?.name === 'object' ? servant?.name?.name : servant?.name;
+            logAuditEvent({
+                action: 'تعديل بيانات مخدوم',
+                category: AUDIT_CATEGORIES.STUDENTS,
+                details: `تم تعديل بيانات المخدوم "${trimmedName}" (كود: ${trimmedCode})`,
+                targetName: trimmedName,
+                targetId: id,
+                performerName: actorName || user?.email || 'مسؤول',
+                performerId: servant?.id || user?.uid || 'system',
+                performerRole: servant?.role || (isGeneralAdmin ? 'أمين عام' : 'خادم')
+            });
+
             setEditMode(false);
             alert('تم حفظ التعديلات بنجاح');
         } catch (error) {
@@ -497,7 +514,8 @@ export default function AdminStudentProfile() {
     };
 
     const isAttendedToday = student?.attendance?.some(dateStr => {
-        const d = new Date(dateStr);
+        const d = parseLocalDateStr(dateStr);
+        if (!d) return false;
         const today = new Date();
         return d.getDate() === today.getDate() && d.getMonth() === today.getMonth() && d.getFullYear() === today.getFullYear();
     });
@@ -511,21 +529,23 @@ export default function AdminStudentProfile() {
 
         const today = new Date();
         const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+        const finalPoints = storeVisible === false ? 0 : (Number(pointsToAdd) || 0);
 
         try {
             const studentRef = doc(db, 'students', id);
             const attendanceDocId = `${id}_${todayStr}`;
             const attendanceRef = doc(db, 'attendance', attendanceDocId);
-            const servantName = servant?.name || 'غير معروف';
+            const rawServantName = typeof servant?.name === 'object' ? servant?.name?.name : servant?.name;
+            const servantName = rawServantName || (isGeneralAdmin ? (user?.email || 'الأمين العام') : 'غير معروف');
 
-            // 1. Read student document (from cache or network)
+            // Read student document
             const studentSnap = await getDoc(studentRef);
             if (!studentSnap.exists()) {
                 throw new Error('المخدوم غير موجود في قاعدة البيانات');
             }
             const currentStudentData = studentSnap.data();
 
-            // 2. Check duplicate
+            // Check duplicate
             const currentAttendance = currentStudentData.attendance || [];
             if (currentAttendance.includes(todayStr)) {
                 let existingServantName = 'غير معروف';
@@ -548,7 +568,7 @@ export default function AdminStudentProfile() {
 
             const batch = writeBatch(db);
 
-            // 3. Write attendance doc
+            // Write attendance doc
             batch.set(attendanceRef, {
                 studentId: id,
                 date: todayStr,
@@ -556,46 +576,60 @@ export default function AdminStudentProfile() {
                 class: currentStudentData.assignedClass || '',
                 status: 'present',
                 servantName: servantName,
-                pointsAdded: pointsToAdd,
+                pointsAdded: finalPoints,
                 updatedAt: new Date()
             }, { merge: true });
 
-            // 4. Update student record
-            const safeClassId = currentStudentData.assignedClass ? currentStudentData.assignedClass.replace(/\//g, '-') : '';
+            // Update student record atomically
+            const safeClassId = getSafeClassId(currentStudentData.assignedClass);
             const consecutiveGiftEnabled = !!attendanceConfigs[safeClassId]?.consecutiveGiftEnabled;
-
             const newAttendance = [...currentAttendance, todayStr];
-            const newPoints = (currentStudentData.points || 0) + pointsToAdd;
 
             const studentUpdates = {
-                attendance: newAttendance,
-                points: newPoints
+                attendance: arrayUnion(todayStr)
             };
 
+            if (finalPoints > 0) {
+                studentUpdates.points = increment(finalPoints);
+            }
+
             if (consecutiveGiftEnabled) {
-                const newStreak = (currentStudentData.attendanceStreak || 0) + 1;
-                let newGifts = currentStudentData.pendingGifts || 0;
-                if (newStreak > 0 && newStreak % 4 === 0) {
-                    newGifts += 1;
-                }
+                const oldStreak = currentStudentData.currentStreak ?? currentStudentData.attendanceStreak ?? 0;
+                const newStreak = calculateStreak(newAttendance);
                 studentUpdates.attendanceStreak = newStreak;
-                studentUpdates.pendingGifts = newGifts;
+                studentUpdates.currentStreak = newStreak;
+                if (newStreak > 0 && newStreak % 4 === 0 && newStreak > oldStreak) {
+                    studentUpdates.pendingGifts = increment(1);
+                }
             }
 
             batch.update(studentRef, studentUpdates);
 
-            // 5. Add pointsHistory document
-            const historyRef = doc(collection(db, 'pointsHistory'));
-            batch.set(historyRef, {
-                studentId: id,
-                amount: Number(pointsToAdd),
-                points: Number(pointsToAdd),
-                reason: `حضور يوم الجمعة (${servantName})`,
-                createdAt: new Date()
-            });
+            // Add pointsHistory document only when positive points were granted
+            if (finalPoints > 0) {
+                const historyRef = doc(collection(db, 'pointsHistory'));
+                batch.set(historyRef, {
+                    studentId: id,
+                    amount: finalPoints,
+                    points: finalPoints,
+                    attendanceDate: todayStr,
+                    reason: `حضور يوم الجمعة (${servantName})`,
+                    createdAt: new Date()
+                });
+            }
 
-            // Commit batch (works offline)
             await batch.commit();
+
+            logAuditEvent({
+                action: 'تحضير مخدوم من الملف الشخصي',
+                category: AUDIT_CATEGORIES.ATTENDANCE,
+                details: `تم تسجيل حضور "${currentStudentData.name || id}" ليوم ${todayStr} (+${finalPoints} نقاط)`,
+                targetName: currentStudentData.name || id,
+                targetId: id,
+                performerName: servantName,
+                performerId: servant?.id || user?.uid || 'system',
+                performerRole: servant?.role || (isGeneralAdmin ? 'أمين عام' : 'خادم')
+            });
 
             showToast('تم تسجيل الحضور وإضافة النقاط بنجاح ✅', 'success');
         } catch (error) {
@@ -607,7 +641,7 @@ export default function AdminStudentProfile() {
     const removeAttendance = async (dateStr) => {
         if (window.confirm(`هل أنت متأكد من مسح حضور يوم (${dateStr})؟`)) {
             try {
-                const safeClassId = student?.assignedClass ? student.assignedClass.replace(/\//g, '-') : '';
+                const safeClassId = getSafeClassId(student?.assignedClass);
                 const consecutiveGiftEnabled = !!attendanceConfigs[safeClassId]?.consecutiveGiftEnabled;
                 
                 const currentAttendance = student?.attendance || [];
@@ -656,9 +690,10 @@ export default function AdminStudentProfile() {
                     points: newPoints
                 };
                 if (consecutiveGiftEnabled) {
-                    const oldStreak = student?.attendanceStreak || 0;
+                    const oldStreak = student?.currentStreak ?? student?.attendanceStreak ?? 0;
                     const newStreak = calculateStreak(newAttendance);
                     updates.attendanceStreak = newStreak;
+                    updates.currentStreak = newStreak;
                     if (oldStreak > 0 && oldStreak % 4 === 0 && newStreak < oldStreak) {
                         updates.pendingGifts = Math.max(0, (student?.pendingGifts || 0) - 1);
                     }
@@ -741,27 +776,6 @@ export default function AdminStudentProfile() {
             showToast('حدث خطأ أثناء تعديل حالة الاعتراف ❌', 'error');
         } finally {
             setIsMutatingConfession(false);
-        }
-    };
-
-    const handlePhotoUpload = async (e) => {
-        const file = e.target.files[0];
-        if (!file) return;
-
-        if (!file.type.startsWith('image/')) {
-            showToast('الرجاء اختيار ملف صورة صالح ⚠️', 'warning');
-            return;
-        }
-
-        try {
-            const base64Str = await compressImage(file, 400, 400);
-            await updateDoc(doc(db, 'students', id), {
-                photoUrl: base64Str
-            });
-            showToast('تم تحديث الصورة الشخصية للمخدوم بنجاح 📸✅', 'success');
-        } catch (error) {
-            console.error("Error uploading photo:", error);
-            showToast('حدث خطأ أثناء رفع الصورة ❌', 'error');
         }
     };
 
@@ -1117,49 +1131,57 @@ export default function AdminStudentProfile() {
                                         <div className="bg-emerald-50/60 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-800/60 rounded-xl p-2.5 flex items-center justify-between gap-3 shadow-inner">
                                             <div className="flex items-center gap-2 min-w-0 pr-2">
                                                 <span className="text-base font-black text-emerald-700 dark:text-emerald-300 tracking-wider" dir="ltr">
-                                                    {student.parentPassword || formData.parentPassword || 'غير مسجل'}
+                                                    {student.parentPassword || 'غير مسجل'}
                                                 </span>
                                             </div>
                                             <div className="flex items-center gap-1.5 shrink-0">
-                                                {/* Copy Button */}
-                                                <button
-                                                    type="button"
-                                                    onClick={() => {
-                                                        const pin = student.parentPassword || formData.parentPassword;
-                                                        if (pin) {
-                                                            navigator.clipboard.writeText(pin);
-                                                            setCopiedParentPin(true);
-                                                            showToast('تم نسخ كلمة سر ولي الأمر 📋', 'success');
-                                                            setTimeout(() => setCopiedParentPin(false), 2000);
-                                                        }
-                                                    }}
-                                                    title="نسخ كلمة سر ولي الأمر"
-                                                    className="p-2 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg border border-slate-200 dark:border-slate-700 transition-all cursor-pointer shadow-xs"
-                                                >
-                                                    {copiedParentPin ? <Check size={15} className="text-emerald-500" /> : <Copy size={15} />}
-                                                </button>
-
-                                                {/* Send to Parent via WhatsApp */}
-                                                {(() => {
-                                                    const parentPhone = (student.parentsContacts && student.parentsContacts[0]?.phone) || student.parentPhone || student.phone || (student.phones && student.phones[0]);
-                                                    if (!parentPhone) return null;
-                                                    let cleanP = parentPhone.replace(/\D/g, '');
-                                                    if (cleanP.startsWith('01')) cleanP = '20' + cleanP.substring(1);
-                                                    const pin = student.parentPassword || formData.parentPassword;
-                                                    const msg = `سلام ونعمة يا فندم 🌸\nكلمة سر ولي الأمر الخاصة بمتابعة ابنكم/ابنتكم ${student.name} على تطبيق خدمتي هي:\n\n🔑 كلمة السر (اضغط عليها لنسخها):\n\`${pin}\`\n\n📱 رابط تسجيل الدخول:\n${window.location.origin}/parent/login`;
-                                                    return (
-                                                        <a
-                                                            href={`https://api.whatsapp.com/send?phone=${cleanP}&text=${encodeURIComponent(msg)}`}
-                                                            target="_blank"
-                                                            rel="noopener noreferrer"
-                                                            title="إرسال الباسورد لولي الأمر على واتساب"
-                                                            className="py-1.5 px-3 bg-[#25D366] hover:bg-[#20bd5a] text-white rounded-lg shadow-xs transition-all cursor-pointer flex items-center gap-1 text-xs font-bold"
+                                                {student.parentPassword ? (
+                                                    <>
+                                                        {/* Copy Button */}
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                                navigator.clipboard.writeText(student.parentPassword);
+                                                                setCopiedParentPin(true);
+                                                                showToast('تم نسخ كلمة سر ولي الأمر 📋', 'success');
+                                                                setTimeout(() => setCopiedParentPin(false), 2000);
+                                                            }}
+                                                            title="نسخ كلمة سر ولي الأمر"
+                                                            className="p-2 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg border border-slate-200 dark:border-slate-700 transition-all cursor-pointer shadow-xs"
                                                         >
-                                                            <MessageSquare size={14} />
-                                                            <span className="hidden sm:inline">إرسال لواتساب</span>
-                                                        </a>
-                                                    );
-                                                })()}
+                                                            {copiedParentPin ? <Check size={15} className="text-emerald-500" /> : <Copy size={15} />}
+                                                        </button>
+
+                                                        {/* Send to Parent via WhatsApp */}
+                                                        {(() => {
+                                                            const parentPhone = (student.parentsContacts && student.parentsContacts[0]?.phone) || student.parentPhone || student.phone || (student.phones && student.phones[0]);
+                                                            if (!parentPhone) return null;
+                                                            let cleanP = parentPhone.replace(/\D/g, '');
+                                                            if (cleanP.startsWith('01')) cleanP = '20' + cleanP.substring(1);
+                                                            const msg = `سلام ونعمة يا فندم 🌸\nكلمة سر ولي الأمر الخاصة بمتابعة ابنكم/ابنتكم ${student.name} على تطبيق خدمتي هي:\n\n🔑 كلمة السر (اضغط عليها لنسخها):\n\`${student.parentPassword}\`\n\n📱 رابط تسجيل الدخول:\n${window.location.origin}/parent/login`;
+                                                            return (
+                                                                <a
+                                                                    href={`https://api.whatsapp.com/send?phone=${cleanP}&text=${encodeURIComponent(msg)}`}
+                                                                    target="_blank"
+                                                                    rel="noopener noreferrer"
+                                                                    title="إرسال الباسورد لولي الأمر على واتساب"
+                                                                    className="py-1.5 px-3 bg-[#25D366] hover:bg-[#20bd5a] text-white rounded-lg shadow-xs transition-all cursor-pointer flex items-center gap-1 text-xs font-bold"
+                                                                >
+                                                                    <MessageSquare size={14} />
+                                                                    <span className="hidden sm:inline">إرسال لواتساب</span>
+                                                                </a>
+                                                            );
+                                                        })()}
+                                                    </>
+                                                ) : (
+                                                    <button
+                                                        type="button"
+                                                        onClick={handleGenerateAndSaveParentPassword}
+                                                        className="py-1.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition-all cursor-pointer shadow-xs"
+                                                    >
+                                                        توليد وحفظ تلقائي 🎲
+                                                    </button>
+                                                )}
                                             </div>
                                         </div>
                                     )}
@@ -1203,7 +1225,7 @@ export default function AdminStudentProfile() {
                                                         {(STAGE_CLASS_MAP[formData.schoolGrade] || [])
                                                             .filter(cls => {
                                                                 if (isGeneralAdmin) return true;
-                                                                return allowedClasses.includes(normalizeArabic(cls));
+                                                                return normalizedAllowedClasses.includes(normalizeArabic(cls));
                                                             })
                                                             .map(cls => (
                                                                 <option key={cls} value={cls}>{cls}</option>
@@ -1394,7 +1416,7 @@ export default function AdminStudentProfile() {
                                             onChange={(e) => setAttendancePointsInput(e.target.value)}
                                             className={`w-24 text-center bg-transparent border-none outline-none focus:outline-none focus:ring-0 font-black text-lg ${
                                                 !isPointsValid 
-                                                ? 'text-wight dark:bg-rose-95/20 border border-rose-300 dark:border-rose-800 rounded-lg' 
+                                                ? 'text-rose-600 dark:text-white dark:bg-rose-950/20 border border-rose-300 dark:border-rose-800 rounded-lg' 
                                                 : 'text-slate-900 dark:text-white'
                                             }`}
                                             placeholder="مطلوب"
@@ -1452,7 +1474,7 @@ export default function AdminStudentProfile() {
                                         return (
                                             <div key={i} className="flex justify-between items-center bg-slate-50 dark:bg-slate-900 p-3 rounded-lg border border-slate-100 dark:border-slate-800 group">
                                                 <div className="flex items-center gap-4">
-                                                    <span className="text-sm font-bold text-slate-700 dark:text-slate-350">{new Date(d).toLocaleDateString('ar-EG')}</span>
+                                                    <span className="text-sm font-bold text-slate-700 dark:text-slate-350">{(parseLocalDateStr(d) || new Date(d)).toLocaleDateString('ar-EG')}</span>
                                                     <span className={`text-[11px] font-black px-2 py-0.5 rounded-full border ${
                                                         attendedLiturgy
                                                         ? 'bg-emerald-50 dark:bg-emerald-950/10 text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800/85'
@@ -1598,7 +1620,7 @@ export default function AdminStudentProfile() {
                                             <div className="text-slate-500 dark:text-slate-400 text-xs font-semibold mb-1">الالتزام المتتالي</div>
                                             <div className="text-2xl font-black text-orange-500 flex items-center justify-center gap-1" dir="ltr">
                                                 <span>🔥</span>
-                                                <span>{student.attendanceStreak || 0}</span>
+                                                <span>{student.currentStreak ?? student.attendanceStreak ?? 0}</span>
                                             </div>
                                         </div>
                                         <div className="text-center">
@@ -1923,53 +1945,16 @@ export default function AdminStudentProfile() {
                 </div>
             )}
 
-            {/* Modal for viewing student photo in large size */}
-            {isPhotoModalOpen && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/85 backdrop-blur-md transition-all duration-300 animate-in fade-in">
-                    {/* Modal Container */}
-                    <div className="relative max-w-md w-full bg-transparent flex flex-col items-center gap-4">
-                        {/* Header controls: Back button and Edit Pencil button */}
-                        <div className="flex justify-between items-center w-full px-2">
-                            <button
-                                onClick={() => setIsPhotoModalOpen(false)}
-                                className="p-2.5 bg-white/10 hover:bg-white/20 active:scale-95 text-white rounded-full transition-all cursor-pointer border-none outline-none flex items-center justify-center"
-                                title="رجوع"
-                            >
-                                <ArrowRight size={22} />
-                            </button>
-                            <div className="flex gap-2">
-                                <label
-                                    htmlFor="servant-photo-upload-input-modal"
-                                    className="p-2.5 bg-blue-600 hover:bg-blue-700 active:scale-95 text-white rounded-full transition-all cursor-pointer flex items-center justify-center shadow-lg"
-                                    title="تعديل الصورة الشخصية"
-                                >
-                                    <Edit size={20} />
-                                </label>
-                                <input
-                                    type="file"
-                                    id="servant-photo-upload-input-modal"
-                                    className="hidden"
-                                    accept="image/*"
-                                    onChange={(e) => {
-                                        handlePhotoUpload(e);
-                                    }}
-                                />
-                            </div>
-                        </div>
-
-                        {/* Large Image Frame */}
-                        <div className="w-80 h-80 sm:w-96 sm:h-96 rounded-3xl overflow-hidden shadow-2xl border-2 border-white/20 bg-slate-950 flex items-center justify-center animate-in zoom-in-95 duration-300">
-                            {student.photoUrl ? (
-                                <img src={student.photoUrl} alt={student.name} className="w-full h-full object-cover" />
-                            ) : (
-                                <div className="w-full h-full bg-gradient-to-br from-blue-500 to-blue-700 flex items-center justify-center text-white text-8xl font-bold uppercase">
-                                    {student.name?.charAt(0)}
-                                </div>
-                            )}
-                        </div>
-                    </div>
-                </div>
-            )}
+            {/* Modal for viewing and cropping student photo */}
+            <StudentPhotoModal
+                isOpen={isPhotoModalOpen}
+                student={student}
+                onClose={() => setIsPhotoModalOpen(false)}
+                onPhotoUpdated={(newPhotoUrl) => {
+                    setStudent(prev => ({ ...prev, photoUrl: newPhotoUrl }));
+                }}
+                canEdit={true}
+            />
         </div>
     );
 }

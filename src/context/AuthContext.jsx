@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useMemo } from 'react';
+import React, { createContext, useContext, useEffect, useState, useMemo, useCallback } from 'react';
 import { auth } from '../firebase';
 import { 
   onAuthStateChanged, 
@@ -8,20 +8,13 @@ import {
   browserLocalPersistence,
   browserSessionPersistence
 } from 'firebase/auth';
-import { doc, onSnapshot, db, getDoc, getDocFromCache, updateDoc, arrayRemove, deleteField } from '../firebase';
+import { doc, onSnapshot, db, getDoc, getDocFromCache, getDocs, collection, updateDoc, deleteField } from '../firebase';
 import { getMessaging, getToken, deleteToken } from 'firebase/messaging';
+import { STAGE_CLASS_MAP } from '../constants';
+import { normalizeArabic, convertArabicNumerals } from '../utils/dashboardHelpers';
+import { getSafeClassId, getStudentStage } from '../utils/storeConfig';
 
 const AuthContext = createContext();
-
-// دالة موحدة لتنظيف الحروف العربي لضمان دقة مقارنة الرتب
-const normalizeArabic = (str) => {
-  if (!str) return '';
-  return str
-    .replace(/[أإآا]/g, 'ا')
-    .replace(/[ىي]/g, 'ي')
-    .replace(/[ةه]/g, 'ه')
-    .trim();
-};
 
 export function AuthProvider({ children }) {
   const getInitialCachedServant = () => {
@@ -39,7 +32,7 @@ export function AuthProvider({ children }) {
       if (saved) {
         const list = JSON.parse(saved);
         const match = list.find(a => String(a.id) === String(svId) || String(a.code) === String(svId));
-        if (match && match.type !== 'student') {
+        if (match && match.type !== 'student' && match.type !== 'parent') {
           return { id: String(match.id), ...match };
         }
       }
@@ -116,6 +109,9 @@ export function AuthProvider({ children }) {
     }
   };
 
+  const isSessionRemembered = () =>
+    localStorage.getItem('rememberMe') === 'true' || localStorage.getItem('remember_me') === 'true';
+
   // Helper to handle session expiration on startup
   const getInitialStudentId = () => {
     const sId = localStorage.getItem('studentId');
@@ -124,12 +120,13 @@ export function AuthProvider({ children }) {
     const activeType = localStorage.getItem('activeAccountType');
     if (activeType && activeType !== 'student') return null;
 
-    const isRemembered = localStorage.getItem('rememberMe') === 'true';
+    const isRemembered = isSessionRemembered();
     const hasTempSession = sessionStorage.getItem('tempSessionActive') === 'true';
     const isSaved = isAccountSavedInMultiList(sId);
 
     if (!isRemembered && !hasTempSession && !isSaved) {
       localStorage.removeItem('studentId');
+      localStorage.removeItem('cachedStudentProfile');
       localStorage.removeItem('studentLastPasswordUpdate');
       localStorage.removeItem('studentLastPasswordUpdateId');
       return null;
@@ -144,12 +141,13 @@ export function AuthProvider({ children }) {
     const activeType = localStorage.getItem('activeAccountType');
     if (activeType && (activeType === 'student' || activeType === 'parent')) return null;
 
-    const isRemembered = localStorage.getItem('rememberMe') === 'true';
+    const isRemembered = isSessionRemembered();
     const hasTempSession = sessionStorage.getItem('tempSessionActive') === 'true';
     const isSaved = isAccountSavedInMultiList(svId);
 
     if (!isRemembered && !hasTempSession && !isSaved) {
       localStorage.removeItem('servantId');
+      localStorage.removeItem('cachedServantProfile');
       return null;
     }
     return svId;
@@ -162,7 +160,7 @@ export function AuthProvider({ children }) {
     const activeType = localStorage.getItem('activeAccountType');
     if (activeType && activeType !== 'parent') return null;
 
-    const isRemembered = localStorage.getItem('rememberMe') === 'true';
+    const isRemembered = isSessionRemembered();
     const hasTempSession = sessionStorage.getItem('tempSessionActive') === 'true';
     const isSaved = isAccountSavedInMultiList(pId);
 
@@ -177,18 +175,15 @@ export function AuthProvider({ children }) {
   const [studentId, setStudentId] = useState(getInitialStudentId);
   const [servantIdState, setServantIdState] = useState(getInitialServantId);
   const [parentIdState, setParentIdState] = useState(getInitialParentId);
-  const [loading, setLoading] = useState(() => {
-    // If we already recovered servant, student or parent from local cache, don't block in loading state
-    const svId = localStorage.getItem('servantId');
-    const sId = localStorage.getItem('studentId');
-    const pId = localStorage.getItem('parentId');
-    return Boolean((svId && !servant) || (sId && !student) || (pId && !parent));
-  });
+  const [loading, setLoading] = useState(() => Boolean((servantIdState && !servant) || (studentId && !student) || (parentIdState && !parent)));
 
-  // Cascading Store configurations
-  const [storeVisible, setStoreVisible] = useState(true);
-  const [storeEnabled, setStoreEnabled] = useState(true);
-  const [storeSchedule, setStoreSchedule] = useState(null);
+  // Cascading Store configurations keyed by active student config signature
+  const [studentStoreState, setStudentStoreState] = useState({
+    key: null,
+    visible: true,
+    enabled: true,
+    schedule: null
+  });
 
   // Page Lock settings (fetched once on load to minimize reads)
   const [pageLocks, setPageLocks] = useState({});
@@ -256,13 +251,17 @@ export function AuthProvider({ children }) {
     };
   }, []);
 
-  // 1. Monitor General Admin (Firebase Auth)
+  // 1. Monitor General Admin / Authenticated Users (Firebase Auth)
   useEffect(() => {
     const unsubscribeAuth = onAuthStateChanged(auth, async (authUser) => {
-      setUser(authUser);
       if (authUser) {
+        setLoading(true);
+        setUser(authUser);
         setStudentId(null);
-        
+        setStudent(null);
+        setParentIdState(null);
+        setParent(null);
+
         try {
           // Fetch the servant document from Firestore
           const docRef = doc(db, 'servants', authUser.uid);
@@ -275,6 +274,7 @@ export function AuthProvider({ children }) {
                                        roleNorm === 'امين عام' || 
                                        roleNorm === 'خادم عام' || 
                                        roleNorm === 'عام' || 
+                                       roleNorm === 'admin' ||
                                        authUser.email?.toLowerCase() === 'michealehab123@gmail.com';
 
             if (!isGeneralAdminUser && (data.status !== 'approved' || data.isActive === false)) {
@@ -282,12 +282,16 @@ export function AuthProvider({ children }) {
               setServant(null);
               setServantIdState(null);
               localStorage.removeItem('servantId');
+              localStorage.removeItem('cachedServantProfile');
               setLoading(false);
               return;
             }
-            setServant({ id: docSnap.id, ...data });
+            const loadedServant = { id: docSnap.id, ...data };
+            setServant(loadedServant);
             setServantIdState(docSnap.id);
             localStorage.setItem('servantId', docSnap.id);
+            localStorage.setItem('activeAccountType', isGeneralAdminUser ? 'admin' : 'servant');
+            try { localStorage.setItem('cachedServantProfile', JSON.stringify(loadedServant)); } catch { /* quota or storage restricted */ }
           } else {
             const userRef = doc(db, 'users', authUser.uid);
             const userSnap = await getDoc(userRef);
@@ -298,22 +302,29 @@ export function AuthProvider({ children }) {
                 setServant(null);
                 setServantIdState(null);
                 localStorage.removeItem('servantId');
+                localStorage.removeItem('cachedServantProfile');
                 setLoading(false);
                 return;
               }
               const roleNorm = normalizeArabic(data.role);
-              const isAllowedUser = roleNorm.includes('فصل') || 
+              const isGeneralAdminUser = userSnap.id === 'SWyYts3l9Tc79IyzCOIFud8aOXn1' ||
+                                         data.isGeneralAdmin === true ||
+                                         roleNorm === 'امين عام' ||
+                                         roleNorm === 'خادم عام' ||
+                                         roleNorm === 'عام' ||
+                                         roleNorm === 'admin' ||
+                                         authUser.email?.toLowerCase() === 'michealehab123@gmail.com';
+              const isAllowedUser = isGeneralAdminUser ||
+                                    roleNorm.includes('فصل') || 
                                     roleNorm.includes('مرحله') || 
-                                    roleNorm.includes('خادم') || 
-                                    roleNorm === 'امين عام' || 
-                                    roleNorm === 'خادم عام' || 
-                                    roleNorm === 'عام' || 
-                                    data.isGeneralAdmin === true ||
-                                    authUser.email?.toLowerCase() === 'michealehab123@gmail.com';
+                                    roleNorm.includes('خادم');
               if (isAllowedUser) {
-                setServant({ id: userSnap.id, ...data });
+                const loadedUser = { id: userSnap.id, ...data };
+                setServant(loadedUser);
                 setServantIdState(userSnap.id);
                 localStorage.setItem('servantId', userSnap.id);
+                localStorage.setItem('activeAccountType', isGeneralAdminUser ? 'admin' : 'servant');
+                try { localStorage.setItem('cachedServantProfile', JSON.stringify(loadedUser)); } catch { /* quota or storage restricted */ }
               } else {
                 setServant(null);
                 setServantIdState(null);
@@ -342,7 +353,6 @@ export function AuthProvider({ children }) {
                 setServantIdState(null);
               }
             } catch (cacheErr) {
-              // الكاش مش موجود، نحتفظ بالـ servant اللي في الـ state لو موجود
               console.warn("Cache also unavailable:", cacheErr);
             }
           } else {
@@ -352,28 +362,26 @@ export function AuthProvider({ children }) {
         }
         setLoading(false);
       } else {
+        setUser(null);
         const storedServantId = localStorage.getItem('servantId');
         const storedStudentId = localStorage.getItem('studentId');
-        if ((!storedServantId && !storedStudentId) || (!servantIdState && !studentId)) {
-          setServant(null); // حل الـ undefined إلى null لإنهاء التحميل بأمان
+        const storedParentId = localStorage.getItem('parentId');
+        if (!storedServantId) {
+          setServant((prev) => (prev === undefined ? null : prev)); // حل الـ undefined إلى null لإنهاء التحميل بأمان
+        }
+        if (!storedServantId && !storedStudentId && !storedParentId) {
           setLoading(false);
         }
       }
     });
 
     return () => unsubscribeAuth();
-  }, [servantIdState, studentId]);
+  }, []);
 
   // 2. Monitor Servant Session
   useEffect(() => {
-    if (user) return; 
-    if (!servantIdState) {
-      setServant(null);
-      if (!studentId) setLoading(false);
-      return;
-    }
+    if (user || !servantIdState) return undefined;
 
-    setLoading(true);
     const unsubscribeSnapshot = onSnapshot(doc(db, 'servants', servantIdState), (docSnap) => {
       if (docSnap.exists()) {
         const data = docSnap.data();
@@ -382,7 +390,8 @@ export function AuthProvider({ children }) {
                                    data.isGeneralAdmin === true || 
                                    roleNorm === 'امين عام' || 
                                    roleNorm === 'خادم عام' || 
-                                   roleNorm === 'عام';
+                                   roleNorm === 'عام' ||
+                                   roleNorm === 'admin';
 
         if (!isGeneralAdminUser && (data.status !== 'approved' || data.isActive === false)) {
           localStorage.removeItem('servantId');
@@ -393,15 +402,13 @@ export function AuthProvider({ children }) {
         } else {
           const updated = { id: docSnap.id, ...data };
           setServant(updated);
-          try { localStorage.setItem('cachedServantProfile', JSON.stringify(updated)); } catch {}
+          try { localStorage.setItem('cachedServantProfile', JSON.stringify(updated)); } catch { /* quota or storage restricted */ }
         }
-      } else {
-        if (navigator.onLine) {
-          localStorage.removeItem('servantId');
-          localStorage.removeItem('cachedServantProfile');
-          setServantIdState(null);
-          setServant(null);
-        }
+      } else if (navigator.onLine) {
+        localStorage.removeItem('servantId');
+        localStorage.removeItem('cachedServantProfile');
+        setServantIdState(null);
+        setServant(null);
       }
       setLoading(false);
     }, (error) => {
@@ -416,25 +423,18 @@ export function AuthProvider({ children }) {
     });
 
     return () => unsubscribeSnapshot();
-  }, [servantIdState, user, studentId]);
+  }, [servantIdState, user]);
 
   // 3. Monitor Student Session
   useEffect(() => {
-    if (user) return; 
-    if (!studentId) {
-      setStudentId(null);
-      setStudent(null);
-      if (!servantIdState) setLoading(false);
-      return;
-    }
+    if (user || !studentId) return undefined;
 
-    if (!student) setLoading(true);
     const unsubscribeSnapshot = onSnapshot(doc(db, 'students', studentId), (docSnap) => {
       if (docSnap.exists()) {
         const data = docSnap.data();
         const updatedStudent = { id: docSnap.id, ...data };
         setStudent(updatedStudent);
-        try { localStorage.setItem('cachedStudentProfile', JSON.stringify(updatedStudent)); } catch {}
+        try { localStorage.setItem('cachedStudentProfile', JSON.stringify(updatedStudent)); } catch { /* quota or storage restricted */ }
         
         const storedLastUpdate = localStorage.getItem('studentLastPasswordUpdate');
         const storedLastUpdateStudentId = localStorage.getItem('studentLastPasswordUpdateId');
@@ -454,13 +454,11 @@ export function AuthProvider({ children }) {
           localStorage.setItem('studentLastPasswordUpdate', String(currentLastUpdate));
           localStorage.setItem('studentLastPasswordUpdateId', docSnap.id);
         }
-      } else {
-        if (navigator.onLine) {
-          localStorage.removeItem('studentId');
-          localStorage.removeItem('cachedStudentProfile');
-          setStudentId(null);
-          setStudent(null);
-        }
+      } else if (navigator.onLine) {
+        localStorage.removeItem('studentId');
+        localStorage.removeItem('cachedStudentProfile');
+        setStudentId(null);
+        setStudent(null);
       }
       setLoading(false);
     }, (error) => {
@@ -475,38 +473,134 @@ export function AuthProvider({ children }) {
     });
 
     return () => unsubscribeSnapshot();
-  }, [studentId, user, servantIdState]);
+  }, [studentId, user]);
+
+  // 3.5. Recover Parent Session if parentId exists without cachedParentProfile
+  useEffect(() => {
+    if (user || !parentIdState || parent) return undefined;
+
+    let cancelled = false;
+    const cleanPhone = (raw) => {
+      if (!raw) return '';
+      let digits = convertArabicNumerals(String(raw)).replace(/\D/g, '');
+      if (digits.startsWith('0020') && digits.length === 14) {
+        digits = '0' + digits.substring(4);
+      } else if (digits.startsWith('20') && digits.length === 12) {
+        digits = '0' + digits.substring(2);
+      } else if (digits.length === 10 && digits.startsWith('1')) {
+        digits = '0' + digits;
+      }
+      return digits;
+    };
+
+    const recoverParentProfile = async () => {
+      const targetPhone = cleanPhone(parentIdState);
+      if (!targetPhone) {
+        if (!cancelled) {
+          localStorage.removeItem('parentId');
+          localStorage.removeItem('cachedParentProfile');
+          setParentIdState(null);
+          setLoading(false);
+        }
+        return;
+      }
+
+      const phoneVariations = [
+        targetPhone,
+        targetPhone.startsWith('0') ? targetPhone.substring(1) : '0' + targetPhone,
+        '2' + targetPhone,
+        '+2' + targetPhone
+      ];
+
+      try {
+        const snap = await getDocs(collection(db, 'students'));
+        const matchedStudents = [];
+
+        snap.forEach((docSnap) => {
+          const data = docSnap.data();
+          const explicitParentPhones = [];
+          if (data.parentPhone && String(data.parentPhone).trim()) {
+            const p = cleanPhone(data.parentPhone);
+            if (p) explicitParentPhones.push(p);
+          }
+          if (Array.isArray(data.parentsContacts)) {
+            data.parentsContacts.forEach((c) => {
+              if (c?.phone && String(c.phone).trim()) {
+                const p = cleanPhone(c.phone);
+                if (p) explicitParentPhones.push(p);
+              }
+            });
+          }
+
+          let allowedPhones = explicitParentPhones;
+          if (allowedPhones.length === 0) {
+            allowedPhones = [];
+            if (data.phone && String(data.phone).trim()) {
+              const p = cleanPhone(data.phone);
+              if (p) allowedPhones.push(p);
+            }
+            if (Array.isArray(data.phones)) {
+              data.phones.forEach((p) => {
+                if (p && String(p).trim()) {
+                  const cp = cleanPhone(p);
+                  if (cp) allowedPhones.push(cp);
+                }
+              });
+            }
+          }
+
+          if (allowedPhones.some((p) => phoneVariations.includes(p))) {
+            matchedStudents.push({ id: docSnap.id, ...data });
+          }
+        });
+
+        if (cancelled) return;
+
+        if (matchedStudents.length > 0) {
+          const childrenNames = matchedStudents.map((c) => (c.name ? c.name.split(' ')[0] : 'ابن')).join(' و ');
+          const recovered = {
+            id: targetPhone,
+            phone: targetPhone,
+            type: 'parent',
+            role: 'ولي أمر',
+            name: childrenNames ? `ولي أمر (${childrenNames})` : 'ولي أمر',
+            childrenIds: matchedStudents.map((c) => c.id),
+            children: matchedStudents,
+            rememberMe: isSessionRemembered()
+          };
+          try { localStorage.setItem('cachedParentProfile', JSON.stringify(recovered)); } catch { /* quota or storage restricted */ }
+          setParent(recovered);
+        } else if (navigator.onLine) {
+          localStorage.removeItem('parentId');
+          localStorage.removeItem('cachedParentProfile');
+          setParentIdState(null);
+        }
+      } catch (err) {
+        console.warn("Failed to recover parent session:", err);
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    };
+
+    recoverParentProfile();
+    return () => {
+      cancelled = true;
+    };
+  }, [parentIdState, parent, user]);
 
   // 4. Cascading Store Config Monitor
+  const storeConfigKey = studentId && student
+    ? `${studentId}|${student.assignedClass || ''}|${student.schoolGrade || ''}|${student.stage || ''}|${student.assignedStage || ''}`
+    : null;
+
+  const storeVisible = storeConfigKey && studentStoreState.key === storeConfigKey ? studentStoreState.visible : true;
+  const storeEnabled = storeConfigKey && studentStoreState.key === storeConfigKey ? studentStoreState.enabled : true;
+  const storeSchedule = storeConfigKey && studentStoreState.key === storeConfigKey ? studentStoreState.schedule : null;
+
   useEffect(() => {
-    if (!studentId || !student) {
-      setStoreVisible(true);
-      setStoreEnabled(true);
-      setStoreSchedule(null);
-      return;
-    }
-
-    const getSafeClassId = (className) => {
-      if (!className) return '';
-      return className.replace(/\//g, '-');
-    };
-
-    const getStudentStage = (studentData) => {
-      if (!studentData) return '';
-      let rawStage = studentData.stage || studentData.assignedStage || '';
-      if (rawStage) return rawStage;
-      const grade = studentData.schoolGrade || studentData.assignedClass || '';
-      const normalizedGrade = grade.trim();
-      if (
-        normalizedGrade.includes('ابتدائي') || 
-        normalizedGrade.includes('ابتدائى') || 
-        normalizedGrade.includes('حضانة') || 
-        normalizedGrade.includes('ملائكة')
-      ) return 'ابتدائي';
-      if (normalizedGrade.includes('اعدادي') || normalizedGrade.includes('اعدادى')) return 'اعدادي';
-      if (normalizedGrade.includes('ثانوي') || normalizedGrade.includes('ثانوى')) return 'ثانوي';
-      return '';
-    };
+    if (!storeConfigKey || !student) return undefined;
 
     const studentClass = student.assignedClass || student.schoolGrade || '';
     const studentStage = getStudentStage(student);
@@ -535,15 +629,13 @@ export function AuthProvider({ children }) {
         if (data.storeEnabled !== undefined) resolvedEnabled = data.storeEnabled;
         else if (data.isOpen !== undefined) resolvedEnabled = data.isOpen;
         resolvedSchedule = data;
-      }
-      else if (snaps.stage && snaps.stage.exists()) {
+      } else if (snaps.stage && snaps.stage.exists()) {
         const data = snaps.stage.data();
         if (data.storeVisible !== undefined) resolvedVisible = data.storeVisible;
         if (data.storeEnabled !== undefined) resolvedEnabled = data.storeEnabled;
         else if (data.isOpen !== undefined) resolvedEnabled = data.isOpen;
         resolvedSchedule = data;
-      }
-      else if (snaps.global && snaps.global.exists()) {
+      } else if (snaps.global && snaps.global.exists()) {
         const data = snaps.global.data();
         if (data.storeVisible !== undefined) resolvedVisible = data.storeVisible;
         if (data.storeEnabled !== undefined) resolvedEnabled = data.storeEnabled;
@@ -551,13 +643,16 @@ export function AuthProvider({ children }) {
         resolvedSchedule = data;
       }
 
-      setStoreVisible(resolvedVisible);
-      setStoreEnabled(resolvedEnabled);
-      setStoreSchedule({
-        ...resolvedSchedule,
-        isOpen: resolvedEnabled,
-        storeEnabled: resolvedEnabled,
-        storeVisible: resolvedVisible
+      setStudentStoreState({
+        key: storeConfigKey,
+        visible: resolvedVisible,
+        enabled: resolvedEnabled,
+        schedule: {
+          ...resolvedSchedule,
+          isOpen: resolvedEnabled,
+          storeEnabled: resolvedEnabled,
+          storeVisible: resolvedVisible
+        }
       });
     };
 
@@ -585,7 +680,7 @@ export function AuthProvider({ children }) {
     return () => {
       unsubs.forEach(unsub => unsub());
     };
-  }, [studentId, student]);
+  }, [storeConfigKey, student]);
 
   const performPurge = async () => {
     console.log('[Auth Cleanup] Initiating purification campaign...');
@@ -645,13 +740,17 @@ export function AuthProvider({ children }) {
     purgeFCM().catch(() => {});
 
     // 3. Clear localStorage and sessionStorage keys of previous accounts
+    localStorage.removeItem('activeAccountType');
     localStorage.removeItem('servantId');
+    localStorage.removeItem('cachedServantProfile');
     localStorage.removeItem('studentId');
+    localStorage.removeItem('cachedStudentProfile');
     localStorage.removeItem('parentId');
     localStorage.removeItem('cachedParentProfile');
     localStorage.removeItem('studentLastPasswordUpdate');
     localStorage.removeItem('studentLastPasswordUpdateId');
     localStorage.removeItem('rememberMe');
+    localStorage.removeItem('remember_me');
     sessionStorage.removeItem('tempSessionActive');
 
     // 4. Reset React states
@@ -662,18 +761,69 @@ export function AuthProvider({ children }) {
     setParent(null);
     setParentIdState(null);
     setUser(null);
-    setStoreVisible(true);
-    setStoreEnabled(true);
-    setStoreSchedule(null);
+    setStudentStoreState({ key: null, visible: true, enabled: true, schedule: null });
 
     // 5. Sign out Firebase Auth session
     await signOut(auth).catch(() => {});
     console.log('[Auth Cleanup] Completed client-side and session reset.');
   };
 
-  const login = async (email, password, rememberMe = false) => {
-    await performPurge();
+  // Multi-Account Management
+  const getSavedAccountsFromStorage = () => {
+    try {
+      const saved = localStorage.getItem('savedAccounts');
+      if (!saved) return [];
+      const list = JSON.parse(saved);
+      return list.map(acc => {
+        if (String(acc.id) === 'SWyYts3l9Tc79IyzCOIFud8aOXn1' || (acc.email && String(acc.email).toLowerCase() === 'michealehab123@gmail.com')) {
+          return { ...acc, role: 'أمين عام', type: 'admin' };
+        }
+        return acc;
+      });
+    } catch {
+      return [];
+    }
+  };
 
+  const [savedAccountsState, setSavedAccountsState] = useState(getSavedAccountsFromStorage);
+
+  const saveAccountToMultiList = useCallback((accData) => {
+    if (!accData || !accData.id) return;
+    const currentList = getSavedAccountsFromStorage();
+    const existing = currentList.find(item => String(item.id) === String(accData.id));
+    const filtered = currentList.filter(item => String(item.id) !== String(accData.id));
+    const isGenAdminAcc = String(accData.id) === 'SWyYts3l9Tc79IyzCOIFud8aOXn1' || 
+                          (accData.email && String(accData.email).toLowerCase() === 'michealehab123@gmail.com') ||
+                          accData.type === 'admin';
+
+    const resolvedType = isGenAdminAcc ? 'admin' : (accData.type || 'student');
+    const resolvedRole = isGenAdminAcc ? 'أمين عام' : (accData.role || (accData.type === 'student' ? 'مخدوم' : (accData.type === 'parent' ? 'ولي أمر' : 'خادم')));
+
+    const updatedAcc = {
+      id: String(accData.id),
+      type: resolvedType,
+      name: accData.name || (resolvedType === 'parent' ? 'ولي أمر' : 'مستخدم'),
+      photoUrl: accData.photoUrl || null,
+      role: resolvedRole,
+      code: accData.code ? String(accData.code) : (accData.phone ? String(accData.phone) : null),
+      phone: accData.phone || existing?.phone || null,
+      childrenIds: accData.childrenIds || existing?.childrenIds || [],
+      email: accData.email || existing?.email || null,
+      password: accData.password || existing?.password || null,
+      lastActive: Date.now(),
+      rememberMe: true
+    };
+    const newAccounts = [updatedAcc, ...filtered];
+    localStorage.setItem('savedAccounts', JSON.stringify(newAccounts));
+    setSavedAccountsState(newAccounts);
+  }, []);
+
+  const login = async (email, password, rememberMe = false, options = {}) => {
+    if (!options.skipPurge) {
+      await performPurge();
+    }
+
+    localStorage.setItem('activeAccountType', 'admin');
     localStorage.setItem('rememberMe', rememberMe ? 'true' : 'false');
     if (!rememberMe) {
       sessionStorage.setItem('tempSessionActive', 'true');
@@ -700,56 +850,6 @@ export function AuthProvider({ children }) {
     return res;
   };
 
-  // Multi-Account Management
-  const getSavedAccountsFromStorage = () => {
-    try {
-      const saved = localStorage.getItem('savedAccounts');
-      if (!saved) return [];
-      const list = JSON.parse(saved);
-      return list.map(acc => {
-        if (String(acc.id) === 'SWyYts3l9Tc79IyzCOIFud8aOXn1' || (acc.email && String(acc.email).toLowerCase() === 'michealehab123@gmail.com')) {
-          return { ...acc, role: 'أمين عام', type: 'admin' };
-        }
-        return acc;
-      });
-    } catch {
-      return [];
-    }
-  };
-
-  const [savedAccountsState, setSavedAccountsState] = useState(getSavedAccountsFromStorage);
-
-  const saveAccountToMultiList = (accData) => {
-    if (!accData || !accData.id) return;
-    const currentList = getSavedAccountsFromStorage();
-    const existing = currentList.find(item => String(item.id) === String(accData.id));
-    const filtered = currentList.filter(item => String(item.id) !== String(accData.id));
-    const isGenAdminAcc = String(accData.id) === 'SWyYts3l9Tc79IyzCOIFud8aOXn1' || 
-                          (accData.email && String(accData.email).toLowerCase() === 'michealehab123@gmail.com') ||
-                          accData.type === 'admin';
-
-    let resolvedType = isGenAdminAcc ? 'admin' : (accData.type || 'student');
-    let resolvedRole = isGenAdminAcc ? 'أمين عام' : (accData.role || (accData.type === 'student' ? 'مخدوم' : (accData.type === 'parent' ? 'ولي أمر' : 'خادم')));
-
-    const updatedAcc = {
-      id: String(accData.id),
-      type: resolvedType,
-      name: accData.name || (resolvedType === 'parent' ? 'ولي أمر' : 'مستخدم'),
-      photoUrl: accData.photoUrl || null,
-      role: resolvedRole,
-      code: accData.code ? String(accData.code) : (accData.phone ? String(accData.phone) : null),
-      phone: accData.phone || existing?.phone || null,
-      childrenIds: accData.childrenIds || existing?.childrenIds || [],
-      email: accData.email || existing?.email || null,
-      password: accData.password || existing?.password || null,
-      lastActive: Date.now(),
-      rememberMe: true
-    };
-    const newAccounts = [updatedAcc, ...filtered];
-    localStorage.setItem('savedAccounts', JSON.stringify(newAccounts));
-    setSavedAccountsState(newAccounts);
-  };
-
   const removeSavedAccount = (accountId) => {
     const currentList = getSavedAccountsFromStorage();
     const filtered = currentList.filter(item => String(item.id) !== String(accountId));
@@ -759,6 +859,7 @@ export function AuthProvider({ children }) {
 
   // Auto-sync current remembered profile to savedAccounts
   useEffect(() => {
+    if (loading) return;
     const isRemembered = localStorage.getItem('rememberMe') === 'true';
     if (!isRemembered) return;
 
@@ -790,7 +891,8 @@ export function AuthProvider({ children }) {
                              servant.isGeneralAdmin === true ||
                              roleNorm === 'امين عام' ||
                              roleNorm === 'خادم عام' ||
-                             roleNorm === 'عام';
+                             roleNorm === 'عام' ||
+                             roleNorm === 'admin';
       saveAccountToMultiList({
         id: servant.id,
         type: isGenAdminUser ? 'admin' : 'servant',
@@ -800,7 +902,11 @@ export function AuthProvider({ children }) {
         code: servant.code || servant.id,
         password: servant.password
       });
-    } else if (user) {
+    } else if (
+      user &&
+      (user.uid === 'SWyYts3l9Tc79IyzCOIFud8aOXn1' ||
+        (user.email && user.email.toLowerCase() === 'michealehab123@gmail.com'))
+    ) {
       saveAccountToMultiList({
         id: user.uid,
         type: 'admin',
@@ -810,7 +916,7 @@ export function AuthProvider({ children }) {
         email: user.email
       });
     }
-  }, [student, parent, servant, user]);
+  }, [student, parent, servant, user, loading, saveAccountToMultiList]);
 
   const switchAccount = async (targetAccount) => {
     if (!targetAccount || !targetAccount.id) return;
@@ -846,7 +952,9 @@ export function AuthProvider({ children }) {
       localStorage.setItem('parentId', targetAccount.id);
       try {
         localStorage.setItem('cachedParentProfile', JSON.stringify(targetAccount));
-      } catch {}
+      } catch {
+        /* quota or storage restricted */
+      }
       setServant(null);
       setServantIdState(null);
       setStudent(null);
@@ -875,7 +983,7 @@ export function AuthProvider({ children }) {
       if (roleNorm === 'امين عام' || roleNorm === 'خادم عام' || roleNorm === 'عام') {
         window.location.href = '/admin';
       } else {
-        window.location.href = '/servant/dashboard';
+        window.location.href = '/servant';
       }
     } else if (targetAccount.type === 'admin') {
       localStorage.setItem('activeAccountType', 'admin');
@@ -894,10 +1002,10 @@ export function AuthProvider({ children }) {
       setParent(null);
       setParentIdState(null);
 
-      // If email and password are provided, execute Firebase Auth login:
+      // If email and password are provided, execute Firebase Auth login without re-purging servantId:
       if (targetAccount.email && targetAccount.password) {
         try {
-          await login(targetAccount.email, targetAccount.password, true);
+          await login(targetAccount.email, targetAccount.password, true, { skipPurge: true });
           window.location.href = '/admin';
           return;
         } catch (e) {
@@ -980,27 +1088,28 @@ export function AuthProvider({ children }) {
   const setStudentSession = async (id, lastUpdate, rememberMe = false) => {
     // Clean up first to ensure fresh state
     localStorage.removeItem('servantId');
+    localStorage.removeItem('cachedServantProfile');
     localStorage.removeItem('parentId');
+    localStorage.removeItem('cachedParentProfile');
     localStorage.setItem('activeAccountType', 'student');
     setServantIdState(null);
     setServant(null);
     setParentIdState(null);
     setParent(null);
 
+    if (student?.id !== id) {
+      setStudent(null);
+    }
+
     localStorage.setItem('rememberMe', rememberMe ? 'true' : 'false');
+    localStorage.setItem('studentId', id);
+    if (lastUpdate) {
+      localStorage.setItem('studentLastPasswordUpdate', String(lastUpdate));
+      localStorage.setItem('studentLastPasswordUpdateId', id);
+    }
     if (rememberMe) {
-      localStorage.setItem('studentId', id);
-      if (lastUpdate) {
-        localStorage.setItem('studentLastPasswordUpdate', String(lastUpdate));
-        localStorage.setItem('studentLastPasswordUpdateId', id);
-      }
       sessionStorage.removeItem('tempSessionActive');
     } else {
-      localStorage.setItem('studentId', id);
-      if (lastUpdate) {
-        localStorage.setItem('studentLastPasswordUpdate', String(lastUpdate));
-        localStorage.setItem('studentLastPasswordUpdateId', id);
-      }
       sessionStorage.setItem('tempSessionActive', 'true');
     }
     setStudentId(id);
@@ -1008,7 +1117,9 @@ export function AuthProvider({ children }) {
 
   const setParentSession = async (parentPhone, password, rememberMe = false, childrenList = []) => {
     localStorage.removeItem('servantId');
+    localStorage.removeItem('cachedServantProfile');
     localStorage.removeItem('studentId');
+    localStorage.removeItem('cachedStudentProfile');
     localStorage.setItem('activeAccountType', 'parent');
     setServantIdState(null);
     setServant(null);
@@ -1033,7 +1144,9 @@ export function AuthProvider({ children }) {
     localStorage.setItem('parentId', String(parentPhone));
     try {
       localStorage.setItem('cachedParentProfile', JSON.stringify(parentObj));
-    } catch {}
+    } catch {
+      /* quota or storage restricted */
+    }
 
     if (rememberMe) {
       sessionStorage.removeItem('tempSessionActive');
@@ -1048,7 +1161,9 @@ export function AuthProvider({ children }) {
 
   const setServantSession = (id, rememberMe = false) => {
     localStorage.removeItem('studentId');
+    localStorage.removeItem('cachedStudentProfile');
     localStorage.removeItem('parentId');
+    localStorage.removeItem('cachedParentProfile');
     localStorage.removeItem('studentLastPasswordUpdate');
     localStorage.removeItem('studentLastPasswordUpdateId');
     localStorage.setItem('activeAccountType', 'servant');
@@ -1057,12 +1172,16 @@ export function AuthProvider({ children }) {
     setParentIdState(null);
     setParent(null);
 
+    if (servant?.id !== id) {
+      setServant(null);
+      setLoading(true);
+    }
+
     localStorage.setItem('rememberMe', rememberMe ? 'true' : 'false');
+    localStorage.setItem('servantId', id);
     if (rememberMe) {
-      localStorage.setItem('servantId', id);
       sessionStorage.removeItem('tempSessionActive');
     } else {
-      localStorage.setItem('servantId', id);
       sessionStorage.setItem('tempSessionActive', 'true');
     }
     setServantIdState(id);
@@ -1074,19 +1193,23 @@ export function AuthProvider({ children }) {
     localStorage.setItem('activeAccountType', 'servant');
 
     localStorage.setItem('rememberMe', rememberMe ? 'true' : 'false');
+    localStorage.setItem('servantId', id);
     if (rememberMe) {
-      localStorage.setItem('servantId', id);
       sessionStorage.removeItem('tempSessionActive');
     } else {
-      localStorage.setItem('servantId', id);
       sessionStorage.setItem('tempSessionActive', 'true');
+    }
+    try {
+      localStorage.setItem('cachedServantProfile', JSON.stringify(servantData));
+    } catch {
+      /* quota or storage restricted */
     }
     setStudentId(null);
     setStudent(null);
     setParentIdState(null);
     setParent(null);
-    setServant(servantData);          
-    setServantIdState(id);            
+    setServant(servantData);
+    setServantIdState(id);
   };
 
   // تجميع وحصاد الفصول المصرحة لأمين المرحلة أو أمين الفصل ديناميكياً بدون تسريب
@@ -1122,18 +1245,14 @@ export function AuthProvider({ children }) {
       const roleNorm = servant.role ? normalizeArabic(servant.role) : '';
       if (roleNorm.includes('مرحله')) {
         const rawStage = servant.assignedStage || servant.grade || '';
-        const STAGE_CLASS_MAP = {
-          'ابتدائي': ['حضانة/ملائكة', 'أولى ابتدائى', 'ثانية ابتدائى', 'ثالثة ابتدائى', 'رابعة ابتدائى', 'خامسة ابتدائى', 'سادسة ابتدائي'],
-          'اعدادي': ['اولي اعدادي', 'تانيه اعدادي', 'تالته اعدادي'],
-          'ثانوي': ['اولي ثانوي', 'تانيه ثانوي', 'تالته ثانوي']
-        };
         const stages = [];
         if (Array.isArray(servant.assignedStages) && servant.assignedStages.length > 0) {
           stages.push(...servant.assignedStages);
         } else {
-          if (rawStage.includes('ابتدائي') || rawStage.includes('ابتدائى')) stages.push('ابتدائي');
-          if (rawStage.includes('اعدادي') || rawStage.includes('اعدادى')) stages.push('اعدادي');
-          if (rawStage.includes('ثانوي') || rawStage.includes('ثانوى')) stages.push('ثانوي');
+          const normRawStage = normalizeArabic(rawStage);
+          if (normRawStage.includes('ابتدائي')) stages.push('ابتدائي');
+          if (normRawStage.includes('اعدادي')) stages.push('اعدادي');
+          if (normRawStage.includes('ثانوي')) stages.push('ثانوي');
         }
         const matchedClasses = stages.flatMap(st => STAGE_CLASS_MAP[st] || []);
         if (matchedClasses.length > 0) {
@@ -1154,14 +1273,10 @@ export function AuthProvider({ children }) {
     servant.isGeneralAdmin === true ||
     roleNorm === 'امين عام' ||
     roleNorm === 'خادم عام' ||
-    roleNorm === 'عام'
+    roleNorm === 'عام' ||
+    roleNorm === 'admin'
   )) || (!!user && (
     user.uid === 'SWyYts3l9Tc79IyzCOIFud8aOXn1' ||
-    !servant || 
-    roleNorm === 'امين عام' || 
-    roleNorm === 'خادم عام' || 
-    roleNorm === 'عام' || 
-    servant?.isGeneralAdmin === true ||
     (user.email && user.email.toLowerCase() === 'michealehab123@gmail.com')
   ));
   
@@ -1195,12 +1310,13 @@ export function AuthProvider({ children }) {
       };
     }
     if (servant) {
-      const roleNorm = normalizeArabic(servant.role);
+      const sRoleNorm = normalizeArabic(servant.role);
       const isGenAdminUser = servant.id === 'SWyYts3l9Tc79IyzCOIFud8aOXn1' ||
                              servant.isGeneralAdmin === true ||
-                             roleNorm === 'امين عام' ||
-                             roleNorm === 'خادم عام' ||
-                             roleNorm === 'عام' ||
+                             sRoleNorm === 'امين عام' ||
+                             sRoleNorm === 'خادم عام' ||
+                             sRoleNorm === 'عام' ||
+                             sRoleNorm === 'admin' ||
                              (user?.email && user.email.toLowerCase() === 'michealehab123@gmail.com');
       return {
         id: servant.id,
@@ -1212,7 +1328,7 @@ export function AuthProvider({ children }) {
         email: user?.email || servant.email || null
       };
     }
-    if (user) {
+    if (user && isGeneralAdmin) {
       return {
         id: user.uid,
         type: 'admin',
@@ -1223,7 +1339,7 @@ export function AuthProvider({ children }) {
       };
     }
     return null;
-  }, [student, parent, servant, user]);
+  }, [student, parent, servant, user, isGeneralAdmin]);
 
   const refreshPageLocks = async () => {
     try {
@@ -1239,9 +1355,18 @@ export function AuthProvider({ children }) {
     }
   };
 
+  const resolvedLoading =
+    loading ||
+    servant === undefined ||
+    (Boolean(servantIdState) && !servant && !user) ||
+    (Boolean(studentId) && !student && !user) ||
+    (Boolean(parentIdState) && !parent && !user);
+
   const value = {
     user,
     servant,
+    servantId: servantIdState,
+    servantIdState,
     student,
     studentId,
     parent,
@@ -1273,7 +1398,7 @@ export function AuthProvider({ children }) {
     refreshPageLocks,
     appSettings,
     refreshAppSettings,
-    loading: loading || servant === undefined // حارس تحميل يمنع الـ Race Condition
+    loading: resolvedLoading // حارس تحميل يمنع الـ Race Condition
   };
 
   return (
@@ -1283,6 +1408,7 @@ export function AuthProvider({ children }) {
   );
 }
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function useAuth() {
   const context = useContext(AuthContext);
   if (!context) {

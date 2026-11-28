@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { 
     X, 
@@ -18,8 +18,9 @@ import {
     FileText, 
     Loader2 
 } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
 
-export const getProductImage = (p) => {
+const getProductImage = (p) => {
     if (!p) return '';
     if (Array.isArray(p.images) && p.images.length > 0 && p.images[0]) {
         return p.images[0];
@@ -36,13 +37,18 @@ export default function ProductPrintModal({
     stageFilter = 'الكل', 
     classFilter = '' 
 }) {
+    const { appSettings } = useAuth();
+    const churchTitle = appSettings?.churchName || 'كنيسة السيدة العذراء مريم ببنها';
+    const serviceTitle = appSettings?.schoolName || 'خدمة مدارس الأحد';
+
     const [viewMode, setViewMode] = useState('preview'); // 'preview' | 'slideshow'
     const [currentSlideIndex, setCurrentSlideIndex] = useState(0);
     const [printLayout, setPrintLayout] = useState('single'); // 'single' | 'double' | 'grid'
-    const [selectedProductIds, setSelectedProductIds] = useState(new Set());
+    const [excludedProductIds, setExcludedProductIds] = useState(() => new Set());
     const [isFullscreen, setIsFullscreen] = useState(false);
     const [onlyInStock, setOnlyInStock] = useState(false);
     const [isPreparingPrint, setIsPreparingPrint] = useState(false);
+    const [printDateStr] = useState(() => new Date().toLocaleDateString('ar-EG'));
 
     // 1. Strict deduplication of incoming products
     const uniqueProducts = useMemo(() => {
@@ -56,15 +62,7 @@ export default function ProductPrintModal({
         });
     }, [products]);
 
-    // 2. Select all products upon modal open
-    useEffect(() => {
-        if (isOpen && uniqueProducts.length > 0) {
-            setSelectedProductIds(new Set(uniqueProducts.map(p => p.id)));
-            setCurrentSlideIndex(0);
-        }
-    }, [isOpen, uniqueProducts]);
-
-    // 3. Filter products by in-stock toggle
+    // 2. Filter products by in-stock toggle
     const filteredProducts = useMemo(() => {
         let list = uniqueProducts;
         if (onlyInStock) {
@@ -73,23 +71,29 @@ export default function ProductPrintModal({
         return list;
     }, [uniqueProducts, onlyInStock]);
 
-    // 4. Products actively selected for printing
+    // 3. Products actively selected for printing
     const activePrintProducts = useMemo(() => {
-        return filteredProducts.filter(p => selectedProductIds.has(p.id));
-    }, [filteredProducts, selectedProductIds]);
+        return filteredProducts.filter(p => !excludedProductIds.has(p.id));
+    }, [filteredProducts, excludedProductIds]);
 
     if (!isOpen) return null;
 
+    const handleClose = () => {
+        setExcludedProductIds(new Set());
+        setCurrentSlideIndex(0);
+        onClose();
+    };
+
     const toggleSelectAll = () => {
-        if (selectedProductIds.size === filteredProducts.length) {
-            setSelectedProductIds(new Set());
+        if (activePrintProducts.length === filteredProducts.length) {
+            setExcludedProductIds(new Set(filteredProducts.map(p => p.id)));
         } else {
-            setSelectedProductIds(new Set(filteredProducts.map(p => p.id)));
+            setExcludedProductIds(new Set());
         }
     };
 
     const toggleProductSelection = (id) => {
-        setSelectedProductIds(prev => {
+        setExcludedProductIds(prev => {
             const next = new Set(prev);
             if (next.has(id)) {
                 next.delete(id);
@@ -142,16 +146,19 @@ export default function ProductPrintModal({
         }
     };
 
-    const currentSlideProduct = activePrintProducts[currentSlideIndex] || activePrintProducts[0];
+    const safeSlideIndex = activePrintProducts.length > 0
+        ? Math.min(currentSlideIndex, activePrintProducts.length - 1)
+        : 0;
+    const currentSlideProduct = activePrintProducts[safeSlideIndex] || null;
 
     const nextSlide = () => {
         if (activePrintProducts.length === 0) return;
-        setCurrentSlideIndex(prev => (prev + 1) % activePrintProducts.length);
+        setCurrentSlideIndex((safeSlideIndex + 1) % activePrintProducts.length);
     };
 
     const prevSlide = () => {
         if (activePrintProducts.length === 0) return;
-        setCurrentSlideIndex(prev => (prev - 1 + activePrintProducts.length) % activePrintProducts.length);
+        setCurrentSlideIndex((safeSlideIndex - 1 + activePrintProducts.length) % activePrintProducts.length);
     };
 
     const modalContent = (
@@ -308,7 +315,7 @@ export default function ProductPrintModal({
                             </button>
                             <button
                                 type="button"
-                                onClick={onClose}
+                                onClick={handleClose}
                                 className="p-2.5 rounded-xl bg-white/10 hover:bg-rose-600 text-white transition-all cursor-pointer"
                                 title="إغلاق"
                             >
@@ -456,7 +463,7 @@ export default function ProductPrintModal({
                                                     </div>
                                                 )}
                                                 <div className="absolute top-3 right-3 bg-slate-900/80 backdrop-blur-sm text-white px-3 py-1 rounded-full text-xs font-black shadow">
-                                                    شريحة {currentSlideIndex + 1} من {activePrintProducts.length}
+                                                    شريحة {safeSlideIndex + 1} من {activePrintProducts.length}
                                                 </div>
                                             </div>
 
@@ -521,7 +528,7 @@ export default function ProductPrintModal({
                                                     </button>
 
                                                     <span className="text-xs font-bold text-slate-500">
-                                                        {currentSlideIndex + 1} من {activePrintProducts.length}
+                                                        {safeSlideIndex + 1} من {activePrintProducts.length}
                                                     </span>
 
                                                     <button
@@ -548,7 +555,7 @@ export default function ProductPrintModal({
                                             onClick={toggleSelectAll}
                                             className="flex items-center gap-2 font-bold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
                                         >
-                                            {selectedProductIds.size === filteredProducts.length ? (
+                                            {activePrintProducts.length === filteredProducts.length ? (
                                                 <>
                                                     <CheckSquare size={16} />
                                                     <span>إلغاء تحديد الكل</span>
@@ -561,7 +568,7 @@ export default function ProductPrintModal({
                                             )}
                                         </button>
                                         <span className="text-slate-400">|</span>
-                                        <span className="text-slate-500">تم تحديد {selectedProductIds.size} منتج للطباعة</span>
+                                        <span className="text-slate-500">تم تحديد {activePrintProducts.length} منتج للطباعة</span>
                                     </div>
 
                                     <div className="text-xs text-slate-500 dark:text-slate-400">
@@ -577,7 +584,7 @@ export default function ProductPrintModal({
                                         : 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-4'
                                 }`}>
                                     {filteredProducts.map((p) => {
-                                        const isSelected = selectedProductIds.has(p.id);
+                                        const isSelected = !excludedProductIds.has(p.id);
                                         const imgSrc = getProductImage(p);
                                         const stockNum = Number(p.stock) || 0;
                                         return (
@@ -598,7 +605,7 @@ export default function ProductPrintModal({
                                                     </div>
                                                 </div>
 
-                                                <div className="h-44 bg-slate-50 dark:bg-slate-900 rounded-xl border border-slate-150 dark:border-slate-800 p-2 flex items-center justify-center mb-3 overflow-hidden">
+                                                <div className="h-44 bg-slate-50 dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-2 flex items-center justify-center mb-3 overflow-hidden">
                                                     {imgSrc ? (
                                                         <img
                                                             src={imgSrc}
@@ -607,7 +614,7 @@ export default function ProductPrintModal({
                                                             loading="eager"
                                                         />
                                                     ) : (
-                                                        <ImageIcon size={32} className="text-slate-350" />
+                                                        <ImageIcon size={32} className="text-slate-400" />
                                                     )}
                                                 </div>
 
@@ -664,7 +671,7 @@ export default function ProductPrintModal({
                                     </div>
                                     <div className="flex flex-col">
                                         <h1 className="text-2xl font-black text-indigo-950 whitespace-nowrap">معرض الصفات والهدايا</h1>
-                                        <p className="text-xs font-bold text-indigo-700 whitespace-nowrap">خدمة مدارس الأحد • كنيسة السيدة العذراء مريم ببنها</p>
+                                        <p className="text-xs font-bold text-indigo-700 whitespace-nowrap">{serviceTitle} • {churchTitle}</p>
                                     </div>
                                 </div>
                                 <div>
@@ -746,8 +753,8 @@ export default function ProductPrintModal({
 
                             {/* Slide Footer */}
                             <div className="flex items-center justify-between pt-2 border-t border-indigo-900/15 text-xs font-bold text-slate-600">
-                                <span className="whitespace-nowrap">كنيسة السيدة العذراء مريم ببنها • خدمة مدارس الأحد</span>
-                                <span className="whitespace-nowrap">تاريخ الطباعة: {new Date().toLocaleDateString('ar-EG')}</span>
+                                <span className="whitespace-nowrap">{churchTitle} • {serviceTitle}</span>
+                                <span className="whitespace-nowrap">تاريخ الطباعة: {printDateStr}</span>
                             </div>
                         </div>
                     );
@@ -764,7 +771,7 @@ export default function ProductPrintModal({
                                     className="product-double-page mb-6"
                                 >
                                     <div className="flex justify-between items-center pb-2 border-b-2 border-indigo-900/20">
-                                        <h3 className="font-black text-lg text-indigo-950 whitespace-nowrap">معرض الصفات والهدايا • كنيسة السيدة العذراء مريم ببنها</h3>
+                                        <h3 className="font-black text-lg text-indigo-950 whitespace-nowrap">معرض الصفات والهدايا • {churchTitle}</h3>
                                         <span className="text-sm font-bold text-indigo-900 bg-indigo-50 px-3 py-1 rounded-lg border border-indigo-200 whitespace-nowrap">صفحة {pageIdx + 1}</span>
                                     </div>
 
@@ -810,7 +817,7 @@ export default function ProductPrintModal({
                                     </div>
 
                                     <div className="text-center text-xs font-bold text-slate-500 pt-2 border-t border-slate-200 whitespace-nowrap">
-                                        كنيسة السيدة العذراء مريم ببنها • خدمة مدارس الأحد • معرض الصفات
+                                        {churchTitle} • {serviceTitle} • معرض الصفات
                                     </div>
                                 </div>
                             );
@@ -829,7 +836,7 @@ export default function ProductPrintModal({
                                     className="product-grid-page mb-6"
                                 >
                                     <div className="flex justify-between items-center pb-2 border-b-2 border-indigo-900/20 mb-3">
-                                        <h3 className="font-black text-lg text-indigo-950 whitespace-nowrap">كتالوج معرض الصفات • كنيسة السيدة العذراء مريم ببنها</h3>
+                                        <h3 className="font-black text-lg text-indigo-950 whitespace-nowrap">كتالوج معرض الصفات • {churchTitle}</h3>
                                         <span className="text-sm font-bold text-indigo-900 bg-indigo-50 px-3 py-1 rounded-lg border border-indigo-200 whitespace-nowrap">صفحة {pageIdx + 1}</span>
                                     </div>
 
@@ -875,7 +882,7 @@ export default function ProductPrintModal({
                                     </div>
 
                                     <div className="text-center text-xs font-bold text-slate-500 pt-2 border-t border-slate-200 mt-3 whitespace-nowrap">
-                                        كنيسة السيدة العذراء مريم ببنها • خدمة مدارس الأحد • معرض الصفات
+                                        {churchTitle} • {serviceTitle} • معرض الصفات
                                     </div>
                                 </div>
                             );
